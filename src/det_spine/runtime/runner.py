@@ -1,0 +1,470 @@
+import asyncio
+import logging
+from collections.abc import Sequence
+from dataclasses import replace
+from typing import Any
+
+from pydantic_ai import Agent, UsageLimits, capture_run_messages
+from pydantic_ai.exceptions import AgentRunError, ModelHTTPError, UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.messages import ModelMessage, ModelRequest, UserContent, UserPromptPart
+from pydantic_ai.models import Model, infer_model
+
+from .._context import get_current_run_id
+from .._utils import strip_reasoning_tags
+from ..context import DEFAULT_CONTEXT_LIMITS, ContextLimits, ContextOverflow
+from ..domain import (
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    DEFAULT_RETRY_SETTINGS,
+    AgentPolicy,
+    AgentResult,
+    Budget,
+    Finalization,
+    RetrySettings,
+    TariffRates,
+    Task,
+    TerminationReason,
+)
+from ..tools import Tool, ToolRegistry, Toolset, ToolsetMode
+from ..tracing import Trace
+from ._internal import (
+    _TERMINATION_REASON_PRIORITY,
+    _PostconditionAbort,
+    _TerminationAbort,
+)
+from .deps import LLMRunConfig, PydanticRunDeps
+from .finalizer import finalize_after_max_steps
+from .history import adapt_initial_messages, messages_to_canonical_history, prepare_model_history
+from .instrumentation import InstrumentedModel, ensure_agent_configured, mark_agent_configured, task_instructions
+from .models import infer_provider
+from .output import log_internal_exception, validate_output
+from .toolset import build_registry_toolset
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_POLICY = AgentPolicy(empty_limit=2, repeat_limit=3, finalize_on_max_steps=True)
+
+_EXPECTED_GROUP_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    _PostconditionAbort,
+    _TerminationAbort,
+    UsageLimitExceeded,
+    TimeoutError,
+    UnexpectedModelBehavior,
+    ModelHTTPError,
+    AgentRunError,
+)
+
+
+def _compute_retry_limits(max_steps: int, repeat_limit: int) -> tuple[int, int]:
+    """Return ``(tool_retries, output_retries)`` keeping ``Budget`` and ``AgentPolicy`` authoritative."""
+    tool_retries = max(max_steps * repeat_limit + 2, 8)
+    output_retries = max_steps + 1
+    return tool_retries, output_retries
+
+
+def _flatten_group_exceptions(exc: BaseExceptionGroup, out: list[BaseException]) -> None:
+    """Collect leaf exceptions from a ``BaseExceptionGroup`` in depth-first order."""
+    for item in exc.exceptions:
+        if isinstance(item, BaseExceptionGroup):
+            _flatten_group_exceptions(item, out)
+        else:
+            out.append(item)
+
+
+def _extract_expected_from_group(exc: BaseExceptionGroup) -> BaseException | None:
+    """
+    Extract the highest-priority known runner/PydanticAI exception from a TaskGroup ``ExceptionGroup``.
+
+    CONTRACT: checks ``_EXPECTED_GROUP_EXCEPTIONS`` in order; when multiple ``_TerminationAbort`` leaves
+    appear in the same group (e.g. mixed parallel tool failures), selects the highest-priority reason per
+    ``_TERMINATION_REASON_PRIORITY`` (the single source of truth for reason precedence).
+    """
+    leaves: list[BaseException] = []
+    _flatten_group_exceptions(exc, leaves)
+
+    for expected_cls in _EXPECTED_GROUP_EXCEPTIONS:
+        matches = [item for item in leaves if isinstance(item, expected_cls)]
+        if not matches:
+            continue
+        if expected_cls is _TerminationAbort:
+            return min(
+                matches,
+                key=lambda item: _TERMINATION_REASON_PRIORITY.get(
+                    item.reason,  # type: ignore[attr-defined]
+                    len(_TERMINATION_REASON_PRIORITY),
+                ),
+            )
+        return matches[0]
+
+    return None
+
+
+def build_pydantic_runner(
+        *,
+        model: Model,
+        tools: Sequence[Tool],
+        toolsets: Sequence[Toolset] = (),
+        registry: ToolRegistry,
+        policy: AgentPolicy,
+        max_steps: int,
+        tariff: TariffRates | None = None,
+        strict_usage: bool = False,
+        provider: str | None = None,
+        context_limits: ContextLimits = DEFAULT_CONTEXT_LIMITS,
+        request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        retry_settings: RetrySettings = DEFAULT_RETRY_SETTINGS,
+) -> 'PydanticAgentRunner':
+    """
+    Construct a singleton PydanticAI ``Agent`` and wrap it in :class:`PydanticAgentRunner`.
+
+    CONTRACT: called once per configured agent in the composition root (never per ``run()``). Sets ``retries['output']``
+    and ``retries['tools']`` / ``FunctionToolset.max_retries`` high enough (via :func:`_compute_retry_limits`) that
+    ``Budget`` and ``AgentPolicy`` remain the sole owners of global limits, ahead of PydanticAI's own retry caps.
+    """
+    tool_retries, output_retries = _compute_retry_limits(max_steps, policy.repeat_limit)
+    managed_toolsets = (
+        [build_registry_toolset(tools, registry, max_retries=tool_retries, toolsets=toolsets)]
+        if (tools or toolsets)
+        else []
+    )
+    activatable_tools = frozenset(
+        tool.name
+        for ts in toolsets
+        if ts.mode is ToolsetMode.DYNAMIC and ts.deferred
+        for tool in ts.tools
+    )
+
+    agent: Agent[PydanticRunDeps, str] = Agent(
+        model,
+        deps_type=PydanticRunDeps,
+        output_type=str,
+        toolsets=managed_toolsets,
+        retries={'tools': tool_retries, 'output': output_retries},
+    )
+    agent.instructions(task_instructions)
+    agent.output_validator(validate_output)
+    mark_agent_configured(agent)
+
+    return PydanticAgentRunner(
+        agent,
+        policy=policy,
+        tariff=tariff,
+        strict_usage=strict_usage,
+        provider=provider,
+        context_limits=context_limits,
+        request_timeout_seconds=request_timeout_seconds,
+        retry_settings=retry_settings,
+        activatable_tools=activatable_tools,
+    )
+
+
+class PydanticAgentRunner:
+    """AgentRunner adapter over the PydanticAI execution runtime."""
+
+    def __init__(
+            self,
+            agent: Agent[Any, str],
+            *,
+            policy: AgentPolicy = _DEFAULT_POLICY,
+            tariff: TariffRates | None = None,
+            strict_usage: bool = False,
+            provider: str | None = None,
+            context_limits: ContextLimits = DEFAULT_CONTEXT_LIMITS,
+            request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            retry_settings: RetrySettings = DEFAULT_RETRY_SETTINGS,
+            activatable_tools: frozenset[str] = frozenset(),
+    ) -> None:
+        """
+        Initialize the runner around a PydanticAI ``Agent``.
+
+        CONTRACT: validates ``tariff``, ``strict_usage``, and ``request_timeout_seconds`` fail-fast via
+        :class:`LLMRunConfig` before mutating ``agent`` in place via ``ensure_agent_configured`` —
+        ``task_instructions`` and ``validate_output`` hooks are attached, and agents carrying their own
+        ``output_validators`` or unmanaged toolsets are rejected.
+
+        Raises:
+            TypeError: If ``tariff`` is neither a :class:`TariffRates` instance nor ``None``, or
+                ``strict_usage`` is not a ``bool``.
+            ValueError: If ``request_timeout_seconds`` is invalid or ``agent`` carries unmanaged hooks/tools.
+        """
+        llm_config = LLMRunConfig(
+            tariff=tariff,
+            strict_usage=strict_usage,
+            provider=provider,
+            context_limits=context_limits,
+            request_timeout_seconds=request_timeout_seconds,
+            retry_settings=retry_settings,
+        )
+        ensure_agent_configured(agent)
+        self._agent = agent
+        self._policy = policy
+        self._llm_config = llm_config
+        self._activatable_tools = frozenset(activatable_tools)
+
+    def _resolve_base_model(self) -> Model:
+        if self._agent.model is None:
+            raise RuntimeError('PydanticAgentRunner requires an Agent configured with a model.')
+        if isinstance(self._agent.model, Model):
+            return self._agent.model
+
+        return infer_model(self._agent.model)
+
+    def _preflight_context(
+            self,
+            task: Task,
+            user_prompt: str | Sequence[UserContent] | None,
+            message_history: Sequence[ModelMessage],
+            *,
+            trace: Trace,
+            budget: Budget,
+    ) -> AgentResult | None:
+        """Validate initial context budget before starting the run loop, returning an overflow result if exceeded."""
+        preflight_messages: list[ModelMessage] = list(message_history)
+        if user_prompt is not None:
+            preflight_messages.append(ModelRequest(parts=[UserPromptPart(content=user_prompt)]))
+
+        try:
+            prepare_model_history(
+                preflight_messages,
+                system_prompt=task.system_prompt,
+                limits=self._llm_config.context_limits,
+            )
+        except ContextOverflow as exc:
+            logger.info(
+                'Context overflow: %s (step=0): %s',
+                exc.code,
+                str(exc),
+                extra={'run_id': get_current_run_id() or trace.run_id, 'step': 0},
+            )
+            trace.error(
+                step=0,
+                kind='context_overflow',
+                message=exc.code,
+                latency_ms=0,
+                budget=budget,
+            )
+            return self._finish(
+                trace=trace,
+                budget=budget,
+                reason=TerminationReason.CONTEXT_OVERFLOW,
+                answer=None,
+                history_len=len(task.initial_messages),
+            )
+
+        return None
+
+    async def _maybe_finalize(
+            self,
+            *,
+            base_model: Model,
+            deps: PydanticRunDeps,
+            captured: Sequence[ModelMessage],
+    ) -> tuple[str | None, Finalization]:
+        """Run ``finalize_after_max_steps`` when enabled by policy, not fail-closed, and tool results exist."""
+        if self._policy.fail_closed_on_budget or not (
+                self._policy.finalize_on_max_steps and deps.tools.has_tool_results
+        ):
+            return None, Finalization.NONE
+        return await finalize_after_max_steps(
+            base_model=base_model,
+            deps=deps,
+            captured=captured,
+        )
+
+    async def run(self, task: Task, *, trace: Trace) -> AgentResult:
+        """Execute ``task`` via PydanticAI while leaving ``trace`` closure to ``AgentService``."""
+        budget = Budget(limits=task.budget_limits)
+        user_prompt, message_history = adapt_initial_messages(task.initial_messages)
+
+        overflow_result = self._preflight_context(
+            task,
+            user_prompt,
+            message_history,
+            trace=trace,
+            budget=budget,
+        )
+        if overflow_result is not None:
+            return overflow_result
+
+        base_model = self._resolve_base_model()
+        llm_config = self._llm_config
+        if llm_config.provider is None:
+            inferred = infer_provider(base_model)
+            if inferred is not None:
+                llm_config = replace(llm_config, provider=inferred)
+
+        deps = PydanticRunDeps.create(
+            task=task,
+            trace=trace,
+            budget=budget,
+            policy=self._policy,
+            llm=llm_config,
+            activatable_tools=self._activatable_tools,
+        )
+        instrumented_model = InstrumentedModel(base_model, deps)
+
+        # Defense-in-depth ceiling against Budget regressions: scaling by (max_retries + 1) leaves headroom
+        # if future pydantic-ai versions count internal wrapper retries separately, while total_tokens_limit=None
+        # preserves finalization_overrun and last-step answer preservation on token overrun
+        usage_limits = UsageLimits(
+            request_limit=task.budget_limits.max_steps * (llm_config.retry_settings.max_retries + 1) + 3,
+            total_tokens_limit=None,
+        )
+        tool_retries, output_retries = _compute_retry_limits(
+            task.budget_limits.max_steps,
+            self._policy.repeat_limit,
+        )
+
+        reason: TerminationReason
+        answer: str | None = None
+        finalization = Finalization.NONE
+        answer_outside_captured = False
+
+        with capture_run_messages() as captured:
+            try:
+                try:
+                    async with asyncio.timeout(task.budget_limits.max_seconds):
+                        run_result = await self._agent.run(
+                            user_prompt,
+                            message_history=message_history,
+                            deps=deps,
+                            model=instrumented_model,
+                            usage_limits=usage_limits,
+                            retries={'tools': tool_retries, 'output': output_retries},
+                        )
+                except BaseExceptionGroup as group_exc:
+                    unwrapped = _extract_expected_from_group(group_exc)
+                    if unwrapped is not None:
+                        raise unwrapped from group_exc
+                    raise
+
+                cleaned_output = strip_reasoning_tags(run_result.output)
+                if task.postcondition is not None:
+                    answer = cleaned_output
+                    reason = TerminationReason.DONE
+                else:
+                    answer = cleaned_output
+                    reason = TerminationReason.DONE_UNVERIFIED
+
+            except _PostconditionAbort as exc:
+                reason = TerminationReason.POSTCONDITION_ERROR
+                answer = exc.answer
+
+            except _TerminationAbort as exc:
+                reason = exc.reason
+                answer = exc.answer
+                if reason is TerminationReason.BUDGET_STEPS:
+                    answer, finalization = await self._maybe_finalize(
+                        base_model=base_model,
+                        deps=deps,
+                        captured=captured,
+                    )
+                answer_outside_captured = (
+                        answer is not None and reason is not TerminationReason.POSTCONDITION_FAILED
+                )
+
+            except UsageLimitExceeded:
+                exceeded = budget.exceeded_without_steps()
+                if exceeded is not None:
+                    reason = exceeded
+                    answer = None if self._policy.fail_closed_on_budget else deps.progress.last_text_candidate
+                else:
+                    reason = TerminationReason.BUDGET_STEPS
+                    answer, finalization = await self._maybe_finalize(
+                        base_model=base_model,
+                        deps=deps,
+                        captured=captured,
+                    )
+                    answer_outside_captured = answer is not None
+
+            except TimeoutError as exc:
+                log_internal_exception('PydanticAI run timed out.', exc, step=budget.steps)
+                if budget.remaining_seconds() <= 0:
+                    trace.error(
+                        step=budget.steps,
+                        kind='budget_time',
+                        message=type(exc).__name__,
+                        latency_ms=0,
+                        budget=budget,
+                    )
+                    reason = TerminationReason.BUDGET_TIME
+                else:
+                    trace.error(
+                        step=budget.steps,
+                        kind='llm_timeout',
+                        message=type(exc).__name__,
+                        latency_ms=0,
+                        budget=budget,
+                    )
+                    reason = TerminationReason.LLM_TIMEOUT
+
+            except UnexpectedModelBehavior as exc:
+                log_internal_exception('Unexpected model behavior.', exc, step=budget.steps)
+                if not budget.can_start_step():
+                    reason = TerminationReason.BUDGET_STEPS
+                    answer, finalization = await self._maybe_finalize(
+                        base_model=base_model,
+                        deps=deps,
+                        captured=captured,
+                    )
+                    answer_outside_captured = answer is not None
+                else:
+                    trace.error(
+                        step=budget.steps,
+                        kind='llm_error',
+                        message=type(exc).__name__,
+                        latency_ms=0,
+                        budget=budget,
+                    )
+                    reason = TerminationReason.NO_PROGRESS
+
+            except (ModelHTTPError, AgentRunError) as exc:
+                log_internal_exception('PydanticAI execution error.', exc, step=budget.steps)
+                trace.error(
+                    step=budget.steps,
+                    kind='llm_error',
+                    message=type(exc).__name__,
+                    latency_ms=0,
+                    budget=budget,
+                )
+                reason = TerminationReason.LLM_ERROR
+
+        canonical_final = messages_to_canonical_history(captured)
+        history_len = len(canonical_final) if canonical_final else len(task.initial_messages)
+        if answer_outside_captured:
+            history_len += 1
+
+        return self._finish(
+            trace=trace,
+            budget=budget,
+            reason=reason,
+            answer=answer,
+            history_len=history_len,
+            finalization=finalization,
+        )
+
+    @staticmethod
+    def _finish(
+            *,
+            trace: Trace,
+            budget: Budget,
+            reason: TerminationReason,
+            answer: str | None,
+            history_len: int,
+            finalization: Finalization = Finalization.NONE,
+    ) -> AgentResult:
+        elapsed = budget.elapsed()
+        trace.finish(reason, budget, answer, finalization=finalization, elapsed_seconds=elapsed)
+        return AgentResult(
+            run_id=trace.run_id,
+            agent_name=trace.agent_name,
+            reason=reason,
+            verified=(reason is TerminationReason.DONE),
+            answer=answer,
+            steps=budget.steps,
+            tokens=budget.tokens,
+            cost=round(budget.cost, 6),
+            seconds=round(elapsed, 2),
+            history_len=history_len,
+            trace_path=str(trace.path) if trace.path is not None else None,
+            finalization=finalization,
+        )

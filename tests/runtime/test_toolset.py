@@ -1,0 +1,571 @@
+"""Unit, property-based, and cancellation tests for ToolConcurrencyGate and toolset handler phases."""
+import asyncio
+from collections import Counter, deque
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from _testing import EchoArgs
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from pydantic_ai import ToolFailed
+
+from det_spine import (
+    AgentPolicy,
+    Budget,
+    BudgetLimits,
+    Task,
+    TerminationReason,
+    Tool,
+    ToolOutput,
+    ToolRegistry,
+    Trace,
+    TraceWriter,
+)
+from det_spine.runtime._internal import _TerminationAbort
+from det_spine.runtime.deps import PydanticRunDeps
+from det_spine.runtime.toolset import ToolConcurrencyGate, _make_tool_handler
+
+
+def _make_deps(
+        *,
+        max_concurrent_tools: int = 4,
+        repeat_limit: int = 3,
+        max_seconds: float = 30.0,
+        trace: Trace | None = None,
+        activatable_tools: frozenset[str] = frozenset(),
+) -> tuple[PydanticRunDeps, Trace]:
+    limits = BudgetLimits(max_steps=5, max_seconds=max_seconds, max_tokens=10_000, max_cost=0.5)
+    task = Task(
+        system_prompt='You are a test agent.',
+        initial_messages=[{'role': 'user', 'content': 'hi'}],
+        budget_limits=limits,
+    )
+    resolved_trace = trace if trace is not None else Trace(None)
+    deps = PydanticRunDeps.create(
+        task=task,
+        trace=resolved_trace,
+        budget=Budget(limits=limits),
+        policy=AgentPolicy(
+            empty_limit=2,
+            repeat_limit=repeat_limit,
+            max_concurrent_tools=max_concurrent_tools,
+        ),
+        activatable_tools=activatable_tools,
+    )
+    return deps, resolved_trace
+
+
+# ---------------------------------------------------------------------------
+# ToolConcurrencyGate: validation, writer-preference, cancellation, property
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('bad_limit', [0, -1, True, False], ids=['zero', 'neg', 'true', 'false'])
+def test_tool_concurrency_gate_rejects_invalid_max_concurrent(bad_limit: Any) -> None:
+    """ToolConcurrencyGate fails fast on non-positive or bool max_concurrent."""
+    with pytest.raises(ValueError, match='max_concurrent'):
+        ToolConcurrencyGate(bad_limit)
+
+
+async def test_tool_concurrency_gate_writer_preference_and_cancelled_exclusive_waiter() -> None:
+    """An exclusive waiter blocks new safe callers, and cancelling it wakes queued safe callers without deadlock."""
+    gate = ToolConcurrencyGate(max_concurrent=2)
+    safe1_entered = asyncio.Event()
+    safe1_release = asyncio.Event()
+    safe2_entered = asyncio.Event()
+
+    async def _safe1() -> None:
+        async with gate.slot(concurrency_safe=True):
+            safe1_entered.set()
+            await safe1_release.wait()
+
+    async def _exclusive() -> None:
+        async with gate.slot(concurrency_safe=False):
+            await asyncio.sleep(0)
+
+    async def _safe2() -> None:
+        async with gate.slot(concurrency_safe=True):
+            safe2_entered.set()
+
+    t_safe1 = asyncio.create_task(_safe1())
+    await asyncio.wait_for(safe1_entered.wait(), timeout=2.0)
+
+    t_excl = asyncio.create_task(_exclusive())
+    await asyncio.sleep(0)
+    assert gate._exclusive_waiters == 1
+
+    # Despite active_safe (1) < max_concurrent (2), safe2 must wait behind the exclusive waiter.
+    t_safe2 = asyncio.create_task(_safe2())
+    await asyncio.sleep(0.02)
+    assert not safe2_entered.is_set()
+
+    # Cancelling the waiting exclusive caller decrements _exclusive_waiters and wakes safe2 immediately.
+    t_excl.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_excl
+
+    await asyncio.wait_for(safe2_entered.wait(), timeout=2.0)
+    await asyncio.wait_for(t_safe2, timeout=2.0)
+
+    safe1_release.set()
+    await asyncio.wait_for(t_safe1, timeout=2.0)
+
+    assert gate._active_safe == 0
+    assert gate._exclusive_active is False
+    assert gate._exclusive_waiters == 0
+
+
+@pytest.mark.invariant
+@settings(max_examples=80, deadline=2000)
+@given(
+    max_concurrent=st.integers(min_value=1, max_value=6),
+    schedule=st.lists(
+        st.tuples(
+            st.booleans(),  # concurrency_safe
+            st.integers(min_value=0, max_value=3),  # yields inside slot
+            st.sampled_from(['none', 'cancel_early', 'cancel_late']),
+        ),
+        min_size=1,
+        max_size=18,
+    ),
+)
+def test_property_tool_concurrency_gate_invariants_and_no_deadlocks(
+        max_concurrent: int,
+        schedule: list[tuple[bool, int, str]],
+) -> None:
+    """Under arbitrary safe/unsafe schedules and CancelledError injections, RW invariants hold and no deadlocks occur."""
+
+    async def _run_schedule() -> None:
+        gate = ToolConcurrencyGate(max_concurrent=max_concurrent)
+        active_safe = 0
+        active_exclusive = 0
+
+        def _assert_invariant() -> None:
+            assert (active_exclusive == 1 and active_safe == 0) or (
+                    active_exclusive == 0 and 0 <= active_safe <= max_concurrent
+            )
+            assert (gate._exclusive_active and gate._active_safe == 0) or (
+                    not gate._exclusive_active and 0 <= gate._active_safe <= max_concurrent
+            )
+
+        async def _worker(is_safe: bool, yields: int) -> None:
+            nonlocal active_safe, active_exclusive
+            async with gate.slot(concurrency_safe=is_safe):
+                if is_safe:
+                    active_safe += 1
+                else:
+                    active_exclusive += 1
+                try:
+                    _assert_invariant()
+                    for _ in range(yields):
+                        await asyncio.sleep(0)
+                        _assert_invariant()
+                finally:
+                    if is_safe:
+                        active_safe -= 1
+                    else:
+                        active_exclusive -= 1
+                    _assert_invariant()
+
+        tasks: list[tuple[asyncio.Task[None], str]] = []
+        for is_safe, yields, cancel_mode in schedule:
+            tasks.append((asyncio.create_task(_worker(is_safe, yields)), cancel_mode))
+
+        # Inject early cancellations (often while tasks are queued in Condition.wait_for)
+        await asyncio.sleep(0)
+        for task, cancel_mode in tasks:
+            if cancel_mode == 'cancel_early' and not task.done():
+                task.cancel()
+
+        # Inject late cancellations (often while tasks are active inside the slot)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        for task, cancel_mode in tasks:
+            if cancel_mode == 'cancel_late' and not task.done():
+                task.cancel()
+
+        outcomes = await asyncio.wait_for(
+            asyncio.gather(*(task for task, _ in tasks), return_exceptions=True),
+            timeout=5.0,
+        )
+        for (_, cancel_mode), outcome in zip(tasks, outcomes):
+            if cancel_mode == 'none':
+                assert outcome is None
+            else:
+                assert outcome is None or isinstance(outcome, asyncio.CancelledError)
+
+        assert active_safe == 0
+        assert active_exclusive == 0
+        assert gate._active_safe == 0
+        assert gate._exclusive_active is False
+        assert gate._exclusive_waiters == 0
+
+        # Final liveness probe: both shared and exclusive slots remain acquirable after cancellations.
+        async with gate.slot(concurrency_safe=False):
+            assert gate._exclusive_active is True
+        async with gate.slot(concurrency_safe=True):
+            assert gate._active_safe == 1
+
+    asyncio.run(_run_schedule())
+
+
+@pytest.mark.stress
+async def test_tool_concurrency_gate_high_contention_stress() -> None:
+    """High-contention mixed stress test across 120 concurrent safe/unsafe callers preserves RW invariants without deadlocks."""
+    max_concurrent = 4
+    gate = ToolConcurrencyGate(max_concurrent=max_concurrent)
+    active_safe = 0
+    active_exclusive = 0
+    peak_safe = 0
+    completed = 0
+
+    async def _worker(idx: int) -> None:
+        nonlocal active_safe, active_exclusive, peak_safe, completed
+        is_safe = idx % 5 != 0
+        async with gate.slot(concurrency_safe=is_safe):
+            if is_safe:
+                active_safe += 1
+                peak_safe = max(peak_safe, active_safe)
+            else:
+                active_exclusive += 1
+            try:
+                assert (active_exclusive == 1 and active_safe == 0) or (
+                        active_exclusive == 0 and active_safe <= max_concurrent
+                )
+                await asyncio.sleep(0.001)
+            finally:
+                if is_safe:
+                    active_safe -= 1
+                else:
+                    active_exclusive -= 1
+                completed += 1
+
+    tasks = [asyncio.create_task(_worker(i)) for i in range(120)]
+    await asyncio.sleep(0.003)
+    cancelled_indices = {i for i in range(0, 120, 11)}
+    for idx in cancelled_indices:
+        if not tasks[idx].done():
+            tasks[idx].cancel()
+
+    outcomes = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5.0)
+    for idx, outcome in enumerate(outcomes):
+        if idx in cancelled_indices:
+            assert outcome is None or isinstance(outcome, asyncio.CancelledError)
+        else:
+            assert outcome is None
+
+    assert peak_safe > 1
+    assert peak_safe <= max_concurrent
+    assert completed >= 120 - len(cancelled_indices)
+    assert gate._active_safe == 0
+    assert gate._exclusive_active is False
+    assert gate._exclusive_waiters == 0
+
+
+# ---------------------------------------------------------------------------
+# _make_tool_handler: fp_locks cancellation, property & Phase 2/3 invariants
+# ---------------------------------------------------------------------------
+
+@pytest.mark.invariant
+@settings(max_examples=80, deadline=2000)
+@given(
+    repeat_limit=st.integers(min_value=1, max_value=4),
+    max_concurrent_tools=st.integers(min_value=1, max_value=4),
+    failing_keys=st.frozensets(st.sampled_from(['a', 'b', 'c'])),
+    calls=st.lists(
+        st.tuples(
+            st.sampled_from(['a', 'b', 'c']),
+            st.integers(min_value=0, max_value=2),
+        ),
+        min_size=1,
+        max_size=14,
+    ),
+)
+def test_property_fp_locks_enforce_repeat_limit_and_failed_actions_invariants(
+        repeat_limit: int,
+        max_concurrent_tools: int,
+        failing_keys: frozenset[str],
+        calls: list[tuple[str, int]],
+) -> None:
+    """Under concurrent duplicate/distinct calls, fp_locks serializes identical fingerprints and enforces repeat_limit and failed_actions."""
+
+    async def _run_batch() -> None:
+        occurrences = Counter(key for key, _ in calls)
+        yield_queues: dict[str, deque[int]] = {'a': deque(), 'b': deque(), 'c': deque()}
+        for key, yields in calls:
+            yield_queues[key].append(yields)
+
+        active_per_key: Counter[str] = Counter()
+        peak_per_key: Counter[str] = Counter()
+        invocations_per_key: Counter[str] = Counter()
+
+        async def _fn(value: str = 'ok') -> str:
+            active_per_key[value] += 1
+            peak_per_key[value] = max(peak_per_key[value], active_per_key[value])
+            invocations_per_key[value] += 1
+            try:
+                yields = yield_queues[value].popleft() if yield_queues[value] else 0
+                for _ in range(yields):
+                    await asyncio.sleep(0)
+                if value in failing_keys:
+                    raise RuntimeError(f'boom:{value}')
+                return f'OK:{value}'
+            finally:
+                active_per_key[value] -= 1
+
+        tool = Tool(name='echo', description='Echo', fn=_fn, args_model=EchoArgs, concurrency_safe=True)
+        registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
+        handler = _make_tool_handler(tool, registry)
+        deps, trace = _make_deps(
+            max_concurrent_tools=max_concurrent_tools,
+            repeat_limit=repeat_limit,
+        )
+        deps.budget.steps = 1
+
+        with trace:
+            tasks = [
+                asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id=f'c{idx}'), value=key))
+                for idx, (key, _) in enumerate(calls)
+            ]
+            outcomes = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5.0)
+
+        assert all(peak <= 1 for peak in peak_per_key.values())
+        assert all(cnt == 0 for cnt in active_per_key.values())
+        assert all(count <= repeat_limit + 1 for count in deps.tools.action_counts.values())
+
+        for key, count in occurrences.items():
+            if key in failing_keys:
+                assert invocations_per_key[key] <= 1
+            else:
+                assert invocations_per_key[key] <= min(count, repeat_limit)
+
+        has_overflow = any(cnt > repeat_limit for cnt in occurrences.values())
+        if not has_overflow:
+            assert deps.progress.termination_reason is None
+            for (key, _), outcome in zip(calls, outcomes, strict=True):
+                if key in failing_keys:
+                    assert isinstance(outcome, ToolFailed)
+                else:
+                    assert outcome == f'OK:{key}'
+            for key, count in occurrences.items():
+                expected_invocations = 1 if key in failing_keys else count
+                assert invocations_per_key[key] == expected_invocations
+        else:
+            assert deps.progress.termination_reason is TerminationReason.REPEATED_ACTION
+            assert any(
+                isinstance(o, _TerminationAbort) and o.reason is TerminationReason.REPEATED_ACTION
+                for o in outcomes
+            )
+            for outcome in outcomes:
+                assert isinstance(outcome, (str, ToolFailed)) or (
+                        isinstance(outcome, _TerminationAbort)
+                        and outcome.reason is TerminationReason.REPEATED_ACTION
+                )
+
+        assert not any(lock.locked() for lock in deps.tools.fp_locks.values())
+        assert deps.tools.gate._active_safe == 0
+        assert deps.tools.gate._exclusive_active is False
+        assert deps.tools.gate._exclusive_waiters == 0
+
+    asyncio.run(_run_batch())
+
+
+async def test_fp_lock_releases_cleanly_when_first_identical_call_is_cancelled() -> None:
+    """When the first identical call holding fp_lock is cancelled, the waiting second call acquires it and completes."""
+    first_entered = asyncio.Event()
+    calls = 0
+
+    async def _fn(value: str = 'ok') -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_entered.set()
+            await asyncio.Event().wait()
+        return f'second:{value}'
+
+    tool = Tool(name='echo', description='Echo', fn=_fn, args_model=EchoArgs, concurrency_safe=True)
+    registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
+    handler = _make_tool_handler(tool, registry)
+    deps, trace = _make_deps(max_concurrent_tools=4, repeat_limit=3)
+
+    with trace:
+        t1 = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='c1'), value='dup'))
+        await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+
+        t2 = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='c2'), value='dup'))
+        await asyncio.sleep(0.02)
+        assert not t2.done()
+        assert calls == 1
+
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+
+        result = await asyncio.wait_for(t2, timeout=2.0)
+
+    assert result == 'second:dup'
+    assert calls == 2
+
+
+@pytest.mark.parametrize(
+    'existing_reason',
+    [TerminationReason.BUDGET_COST, TerminationReason.REPEATED_ACTION],
+    ids=['budget_cost', 'repeated_action'],
+)
+async def test_phase2_and_phase3_prioritize_budget_time_over_lower_termination_reason(
+        monkeypatch: pytest.MonkeyPatch,
+        existing_reason: TerminationReason,
+) -> None:
+    """Phases 2 and 3 merge termination_reason by priority so BUDGET_TIME supersedes lower-priority reasons."""
+    first_entered = asyncio.Event()
+    first_release = asyncio.Event()
+    second_invoked = False
+    clock = {'elapsed': 0.0}
+
+    monkeypatch.setattr(Budget, 'elapsed', lambda self: clock['elapsed'])
+
+    async def _first_fn(value: str = 'ok') -> str:
+        first_entered.set()
+        await first_release.wait()
+        return f'first:{value}'
+
+    async def _second_fn(value: str = 'ok') -> str:
+        nonlocal second_invoked
+        second_invoked = True
+        return f'second:{value}'
+
+    first_tool = Tool(name='first', description='First', fn=_first_fn, args_model=EchoArgs, concurrency_safe=True)
+    second_tool = Tool(name='second', description='Second', fn=_second_fn, args_model=EchoArgs, concurrency_safe=True)
+    registry = ToolRegistry([first_tool, second_tool], default_timeout_seconds=5.0, max_output_chars=1000)
+    h1 = _make_tool_handler(first_tool, registry)
+    h2 = _make_tool_handler(second_tool, registry)
+    deps, trace = _make_deps(max_concurrent_tools=1, repeat_limit=3, max_seconds=10.0)
+
+    with trace:
+        t1 = asyncio.create_task(h1(SimpleNamespace(deps=deps, tool_call_id='c1'), value='a'))
+        await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+
+        # t2 passes Phase 1 while clock is 0.0 and queues on tools.gate (max_concurrent=1).
+        t2 = asyncio.create_task(h2(SimpleNamespace(deps=deps, tool_call_id='c2'), value='b'))
+        await asyncio.sleep(0.02)
+        assert not t2.done()
+
+        # Simulate a sibling tool setting a lower-priority reason while wall-clock time also expires.
+        deps.progress.termination_reason = existing_reason
+        clock['elapsed'] = 20.0
+        first_release.set()
+
+        with pytest.raises(_TerminationAbort) as exc1:
+            await t1
+        with pytest.raises(_TerminationAbort) as exc2:
+            await t2
+
+    assert exc1.value.reason is TerminationReason.BUDGET_TIME
+    assert exc2.value.reason is TerminationReason.BUDGET_TIME
+    assert deps.progress.termination_reason is TerminationReason.BUDGET_TIME
+    assert second_invoked is False
+
+
+async def test_phase3_records_trace_and_state_even_when_termination_reason_already_set(
+        tmp_path: Path,
+) -> None:
+    """In-flight parallel tools still record Trace.tool and update run state when a sibling sets termination_reason."""
+    both_entered = asyncio.Event()
+    release_both = asyncio.Event()
+    entered_count = 0
+
+    async def _ok_fn(value: str = 'ok') -> ToolOutput:
+        nonlocal entered_count
+        entered_count += 1
+        if entered_count == 2:
+            both_entered.set()
+        await release_both.wait()
+        return ToolOutput(content=f'OK:{value}', activate_tools=('extra_tool',))
+
+    async def _fail_fn(value: str = 'ok') -> str:
+        nonlocal entered_count
+        del value
+        entered_count += 1
+        if entered_count == 2:
+            both_entered.set()
+        await release_both.wait()
+        raise RuntimeError('permanent boom')
+
+    ok_tool = Tool(name='ok_tool', description='OK', fn=_ok_fn, args_model=EchoArgs, concurrency_safe=True)
+    fail_tool = Tool(name='fail_tool', description='Fail', fn=_fail_fn, args_model=EchoArgs, concurrency_safe=True)
+    registry = ToolRegistry([ok_tool, fail_tool], default_timeout_seconds=5.0, max_output_chars=1000)
+    h_ok = _make_tool_handler(ok_tool, registry)
+    h_fail = _make_tool_handler(fail_tool, registry)
+
+    with TraceWriter(tmp_path / 'runs_phase3') as writer:
+        trace = Trace(writer)
+        deps, _ = _make_deps(
+            max_concurrent_tools=4,
+            repeat_limit=3,
+            trace=trace,
+            activatable_tools=frozenset({'extra_tool'}),
+        )
+        deps.budget.steps = 1
+        deps.tools.tool_call_order = {'c_ok': (1, 0), 'c_fail': (1, 1)}
+
+        with trace:
+            t_ok = asyncio.create_task(h_ok(SimpleNamespace(deps=deps, tool_call_id='c_ok'), value='one'))
+            t_fail = asyncio.create_task(h_fail(SimpleNamespace(deps=deps, tool_call_id='c_fail'), value='two'))
+            await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+
+            deps.progress.termination_reason = TerminationReason.BUDGET_COST
+            release_both.set()
+
+            with pytest.raises(_TerminationAbort) as exc_ok:
+                await t_ok
+            with pytest.raises(_TerminationAbort) as exc_fail:
+                await t_fail
+
+        assert writer.flush()
+        records = trace.records()
+
+    assert exc_ok.value.reason is TerminationReason.BUDGET_COST
+    assert exc_fail.value.reason is TerminationReason.BUDGET_COST
+    assert deps.tools.has_tool_results is True
+    assert deps.tools.last_tool_ok == 'OK:one'
+    assert deps.tools.last_tool_ok_order == (1, 0)
+    assert 'extra_tool' in deps.tools.activated_tools
+    assert registry.fingerprint({'name': 'fail_tool', 'arguments': {'value': 'two'}}) in deps.tools.failed_actions
+
+    tool_records = [r for r in records if r['t'] == 'tool']
+    assert {(r['tool'], r['status']) for r in tool_records} == {
+        ('ok_tool', 'ok'),
+        ('fail_tool', 'error'),
+    }
+
+
+async def test_last_tool_ok_follows_batch_declaration_order_not_completion_order() -> None:
+    """When an earlier-declared tool finishes after a later-declared tool, last_tool_ok keeps the later-declared result."""
+    second_finished = asyncio.Event()
+
+    async def _ordered_fn(value: str = 'ok') -> str:
+        if value == 'first':
+            await asyncio.wait_for(second_finished.wait(), timeout=2.0)
+            return 'RES:first'
+        return 'RES:second'
+
+    tool = Tool(name='echo', description='Echo', fn=_ordered_fn, args_model=EchoArgs, concurrency_safe=True)
+    registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
+    handler = _make_tool_handler(tool, registry)
+    deps, trace = _make_deps(max_concurrent_tools=4, repeat_limit=3)
+    deps.budget.steps = 1
+    deps.tools.tool_call_order = {'c0': (1, 0), 'c1': (1, 1)}
+
+    with trace:
+        t0 = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='c0'), value='first'))
+        t1 = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='c1'), value='second'))
+
+        res1 = await asyncio.wait_for(t1, timeout=2.0)
+        second_finished.set()
+        res0 = await asyncio.wait_for(t0, timeout=2.0)
+
+    assert res0 == 'RES:first'
+    assert res1 == 'RES:second'
+    assert deps.tools.last_tool_ok == 'RES:second'
+    assert deps.tools.last_tool_ok_order == (1, 1)

@@ -1,0 +1,242 @@
+"""Unit tests for provider inference, OpenAI model construction, and adaptive model settings in det_spine.runtime.models."""
+from collections.abc import Mapping
+from typing import Any
+
+import openai
+import pytest
+from _testing import model_dict
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles.openai import OpenAIModelProfile
+from pydantic_ai.providers.openai import OpenAIProvider
+
+import det_spine.runtime.models as runtime_models_mod
+from det_spine import (
+    Budget,
+    BudgetLimits,
+    ModelSettings,
+    create_openai_chat_model,
+    create_openai_responses_model,
+)
+from det_spine.runtime.models import (
+    build_effective_model_settings,
+    infer_provider,
+    resolve_configured_max_tokens,
+)
+
+
+def _make_function_model(settings: dict[str, Any] | None = None) -> FunctionModel:
+    def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        return ModelResponse(parts=[TextPart(content='ok')])
+
+    return FunctionModel(_handler, model_name='fake-fn', settings=settings)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# infer_provider: direct models, WrapperModel unwrapping, and cycle safety
+# ---------------------------------------------------------------------------
+
+async def test_infer_provider_recognizes_direct_and_wrapped_openai_responses_model() -> None:
+    """OpenAIResponsesModel returns 'openai' directly and through single or nested WrapperModel layers."""
+    settings = ModelSettings.model_validate(model_dict(model_name='gpt-4o-mini'))
+    client = openai.AsyncOpenAI(api_key='test-key', timeout=None, max_retries=0)
+    try:
+        base_model = create_openai_responses_model(settings, client=client)
+        single_wrapped = WrapperModel(base_model)
+        nested_wrapped = WrapperModel(WrapperModel(single_wrapped))
+
+        assert infer_provider(base_model) == 'openai'
+        assert infer_provider(single_wrapped) == 'openai'
+        assert infer_provider(nested_wrapped) == 'openai'
+    finally:
+        await client.close()
+
+
+async def test_infer_provider_recognizes_direct_and_wrapped_openai_chat_model() -> None:
+    """OpenAIChatModel returns 'openai' directly and through single or nested WrapperModel layers."""
+    client = openai.AsyncOpenAI(api_key='test-key', timeout=None, max_retries=0)
+    try:
+        chat_model = OpenAIChatModel('gpt-4o-mini', provider=OpenAIProvider(openai_client=client))
+        single_wrapped = WrapperModel(chat_model)
+        nested_wrapped = WrapperModel(WrapperModel(single_wrapped))
+
+        assert infer_provider(chat_model) == 'openai'
+        assert infer_provider(single_wrapped) == 'openai'
+        assert infer_provider(nested_wrapped) == 'openai'
+    finally:
+        await client.close()
+
+
+def test_infer_provider_returns_none_for_unknown_and_wrapped_unknown_models() -> None:
+    """Non-OpenAI models return None both directly and when wrapped in WrapperModel."""
+    fn_model = _make_function_model()
+
+    assert infer_provider(fn_model) is None
+    assert infer_provider(WrapperModel(fn_model)) is None
+    assert infer_provider(WrapperModel(WrapperModel(fn_model))) is None
+
+
+def test_infer_provider_terminates_cleanly_on_cyclic_wrapper_models() -> None:
+    """Self-referential and mutual WrapperModel cycles terminate without infinite loops and return None."""
+    fn_model = _make_function_model()
+
+    self_cycle = WrapperModel(fn_model)
+    self_cycle.wrapped = self_cycle
+    assert infer_provider(self_cycle) is None
+
+    wrapper_a = WrapperModel(fn_model)
+    wrapper_b = WrapperModel(wrapper_a)
+    wrapper_a.wrapped = wrapper_b
+    assert infer_provider(wrapper_a) is None
+
+
+# ---------------------------------------------------------------------------
+# create_openai_responses_model & create_openai_chat_model: client validation and settings
+# ---------------------------------------------------------------------------
+
+async def test_create_openai_responses_model_delegates_to_validate_openai_client() -> None:
+    """create_openai_responses_model rejects a misconfigured AsyncOpenAI client via validate_openai_client."""
+    settings = ModelSettings.model_validate(model_dict(model_name='gpt-6-luna'))
+    client = openai.AsyncOpenAI(api_key='test-key', timeout=None, max_retries=1)
+    try:
+        with pytest.raises(ValueError, match='max_retries'):
+            create_openai_responses_model(settings, client=client)
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    ('client_kwargs', 'expected_match'),
+    [
+        ({'timeout': None, 'max_retries': 1}, 'max_retries'),
+        ({'max_retries': 0}, 'timeout'),
+    ],
+    ids=['max_retries_1', 'default_timeout'],
+)
+async def test_create_openai_chat_model_delegates_to_validate_openai_client(
+        client_kwargs: dict[str, Any],
+        expected_match: str,
+) -> None:
+    """create_openai_chat_model rejects misconfigured AsyncOpenAI clients via validate_openai_client."""
+    settings = ModelSettings.model_validate(model_dict(model_name='gpt-6-luna'))
+    client = openai.AsyncOpenAI(api_key='test-key', **client_kwargs)
+    try:
+        with pytest.raises(ValueError, match=expected_match):
+            create_openai_chat_model(settings, client=client)
+    finally:
+        await client.close()
+
+
+async def test_create_openai_chat_model_maps_settings_profile_and_lazy_export() -> None:
+    """create_openai_chat_model maps ModelSettings without openai_store, forwards profile, and matches lazy export."""
+    assert create_openai_chat_model is runtime_models_mod.create_openai_chat_model
+
+    client = openai.AsyncOpenAI(api_key='test-key', timeout=None, max_retries=0)
+    try:
+        full_settings = ModelSettings.model_validate(
+            model_dict(
+                model_name='gpt-6-luna',
+                temperature=0.25,
+                reasoning_effort='low',
+                max_tokens=512,
+            )
+        )
+        legacy_profile = OpenAIModelProfile(openai_chat_supports_max_completion_tokens=False)
+        chat_model = create_openai_chat_model(full_settings, client=client, profile=legacy_profile)
+
+        assert isinstance(chat_model, OpenAIChatModel)
+        assert chat_model.model_name == 'gpt-6-luna'
+        assert infer_provider(chat_model) == 'openai'
+        assert resolve_configured_max_tokens(chat_model) == 512
+        assert chat_model.settings == {
+            'max_tokens': 512,
+            'temperature': 0.25,
+            'openai_reasoning_effort': 'low',
+        }
+        assert 'openai_store' not in chat_model.settings
+        profile = chat_model.profile
+        supports_max_completion_tokens = (
+            profile.get('openai_chat_supports_max_completion_tokens')
+            if isinstance(profile, Mapping)
+            else getattr(profile, 'openai_chat_supports_max_completion_tokens', None)
+        )
+        assert supports_max_completion_tokens is False
+
+        minimal_settings = ModelSettings.model_validate(
+            model_dict(
+                model_name='gpt-6-luna',
+                temperature=None,
+                reasoning_effort=None,
+                max_tokens=256,
+            )
+        )
+        minimal_model = create_openai_chat_model(minimal_settings, client=client)
+        assert minimal_model.settings == {'max_tokens': 256}
+        assert 'temperature' not in minimal_model.settings
+        assert 'openai_reasoning_effort' not in minimal_model.settings
+        assert 'openai_store' not in minimal_model.settings
+    finally:
+        await client.close()
+
+
+# ---------------------------------------------------------------------------
+# Adaptive per-call max_tokens clamping
+# ---------------------------------------------------------------------------
+
+def test_resolve_configured_max_tokens_unwraps_wrappers_and_stays_cycle_safe() -> None:
+    """resolve_configured_max_tokens prefers request_settings, unwraps WrapperModel, and terminates on cycles."""
+    base = _make_function_model({'max_tokens': 2048})
+    wrapped = WrapperModel(WrapperModel(base))
+
+    assert resolve_configured_max_tokens(wrapped, None) == 2048
+    assert resolve_configured_max_tokens(wrapped, {'max_tokens': 512}) == 512  # type: ignore[arg-type]
+    assert resolve_configured_max_tokens(wrapped, {'max_tokens': 0}) == 2048  # type: ignore[arg-type]
+    assert resolve_configured_max_tokens(wrapped, {'max_tokens': True}) == 2048  # type: ignore[arg-type]
+
+    no_max = _make_function_model({'temperature': 0.2})
+    cyclic = WrapperModel(no_max)
+    cyclic.wrapped = cyclic
+    assert resolve_configured_max_tokens(cyclic, None) is None
+
+
+def test_build_effective_model_settings_clamps_max_tokens_and_preserves_other_keys() -> None:
+    """build_effective_model_settings clamps max_tokens to remaining_tokens while preserving base settings."""
+    budget = Budget(limits=BudgetLimits(max_steps=3, max_seconds=30.0, max_tokens=1000, max_cost=0.5))
+    model = _make_function_model({'max_tokens': 800, 'temperature': 0.1})
+
+    # (A) remaining_tokens (1000) > configured max_tokens (800) -> keeps 800
+    s_under = build_effective_model_settings(
+        model=model,
+        budget=budget,
+        timeout=12.5,
+        base_settings=model.settings,
+    )
+    assert s_under['timeout'] == 12.5
+    assert s_under['max_tokens'] == 800
+    assert s_under['temperature'] == 0.1  # type: ignore[typeddict-item]
+
+    # (B) remaining_tokens (350) < configured max_tokens (800) -> clamps to 350
+    budget.tokens = 650
+    s_clamped = build_effective_model_settings(
+        model=model,
+        budget=budget,
+        timeout=8.0,
+        base_settings=model.settings,
+    )
+    assert s_clamped['timeout'] == 8.0
+    assert s_clamped['max_tokens'] == 350
+    assert s_clamped['temperature'] == 0.1  # type: ignore[typeddict-item]
+
+    # (C) External model with no configured max_tokens -> bounds by remaining_tokens (350)
+    unbounded_model = _make_function_model(None)
+    s_unbounded = build_effective_model_settings(
+        model=unbounded_model,
+        budget=budget,
+        timeout=5.0,
+        base_settings=None,
+    )
+    assert s_unbounded['timeout'] == 5.0
+    assert s_unbounded['max_tokens'] == 350

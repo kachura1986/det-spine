@@ -1,0 +1,344 @@
+# Operational Manual
+
+Practical guidelines and runtime caveats for configuring parallel tools, tool contracts, providers, retries, context limits, dynamic tool search, JSONL tracing, logging correlation, reasoning models, and production outcome routing in `det_spine`.
+
+- [Parallel Tools & Two-Level Concurrency](#parallel-tools--two-level-concurrency)
+- [Tool Contracts](#tool-contracts)
+- [Providers, Retries & Fail-Closed Guardrails](#providers-retries--fail-closed-guardrails)
+  - [Hardened Profile](#hardened-profile)
+- [Context Limits](#context-limits)
+- [BM25 Search Scope](#bm25-search-scope)
+- [JSONL Trace Anatomy & `TraceWriter` Limits](#jsonl-trace-anatomy--tracewriter-limits)
+- [Logging & `run_id` Correlation](#logging--run_id-correlation)
+- [Tuning for Reasoning & Frontier Models](#tuning-for-reasoning--frontier-models)
+- [Routing Outcomes in Production](#routing-outcomes-in-production)
+
+---
+
+## Parallel Tools & Two-Level Concurrency
+
+**Applies to:** `Tool(..., concurrency_safe=True)`, `AgentPolicy.max_concurrent_tools`, `AgentConfig.max_concurrent_runs`, and `build_agent_services(..., agent_semaphores=...)`
+
+### Two-Level Run Concurrency
+
+`det_spine` supports an optional per-agent (or agent-group) semaphore in addition to the global concurrency limit:
+
+- Configure a per-agent cap in YAML via `AgentConfig.max_concurrent_runs` **or** inject explicit shared semaphores via `build_agent_services(..., agent_semaphores={"slow_agent": sem})` (mutually exclusive per agent; must be a distinct instance from the global `semaphore`).
+- `AgentService.run()` always acquires permits in fixed order **`agent_semaphore` → global `semaphore`** under a single shared `queue_timeout_seconds` deadline, rolling back any partially acquired permit on timeout or cancellation. This prevents a burst of requests to one slow agent from starving the global pool.
+- `BudgetLimits.max_seconds` starts **after** both slots are acquired, so queue wait is excluded from the run budget.
+
+### Parallel Tool Execution Within a Batch
+
+By default, every `Tool` runs **exclusively** (`concurrency_safe=False`). Within a single LLM step returning multiple tool calls, `det_spine` coordinates execution through a writer-preference reader/writer gate (`ToolConcurrencyGate`):
+
+- `concurrency_safe=True` tools run concurrently up to `AgentPolicy.max_concurrent_tools` (default `4`, valid range `1..32`).
+- `concurrency_safe=False` tools wait for active safe calls to finish, block new safe callers while waiting (preventing writer starvation), and run alone.
+- Identical calls within a batch (same tool name + normalized arguments fingerprint) are automatically serialized via per-fingerprint locks (`fp_locks`), so `failed_actions` caching and `repeat_limit` remain exact.
+
+### Checklist Before Enabling Parallel Execution
+
+Enable `concurrency_safe=True` **only** when all of the following hold:
+
+1. **No side effects (or strict idempotency):** The tool performs read-only lookups (CRM/ERP queries, SQL `SELECT`, search, `get_datetime`) or strictly idempotent operations where overlapping execution cannot corrupt external state or double-apply mutations.
+2. **No shared mutable state:** The tool does not mutate shared in-memory objects (e.g. a non-thread-safe SQLite connection, shared list/dict accumulator, or mutable client state) without its own synchronization.
+3. **Read-only `ToolContext.metadata`:** `ToolContext.metadata` is exposed via `MappingProxyType` (shallow-immutable). Do not mutate nested mutable objects inside `metadata` across concurrent tool calls.
+4. **Upstream rate limits & connection pools:** Size `AgentPolicy.max_concurrent_tools` together with your run limits. Worst-case concurrent backend calls from one agent are bounded by **`min(agent_limit, global_limit) * max_concurrent_tools`** (or `global_limit * max_concurrent_tools` when no per-agent limit is set). Keep this within your database connection pool and downstream API rate limits.
+
+### Runtime Guarantees on Parallel Batches
+
+- **Deterministic fallback ordering:** `last_tool_ok` (used by `Finalization.FALLBACK`) is selected by the tool's `(step, index)` declaration order in the model response, not by which coroutine happened to finish last.
+- **Zero-drop tracing on batch abort:** If one tool in a parallel batch aborts the run (e.g. `REPEATED_ACTION` or `BUDGET_COST`), sibling tools that already finished execution still record `Trace.tool(...)` and update `has_tool_results` / `failed_actions` / `activated_tools` before propagating the abort.
+- **Fan-out cap:** `AgentPolicy.max_tool_calls_per_step` defaults to `8` (`DEFAULT_MAX_TOOL_CALLS_PER_STEP`) to prevent a model from emitting dozens of tool calls in a single step; adjust it or pass `None` (`null` in YAML) to disable.
+
+---
+
+## Tool Contracts
+
+**Applies to:** `ToolDomainError`, `ToolErrorCode.DOMAIN_REFUSED`, `Tool(..., strict=True)`, and tool output truncation
+
+### Controlled Business Refusals (`ToolDomainError`)
+
+Uncaught exceptions inside a tool are logged via `logger.error` with a full traceback and converted into a generic `"failed due to an internal error"` message. For expected domain or business refusals (e.g. an order is already refunded, insufficient balance, or access policy rejection), raise (or return) `ToolDomainError`:
+
+```python
+from det_spine import ToolDomainError
+
+
+async def refund_order(order_id: str) -> str:
+    if is_already_refunded(order_id):
+        raise ToolDomainError(
+            f"Order {order_id} has already been refunded.",
+            hint="Ask the user to confirm another order ID.",
+            retryable=False,
+        )
+    ...
+```
+
+- **Model & retry semantics:** `retryable=False` (default) caches the `(tool, args)` fingerprint in `failed_actions` and surfaces `ToolFailed` so identical retries are blocked; `retryable=True` surfaces `ModelRetry` without caching so the model can retry after `retry_after` seconds.
+- **Clean application logs:** Both raised/returned `ToolDomainError` and directly returned `ToolError` pass through `domain_refusal_result()` without `logger.error` tracebacks (preserving `is_user_message=True` for Zero-PII trace hashing): `ToolErrorCode.EXECUTION_FAILED` and `ToolErrorCode.TEMPORARY_FAILURE` log at `WARNING`, while all other codes (including the default `ToolErrorCode.DOMAIN_REFUSED`) log at `DEBUG` — always with `run_id`, `tool`, `error_code`, and `retryable` in `extra`.
+- **Zero-PII trace protection:** Because domain refusal messages often contain user or entity identifiers, `Trace.tool()` redacts `message` to `None` and stores only `error_hash` and `error_chars` computed from the model-facing `ToolError.message` *after* its 2,000-character truncation (unlike `unexpected_error` and `postcondition_error`, which hash the full `str(exc)`). `ToolErrorCode.UNKNOWN_TOOL` is forbidden on `ToolDomainError` and returned `ToolError` values.
+
+### Strict Tool Schemas (`Tool.strict`)
+
+Setting `Tool(..., strict=True)` forwards `strict=True` in the provider `ToolDefinition` to enable OpenAI Structured Outputs schema enforcement. `Tool` and `ToolRegistry` validate the generated JSON Schema fail-fast at initialization and reject schemas that violate provider strict-mode constraints:
+
+1. **Closed object schemas (`additionalProperties: false`):** Every object node in the schema (the root `args_model`, nested `BaseModel`s, list-item models, and `anyOf`/`oneOf` branches) must declare `ConfigDict(extra='forbid')`. Free-form `dict[str, Any]` fields omit `additionalProperties: false` and are rejected.
+2. **All properties listed in `required`:** Optional fields with default values (e.g. `limit: int = 10`) are omitted from `required` in JSON Schema and are rejected when `strict=True`. Use required nullable fields without a default (`limit: int | None`) instead.
+3. **Empty argument models:** Zero-argument tools (`class EmptyArgs(BaseModel): model_config = ConfigDict(extra='forbid')`) automatically receive `"required": []` when prepared for the model.
+
+### Output Truncation Contract
+
+`ToolRegistry.invoke()` caps every tool return to `min(tool.max_output_chars or tool_defaults.max_output_chars, 500_000)` characters (the **500,000-character** hard memory ceiling applies even when `Tool(..., truncate=False)`):
+
+- **`str` returns (including pre-serialized JSON):** Truncated in place with a 2/3 head + 1/3 tail around `…[truncated N chars]…`. If a tool returns a JSON string that exceeds the cap, plain-text truncation will break JSON syntax.
+- **`dict` / `list` / Pydantic / dataclass returns:** Normalized to JSON-safe values (cycles → `"<cycle>"`, non-finite floats → `"nan"`/`"inf"`, deep nesting → `"<max-depth>"`) and shrunk in structure-preserving priority order so the output remains **valid JSON** whenever `max_chars >= 1` and preserves the **outer container type** (`[]` / `{}`) whenever `max_chars >= 2`:
+  - **Lists:** drops trailing items and appends `{"_truncated": true, "returned": K, "total": N}` (preserving `total` across repeated history trims).
+  - **Dicts:** recurses into the largest nested container first, then truncates long strings (`"...[truncated N chars]"`), then drops whole fields and records their names in `"_truncated_fields"` (or `"_truncated_fields_1"` on key collision).
+- **Rule of thumb:** Return `dict` or `list` from async tools whenever structured data may exceed `max_output_chars` or `ContextLimits.per_tool_msg_limit`.
+
+---
+
+## Providers, Retries & Fail-Closed Guardrails
+
+**Applies to:** `create_openai_responses_model`, `create_openai_chat_model`, `AgentConfig.retry` (`RetrySettings`), `ModelSettings.strict_usage`, and `AgentPolicy` (`fail_closed_on_budget`, `postcondition_limit`, `truncation_limit`)
+
+### Responses API vs. Chat Completions Gateways
+
+Both factories validate `AsyncOpenAI(..., max_retries=0, timeout=None)` — or a connect-only **`httpx2.Timeout(None, connect=...)`** (specifically `httpx2`, **not** `httpx`; `validate_openai_client()` rejects `httpx.Timeout` with `ValueError`) — fail-fast:
+
+- **`create_openai_responses_model(settings, client=client)`:** Targets `/v1/responses` and enforces `openai_store=False` so prompts and outputs are not persisted upstream.
+- **`create_openai_chat_model(settings, client=client, profile=None)`:** Targets `/v1/chat/completions` and intentionally **omits** `openai_store` because strict OpenAI-compatible gateways (vLLM, Ollama, TGI, Mistral) reject an unknown `store` field with HTTP 400. For gateways that require legacy `max_tokens` instead of `max_completion_tokens`, pass a profile override:
+
+```python
+from pydantic_ai.profiles.openai import OpenAIModelProfile
+from det_spine import create_openai_chat_model
+
+model = create_openai_chat_model(
+    settings,
+    client=client,
+    profile=OpenAIModelProfile(openai_chat_supports_max_completion_tokens=False),
+)
+```
+
+- **Automatic provider inference & `provider` sensitivity:** `infer_provider()` automatically unwraps `WrapperModel` layers at any depth (cycle-safely) and recognizes `OpenAIResponsesModel` and `OpenAIChatModel` as `provider="openai"` (including behind a custom `base_url`). Setting `provider="openai"` explicitly on `ModelSettings` or `build_agent_services()` is only needed for custom non-OpenAI `Model` implementations. Note that `provider` is **not normalized** (case- and whitespace-sensitive): passing `"OpenAI"` disables HTTP `429` retries and emits a one-shot startup `WARNING`.
+
+### Per-Agent Transient Retries (`AgentConfig.retry` / `RetrySettings`)
+
+Transient LLM retries are configured per agent via `AgentConfig.retry` (`RetrySettings`):
+
+| Field | Default | Range | Purpose |
+| :--- | :---: | :---: | :--- |
+| `max_retries` | `1` | `0..2` | Max retries after an initial transient failure (`0` disables retries). Each retry consumes a step in `BudgetLimits.max_steps` (`max_steps=1` also disables retries). |
+| `backoff_seconds` | `1.0` | `>= 0` | Base sleep before a retry, automatically capped at `remaining_seconds / 4` (`0` disables sleep). |
+| `min_timeout_seconds` | `5.0` | `> 0` | Minimum wall-clock budget that must remain *after* backoff to permit a retry attempt. |
+
+Only confirmed connect-phase errors (`ConnectError`, `ConnectTimeout`) and non-quota HTTP `429` rate limits (for `provider='openai'`) are eligible for retry. HTTP `5xx`, quota/billing `429`, `x-should-retry: false`, and post-connect timeouts (`LLM_TIMEOUT`) are never retried.
+
+### Strict Accounting & Fail-Closed Pipelines
+
+For financial, compliance, or automated ETL pipelines where unverified partial answers or missing billing metrics must never pass silently:
+
+- **`model.strict_usage: true`:** Fails closed (`TerminationReason.LLM_ERROR` on regular steps; `accounting_failed` fallback in the finalizer) if the model or proxy omits token usage (`usage is None`, missing input/output counts, or both `0`).
+- **`policy.fail_closed_on_budget: true`:** Forces `answer=None` and `Finalization.NONE` on every `BUDGET_*` termination (skipping `finalize_after_max_steps()` on `BUDGET_STEPS`), guaranteeing that unverified partial answers are never returned on budget exhaustion.
+- **`policy.postcondition_limit` (`0..10`, default `None`):** Bounds failed postcondition retries before terminating with `TerminationReason.POSTCONDITION_FAILED` (preserving the last candidate `answer` with `verified=False`). When exhausted on `step == max_steps`, `POSTCONDITION_FAILED` takes precedence over `BUDGET_STEPS`.
+- **`policy.truncation_limit` (`0..3`, default `1`):** Bounds `IncompleteReason.MAX_OUTPUT_TOKENS` replies without intervening progress before terminating with `TerminationReason.OUTPUT_TRUNCATED` (decoupled from `empty_limit`).
+
+### Hardened Profile
+
+For production pipelines that require fail-closed accounting, strict budget enforcement, and tight retry caps on verification and truncation, apply the following preset:
+
+```yaml
+model:
+  model_name: gpt-4o-mini
+  temperature: 0.0
+  reasoning_effort: null
+  max_tokens: 1024
+  strict_usage: true
+  tariff:
+    input_cost_per_million: 0.15
+    output_cost_per_million: 0.60
+policy:
+  empty_limit: 2
+  repeat_limit: 2
+  truncation_limit: 1
+  postcondition_limit: 1
+  fail_closed_on_budget: true
+  finalize_on_max_steps: false
+```
+
+```python
+from det_spine import AgentPolicy, ModelSettings, TariffRates
+
+hardened_model = ModelSettings(
+    model_name="gpt-4o-mini",
+    temperature=0.0,
+    reasoning_effort=None,
+    max_tokens=1024,
+    strict_usage=True,
+    tariff=TariffRates(
+        input_cost_per_million=0.15,
+        output_cost_per_million=0.60,
+    ),
+)
+
+hardened_policy = AgentPolicy(
+    empty_limit=2,
+    repeat_limit=2,
+    truncation_limit=1,
+    postcondition_limit=1,
+    fail_closed_on_budget=True,
+    finalize_on_max_steps=False,
+)
+```
+
+---
+
+## Context Limits
+
+**Applies to:** `AgentConfig.context` (`ContextLimits`)
+
+`ContextLimits` bounds the conversation history sent to the model on every step and during `finalize_after_max_steps()`:
+
+| Field | Default | Purpose |
+| :--- | :---: | :--- |
+| `max_messages` | `40` | Maximum canonical messages kept in the trimmed window |
+| `max_estimated_chars` | `60_000` | Approximate total character budget (system prompt + history + output reserve) |
+| `reserved_output_chars` | `8_000` | Headroom reserved for model output and estimation error (`max_estimated_chars > reserved_output_chars`) |
+| `per_tool_msg_limit` | `4_000` | Per-message character cap applied in place to `ToolReturnPart` payloads during history trimming |
+| `multimodal_part_weight` | `1_000` | Approximate character weight assigned to each non-text multimodal part (`ImageUrl`, `BinaryContent`, etc.) |
+| `chars_per_token` | `4` | Approximate characters per token used by the pre-flight minimum input cost heuristic (set lower, e.g. `2`, for Cyrillic or CJK workloads) |
+
+### Important Caveats
+
+- **Character heuristic, not exact token counting:** `ContextLimits` measures message sizes in **characters**, not model-specific tokens. It is a fast, zero-dependency safeguard against runaway history growth, not a hard guarantee that a request fits a provider's exact context window.
+- **Pre-flight minimum input cost heuristic:** Before each LLM step (when `max_cost > 0` and `tariff` is set), `det_spine` estimates a conservative lower-bound input cost by dividing total estimated input characters (system prompt, message content, multimodal weights, and recorded `tool_calls` — excluding completion tokens and tool JSON schemas) by `ContextLimits.chars_per_token` (default `4`, tuned for ASCII/English). The default `4` underestimates token counts on Cyrillic or CJK text (configure `chars_per_token: 2` for such agents) and may overestimate on long repetitive ASCII sequences where BPE merges repeated characters into fewer tokens.
+- **Tool JSON schemas are not counted:** `estimate_message_size()` measures message `content` (including multimodal weights) plus tool call names and JSON arguments in `tool_calls`, so `content=None` tool-call turns are budgeted accurately. However, the JSON schemas of visible tools sent in the request parameters are **not** included in `max_estimated_chars`.
+- **Leave headroom in `reserved_output_chars`:** If you expose many tools with large JSON schemas or use languages with higher token-per-character density (e.g. Cyrillic, CJK, or dense JSON), lower `max_estimated_chars` or increase `reserved_output_chars` accordingly.
+- **Truncation behavior:** User and assistant messages are never split mid-text — whole indivisible turns (including `ToolCallPart` ↔ `ToolReturnPart` pairs) are dropped instead. The initial turn (group `0`) is soft-pinned: retained ahead of intermediate turns while budget permits, but dropped cleanly before raising `ContextOverflow` when mandatory active turns need the space. Oversized `ToolReturnPart` payloads are trimmed in place (see [Output Truncation Contract](#output-truncation-contract)).
+
+---
+
+## BM25 Search Scope
+
+**Applies to:** `InMemoryBM25SearchBackend` and `create_tool_search_toolset()`
+
+`create_tool_search_toolset()` uses `InMemoryBM25SearchBackend` by default to provide zero-dependency hybrid (Push + Pull) tool discovery.
+
+### How Ranking Works
+
+- **Unicode normalization & splitting:** Normalizes non-ASCII input via Unicode `NFKC` (preventing NFD combining marks from splitting words), applies `casefold()` (handling German `ß` ↔ `ss`), folds Cyrillic `ё` → `е`, strips combining diacritics (Unicode category `Mn`) while preserving Cyrillic `й` (enabling diacritic-insensitive matching for accented Latin and Greek), and splits on `[\W_]+` (breaking `snake_case` tool names into individual words).
+- **Weighted fields:** `name` and `aliases` (`3.0x`) > `tags` (`2.0x`) > `description` (`1.0x`).
+- **Exact tokens vs. prefix stems:** Exact word matches carry weight `1.0`, while 4–6 character prefix stems carry weight `0.25`. Document field lengths (`doc_len`) are computed strictly from real words without stem inflation, so short 3-letter acronyms (`sku`, `eta`, `crm`, `hr`) and exact matches outrank stem-only matches.
+- **Per-run Push memoization:** In hybrid mode (`preselect_top_k > 0`), the Push resolver memoizes successful lookups in a bounded LRU cache (`256` entries keyed by `(run_id, sha256(query))`, avoiding retention of raw prompt text in memory). Steps `2..N` reuse step-1 preselection without re-querying `backend.search(...)`, while transient backend errors remain uncached so the next step can recover.
+
+### Language Scope & When to Use a Custom Backend
+
+- **Supported scripts:** Whitespace- and punctuation-delimited Unicode scripts (English, Russian, German, French, Greek, etc.).
+- **Out of scope for the built-in tokenizer:** Unsegmented scripts without word spaces (such as **Chinese, Japanese, and Korean / CJK**) are treated as single long tokens rather than word-segmented.
+- **Semantic / vector retrieval:** `InMemoryBM25SearchBackend` is purely lexical (add domain synonyms via `ToolSearchEntry(aliases=..., tags=...)` for best results). For CJK catalogs, cross-lingual queries, or embedding-based retrieval, pass a custom async `ToolSearchBackend` to `create_tool_search_toolset(..., backend=...)`.
+
+---
+
+## JSONL Trace Anatomy & `TraceWriter` Limits
+
+**Applies to:** `Trace`, `TraceWriter`, and `prune_old_runs()`
+
+Every regular JSONL record carries `run_id`, `agent`, `ts` (UTC ISO-8601), and a record type `t`:
+
+| `t` | Purpose | Key Telemetry Fields |
+| :--- | :--- | :--- |
+| `step` / `finalize` | One LLM decision step or post-`max_steps` synthesis call | `step`, `model`, `in_tokens`, `out_tokens`, `cached_tokens`, `cache_write_tokens`, `reasoning_tokens`, `cost`, `latency_ms`, `window_hash`, `window_msgs`, `dropped_msgs` (canonical messages omitted by history trimming), `system_hash`, `system_chars`, `decision` (`incomplete` / `tool_call` / `answer` / `empty`), `incomplete_reason`, `tools` (unknown/hidden names masked as `<unknown:<12hex>>`), `visible_tools` (sorted unique tool names sent on this step; `[]` means no tools, `null` means unspecified), `budget` snapshot |
+| `tool` | One tool invocation (or `failed_actions` / validation / unknown-tool interception) | `step`, `tool` (`<unknown>` + `tool_name_hash` for unknown tools), `args_hash`, `args_keys` (schema-filtered field names only), `status`, `error_code`, `message` (`null` for user-sourced errors), `error_hash` + `error_chars` (for `ToolDomainError` / returned `ToolError`), `retryable`, `retry_after`, `truncated`, `bytes_out`, `duration_ms` |
+| `postcondition` | Normal postcondition outcome (`passed` / `failed`) | `kind` (`postcondition_passed` / `postcondition_failed`), `step`, `rule`, `status`, `attempt`, `retries`, `remaining_retries`, `diag_hash`, `diag_chars`, `latency_ms`, `budget` |
+| `error` | Diagnostic or terminal runtime error (`llm_transient`, `llm_retry`, `llm_timeout`, `llm_error`, `preflight_tokens`, `preflight_cost`, `context_overflow`, `tool_fanout_exceeded`, `toolset_resolve_error`, `postcondition_error`, `finalization_fallback`, `finalization_overrun`, etc.) | `step`, `kind`, `message` (machine-readable code or exception type name — never raw `str(exc)`), `latency_ms`, `budget`; `postcondition_error` adds `rule`, `status="error"`, `attempt`, `retries`, `remaining_retries`, `diag_hash`, `diag_chars` |
+| `unexpected_error` | Best-effort record emitted by `Trace.__exit__` on unhandled exceptions / cancellation | `kind` (exception class name), `message_hash`, `message_chars` |
+| `finish` | Terminal run summary | `reason`, numeric totals (`steps`, `tokens`, `cost`, `seconds` aligned with `AgentResult`), stringified `budget` snapshot, `answer_chars`, `finalization` |
+
+### Asynchronous Delivery, Degradation Markers & `Trace.records()`
+
+- **In-band degradation markers:** `TraceWriter` writes asynchronously over a bounded in-memory queue (fail-open so disk stalls never block the event loop). If the queue overflows, dropped records are reported in-band via `t="records_dropped"`. If a single trace file exceeds `max_file_bytes` (default **10 MB**), further records are dropped after emitting a single `t="truncated_at_bytes"` marker.
+- **Process crash caveat:** Because writes are buffered in memory on a background worker thread, the unflushed tail of the queue may be lost on hard process termination (`SIGKILL` or OOM). Always close `TraceWriter` cleanly (`with TraceWriter(...)` or `trace_writer.close()`) during graceful shutdown.
+- **`Trace.records()` is synchronous and blocking:** `trace.records(flush_timeout=5.0)` flushes the background writer and reads the JSONL file from disk. It is intended for tests and offline post-mortem inspection — **never call it directly on an `asyncio` event loop** (wrap it in `await asyncio.to_thread(trace.records)` if needed in async code).
+
+---
+
+## Logging & `run_id` Correlation
+
+**Applies to:** `RunIdLogFilter` and `get_current_run_id()`
+
+During `AgentService.run()`, `det_spine` binds the active `run_id` into a stdlib `contextvars.ContextVar` (inherited automatically by child `asyncio` tasks, including parallel `concurrency_safe=True` tool calls, and restored on exit).
+
+### Attaching `RunIdLogFilter` to a Handler
+
+In Python's `logging` architecture, filters attached to a `Logger` only run for records logged directly on that logger — **not** for records propagated upward from child loggers such as `det_spine.runtime.instrumentation` or `det_spine.tools.errors`. Attach `RunIdLogFilter` to a **`logging.Handler`** so every propagated record receives `record.run_id` before formatting (including `None` outside an active run, preventing `KeyError` on `%(run_id)s`):
+
+```python
+import logging
+from det_spine import RunIdLogFilter
+
+handler = logging.StreamHandler()
+handler.addFilter(RunIdLogFilter())
+handler.setFormatter(
+    logging.Formatter("%(levelname)s [run_id=%(run_id)s] %(name)s: %(message)s")
+)
+
+root = logging.getLogger()
+root.addHandler(handler)
+root.setLevel(logging.INFO)
+```
+
+- **Preserves explicit `extra['run_id']`:** If a background worker thread or custom adapter passes a non-`None` `extra={'run_id': ...}`, `RunIdLogFilter` keeps it intact.
+- **Direct access:** Call `get_current_run_id()` inside custom tools, resolvers, or structured-logging processors (e.g. `structlog` in the host app) to read the active `run_id` (`str | None`).
+- **PII boundary:** Unlike JSONL traces, standard `logging` records full `exc_info` tracebacks on internal errors; configure PII redaction and log retention on your host logging pipeline.
+
+---
+
+## Tuning for Reasoning & Frontier Models
+
+**Applies to:** `ModelSettings` (`reasoning_effort`, `max_tokens`, `request_timeout_seconds`), `ContextLimits`, and `AgentPolicy`
+
+`det_spine` defaults are tuned for fast, cost-efficient production models (e.g., `gpt-4o-mini` / `flash` / `haiku` tiers) where tight guardrails prevent loops and context bloat. Frontier reasoning models (`reasoning_effort` set to `'medium'`, `'high'`, or `'xhigh'`) plan over longer horizons and consume output budgets differently; overly tight presets can degrade their accuracy and inflate step counts.
+
+| Setting | Fast / Lower-Tier Models | Frontier / Reasoning Models | Why It Matters |
+| :--- | :--- | :--- | :--- |
+| `model.max_tokens` | `512` – `2_048` | `4_096` – `16_384+` | In both the Responses API (`max_output_tokens`) and Chat Completions (`max_completion_tokens` / `max_tokens`), this cap covers **both** `reasoning_tokens` and visible output/tool calls. A low cap causes reasoning starvation (`IncompleteReason.MAX_OUTPUT_TOKENS`), discarding the step toward `policy.truncation_limit` (default `1`, `OUTPUT_TRUNCATED`). |
+| `model.request_timeout_seconds` | `30.0` – `120.0` (default) | `180.0` – `300.0+` | Deep reasoning steps can take >2 minutes before emitting the first token. Hitting `request_timeout_seconds` while run `max_seconds` remains aborts immediately with non-retryable `LLM_TIMEOUT`. |
+| `context.per_tool_msg_limit` & `tool_defaults.max_output_chars` | `4_000` – `8_000` | `16_000` – `32_000+` | `max_output_chars` caps tool output on the current step, while `per_tool_msg_limit` re-trims `ToolReturnPart` payloads in history on subsequent steps. Raising both prevents frontier models from losing table tails and issuing redundant follow-up queries. |
+| `context.max_estimated_chars` | `60_000` (default) | `150_000` – `300_000` | Preserves multi-step evidence across longer analytical trajectories without prematurely dropping middle turns. |
+| `policy.max_tool_calls_per_step` | `2` – `8` (default `8`) | `8` – `20` (or `null`) | Frontier models effectively batch parallel read-only (`concurrency_safe=True`) lookups. Setting fan-out too low discards valid batches (`tool_fanout_exceeded`) and wastes steps. |
+
+### Prompting & Budget Visibility Caveats
+
+- **Avoid procedural micromanagement on frontier models:** Lower-tier models benefit from explicit step-by-step workflows in `system_prompt`. On frontier reasoning models, overly prescriptive prompts and rigid tool-order rules restrict in-task adaptation and can increase token usage. State *what* must be achieved and verified, not *how* to sequence routine calls.
+- **Upfront step-horizon hint:** To keep `system_hash` invariant across all regular steps (and preserve provider prompt caching), `det_spine` does **not** inject per-step budget counters into `system_prompt` — the model only sees a one-shot `soft_warning()` injected as a trailing `[observation]` on the active request once any budget dimension crosses **80%**. For multi-step research or analytical agents with a tight `budget.max_steps` (e.g., `<= 6`), mention the approximate step budget statically in `system_prompt` so a reasoning model can pace tool exploration before hitting the 80% warning.
+
+---
+
+## Routing Outcomes in Production
+
+Every handled `AgentService.run()` call returns a typed `AgentResult` with a deterministic `result.reason` and `result.verified` (`True` iff `result.reason == TerminationReason.DONE`):
+
+| `result.reason` | Meaning | Recommended Host Application Action |
+| :--- | :--- | :--- |
+| `done` | Answer produced and verified by `postcondition` (`verified=True`) | Accept automatically in the business pipeline |
+| `done_unverified` | Answer produced (`postcondition` not configured or disabled via `postcondition=None`; `verified=False`). Passing `postcondition=None` on a service with a default `postcondition` logs a one-shot `WARNING` (`error_code='postcondition_disabled_for_run'`). | Accept or route to sampled QA |
+| `budget_steps` | `max_steps` exhausted (`Finalization.LLM` or `FALLBACK` may populate `answer` unless `fail_closed_on_budget=True`) | Inspect `result.finalization` and `result.answer`; escalate to manual review if needed |
+| `budget_time` / `budget_tokens` / `budget_cost` | Wall-clock, token, or cost limit reached | Record partial answer (if present) and stop automatic retries |
+| `output_truncated` | Consecutive `max_output_tokens` truncations exceeded `policy.truncation_limit` | Increase `model.max_tokens` or shorten the task/prompt before retrying |
+| `content_filter` | Provider content filter or refusal blocked the response | Stop the run and surface a policy-compliant refusal or route to review |
+| `no_progress` / `repeated_action` | Exceeded `empty_limit` (empty, incomplete `error`/`unknown`, or fan-out-exceeded replies beyond `max_tool_calls_per_step`), `UnexpectedModelBehavior`, or repeated identical tool calls past `repeat_limit` | Stop the run and route to an operator queue |
+| `llm_timeout` | Per-call `request_timeout_seconds` or transport read/write/pool timeout while run time remains (not retried to avoid double-billing) | Retry later via an external orchestrator (Temporal / job queue) or raise `request_timeout_seconds` |
+| `llm_error` | Non-retryable provider error, usage accounting failure (`strict_usage=True`), malformed `tool_calls` envelope, or dynamic toolset resolver failure (`on_resolve_error='fail'`) | Retry later via an external orchestrator (Temporal / job queue) |
+| `postcondition_failed` | Postcondition checks failed past `policy.postcondition_limit` (`result.answer` preserved with `verified=False`) | Inspect the unverified candidate or route to human review |
+| `postcondition_error` | Exception raised inside `postcondition` (`result.answer` preserved with `verified=False`) | Alert the verifier owner (bug in verification code, not the model) |
+| `context_overflow` | System prompt or pinned turns exceed the context budget | Shorten the input dialog on the host side and retry |
+
+### Exceptions Raised by `AgentService.run()` (`Returns` vs. `Raises`)
+
+Not every failure becomes an `AgentResult`. Host applications and orchestrators should map the following propagated exceptions explicitly:
+
+| Exception | When It Is Raised | Recommended Host Application Action |
+| :--- | :--- | :--- |
+| `AgentQueueTimeoutError` *(subclass of `TimeoutError`)* | Waiting for `agent_semaphore` / global `semaphore` exceeded `queue_timeout_seconds` before the run started (no slot leaked, no LLM steps executed) | Return HTTP `503 Service Unavailable` with `Retry-After` or requeue with backoff |
+| `ValueError` / `TypeError` | Caller violated input contracts **before** slot acquisition: empty `messages`, invalid roles or multimodal content items, cyclic structures, invalid `postcondition` / `postcondition_name`, or non-`Mapping` `metadata` | Treat as a caller/client error (e.g. HTTP `400` / `422`); do not retry |
+| `asyncio.CancelledError` & unhandled internal runtime exceptions | Task cancellation or an unexpected bug outside handled runner paths; `Trace.__exit__` records `t="unexpected_error"` (hashed `message_hash` + `message_chars`) and re-raises | Let cancellation propagate; alert on unexpected exceptions and correlate logs via `run_id` |

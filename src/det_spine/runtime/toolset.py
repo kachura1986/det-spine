@@ -1,0 +1,472 @@
+import asyncio
+import logging
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from types import MappingProxyType
+from typing import Any
+
+from pydantic_ai import ModelRetry, RunContext, ToolFailed
+from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
+
+from .._context import get_current_run_id
+from .._utils import validate_positive_int
+from ..domain import TerminationReason, ToolCall
+from ..tools import (
+    Tool,
+    ToolContext,
+    ToolRegistry,
+    ToolResult,
+    ToolSelectContext,
+    Toolset,
+    ToolsetMode,
+    ToolStatus,
+)
+from ..tools.errors import already_failed_result
+from ..tools.tool import normalize_strict_json_schema
+from ._internal import _DET_SPINE_TOOLSET_ATTR, _merge_termination_reason, _TerminationAbort
+from .deps import PydanticRunDeps
+from .output import elapsed_ms, log_internal_exception
+
+logger = logging.getLogger(__name__)
+
+
+class ToolConcurrencyGate:
+    """
+    Writer-preference reader/writer gate bounding concurrent tool execution within a batch.
+
+    CONTRACT: tools marked ``concurrency_safe=True`` run concurrently up to ``max_concurrent`` while no
+    exclusive tool is active or waiting (preventing writer starvation). Tools marked ``concurrency_safe=False``
+    run exclusively with ``_active_safe == 0``. Cancelling a waiting exclusive caller decrements
+    ``_exclusive_waiters`` and wakes blocked callers via ``notify_all()`` so no deadlock can occur.
+    """
+
+    def __init__(self, max_concurrent: int) -> None:
+        validate_positive_int(max_concurrent, label='max_concurrent')
+        self._max_concurrent = max_concurrent
+        self._cond = asyncio.Condition()
+        self._active_safe = 0
+        self._exclusive_active = False
+        self._exclusive_waiters = 0
+
+    @asynccontextmanager
+    async def slot(self, *, concurrency_safe: bool) -> AsyncIterator[None]:
+        """Acquire a shared (``concurrency_safe=True``) or exclusive execution slot."""
+        if concurrency_safe:
+            async with self._cond:
+                await self._cond.wait_for(
+                    lambda: (
+                            not self._exclusive_active
+                            and self._exclusive_waiters == 0
+                            and self._active_safe < self._max_concurrent
+                    )
+                )
+                self._active_safe += 1
+
+            try:
+                yield
+            finally:
+                async with self._cond:
+                    self._active_safe -= 1
+                    self._cond.notify_all()
+            return
+
+        async with self._cond:
+            self._exclusive_waiters += 1
+            acquired = False
+            try:
+                await self._cond.wait_for(
+                    lambda: not self._exclusive_active and self._active_safe == 0
+                )
+                self._exclusive_active = True
+                acquired = True
+            finally:
+                self._exclusive_waiters -= 1
+                if not acquired:
+                    self._cond.notify_all()
+
+        try:
+            yield
+        finally:
+            async with self._cond:
+                self._exclusive_active = False
+                self._cond.notify_all()
+
+
+def _extract_last_user_message(messages: Sequence[ModelMessage]) -> str:
+    """
+    Extract plain text from the latest ``UserPromptPart`` in ``messages``.
+
+    CONTRACT: ignores non-text multimodal items (``ImageUrl``, ``BinaryContent``, etc.) without calling
+    ``str(...)`` on binary or media objects; returns ``''`` when no textual user content is present.
+    """
+    for msg in reversed(messages):
+        if not isinstance(msg, ModelRequest):
+            continue
+        for part in reversed(msg.parts):
+            if not isinstance(part, UserPromptPart):
+                continue
+            content = part.content
+            if isinstance(content, str):
+                return content
+            if isinstance(content, Sequence) and not isinstance(content, (bytes, bytearray)):
+                return '\n'.join(item for item in content if isinstance(item, str))
+            return ''
+
+    return ''
+
+
+def _make_tool_prepare(
+        parameters_schema: dict[str, Any],
+        *,
+        strict: bool | None = None,
+) -> Callable[[RunContext[PydanticRunDeps], ToolDefinition], Awaitable[ToolDefinition]]:
+    """Return a prepare hook that supplies the exact ``Tool.parameters`` JSON schema and ``strict`` flag."""
+    prepared_schema = (
+        normalize_strict_json_schema(parameters_schema)
+        if strict is True
+        else dict(parameters_schema)
+    )
+
+    async def _prepare(
+            ctx: RunContext[PydanticRunDeps],
+            tool_def: ToolDefinition,
+    ) -> ToolDefinition:
+        del ctx
+        return replace(
+            tool_def,
+            parameters_json_schema=dict(prepared_schema),
+            strict=strict,
+        )
+
+    return _prepare
+
+
+async def _get_fingerprint_lock(deps: PydanticRunDeps, fp: str) -> asyncio.Lock:
+    """Return the per-fingerprint serialization lock for ``fp``, creating it under ``deps.tools.lock``."""
+    async with deps.tools.lock:
+        return deps.tools.fp_locks.setdefault(fp, asyncio.Lock())
+
+
+async def _preflight_tool_call(
+        deps: PydanticRunDeps,
+        *,
+        call: ToolCall,
+        tool_name: str,
+        fp: str,
+) -> None:
+    """Phase 1: enforce pre-flight budget, anti-loop ``repeat_limit``, and ``failed_actions`` cache under ``tools.lock``."""
+    tools = deps.tools
+    progress = deps.progress
+
+    async with tools.lock:
+        if deps.budget.remaining_seconds() <= 0:
+            progress.termination_reason = _merge_termination_reason(
+                progress.termination_reason,
+                TerminationReason.BUDGET_TIME,
+            )
+
+        if progress.termination_reason is not None:
+            raise _TerminationAbort(progress.termination_reason)
+
+        # Count identical calls before checking failed_actions so repeated irrecoverable calls
+        # still trip REPEATED_ACTION instead of looping indefinitely on already_failed
+        count = tools.action_counts.get(fp, 0) + 1
+        tools.action_counts[fp] = count
+
+        if count > deps.policy.repeat_limit:
+            tools.has_tool_results = True
+            progress.termination_reason = _merge_termination_reason(
+                progress.termination_reason,
+                TerminationReason.REPEATED_ACTION,
+            )
+            raise _TerminationAbort(progress.termination_reason)
+
+        if fp in tools.failed_actions:
+            res = already_failed_result(tool_name)
+            deps.trace.tool(deps.budget.steps, call, res, 0)
+            tools.has_tool_results = True
+            raise ToolFailed(res.to_model())
+
+
+async def _invoke_under_gate(
+        deps: PydanticRunDeps,
+        *,
+        registry: ToolRegistry,
+        call: ToolCall,
+        concurrency_safe: bool,
+) -> tuple[int, ToolResult, int]:
+    """Phase 2: execute the tool under the RW concurrency gate outside ``tools.lock``."""
+    tools = deps.tools
+    progress = deps.progress
+
+    async with tools.gate.slot(concurrency_safe=concurrency_safe):
+        async with tools.lock:
+            remaining = deps.budget.remaining_seconds()
+            if remaining <= 0:
+                progress.termination_reason = _merge_termination_reason(
+                    progress.termination_reason,
+                    TerminationReason.BUDGET_TIME,
+                )
+            if progress.termination_reason is not None:
+                raise _TerminationAbort(progress.termination_reason)
+            step = deps.budget.steps
+
+        tool_ctx = ToolContext(
+            run_id=deps.trace.run_id,
+            agent_name=deps.trace.agent_name,
+            step=step,
+            remaining_seconds=remaining,
+            metadata=MappingProxyType(deps.task.metadata),
+        )
+
+        t0 = time.monotonic()
+        res = await registry.invoke(call, timeout=remaining, context=tool_ctx)
+        return step, res, elapsed_ms(t0)
+
+
+async def _commit_tool_outcome(
+        deps: PydanticRunDeps,
+        *,
+        call: ToolCall,
+        call_id: str,
+        tool_name: str,
+        fp: str,
+        step: int,
+        res: ToolResult,
+        latency_ms: int,
+) -> str:
+    """Phase 3: unconditionally trace and update run state before checking abort/budget under ``tools.lock``."""
+    tools = deps.tools
+    progress = deps.progress
+
+    async with tools.lock:
+        deps.trace.tool(step, call, res, latency_ms)
+        tools.has_tool_results = True
+
+        if res.status is ToolStatus.OK:
+            order = tools.tool_call_order.get(call_id)
+            if order is None:
+                order = (step, tools.fallback_tool_order)
+                tools.fallback_tool_order += 1
+            if tools.last_tool_ok_order is None or order > tools.last_tool_ok_order:
+                tools.last_tool_ok = res.content
+                tools.last_tool_ok_order = order
+            if res.activated_tools:
+                disallowed = [
+                    name for name in res.activated_tools if name not in tools.activatable_tools
+                ]
+                if disallowed:
+                    logger.warning(
+                        'Tool requested activation of disallowed tools | step=%s | tool=%s | disallowed=%s',
+                        step,
+                        tool_name,
+                        disallowed,
+                        extra={'run_id': get_current_run_id(), 'step': step, 'tool': tool_name},
+                    )
+                tools.activated_tools.update(
+                    name for name in res.activated_tools if name in tools.activatable_tools
+                )
+        elif res.status is ToolStatus.ERROR and not res.retryable:
+            tools.failed_actions.add(fp)
+
+        exceeded = deps.budget.exceeded_without_steps()
+        if exceeded is not None:
+            progress.termination_reason = _merge_termination_reason(
+                progress.termination_reason,
+                exceeded,
+            )
+
+        if progress.termination_reason is not None:
+            raise _TerminationAbort(progress.termination_reason)
+
+        if res.status is ToolStatus.OK:
+            return res.to_model()
+
+        if res.retryable:
+            raise ModelRetry(res.to_model())
+
+        raise ToolFailed(res.to_model())
+
+
+def _make_tool_handler(spine_tool: Tool, registry: ToolRegistry) -> Callable[..., Awaitable[str]]:
+    """Wrap a ``ToolRegistry`` entry as a PydanticAI tool function preserving spine invariants."""
+    tool_name = spine_tool.name
+    concurrency_safe = spine_tool.concurrency_safe
+
+    async def _handler(ctx: RunContext[PydanticRunDeps], /, **kwargs: Any) -> str:
+        deps = ctx.deps
+        call_id = ctx.tool_call_id or tool_name
+        call: ToolCall = {
+            'id': call_id,
+            'name': tool_name,
+            'arguments': dict(kwargs),
+        }
+        fp = registry.fingerprint(call)
+
+        fp_lock = await _get_fingerprint_lock(deps, fp)
+        async with fp_lock:
+            await _preflight_tool_call(deps, call=call, tool_name=tool_name, fp=fp)
+            step, res, latency_ms = await _invoke_under_gate(
+                deps,
+                registry=registry,
+                call=call,
+                concurrency_safe=concurrency_safe,
+            )
+            return await _commit_tool_outcome(
+                deps,
+                call=call,
+                call_id=call_id,
+                tool_name=tool_name,
+                fp=fp,
+                step=step,
+                res=res,
+                latency_ms=latency_ms,
+            )
+
+    return _handler
+
+
+class _SpineDynamicToolset(WrapperToolset[PydanticRunDeps]):
+    """
+    PydanticAI ``WrapperToolset`` filtering registered tools per step according to configured :class:`Toolset`s.
+
+    CONTRACT: marked with ``_DET_SPINE_TOOLSET_ATTR = True`` so ``_validate_external_agent()`` recognizes it as managed.
+    Combines always-visible native/static/anchor/activated tools with per-step async ``resolver`` outputs bounded by
+    ``min(resolve_timeout_seconds, budget.remaining_seconds())``, preserving deterministic registration order.
+    """
+
+    def __init__(
+            self,
+            wrapped: FunctionToolset[PydanticRunDeps],
+            *,
+            native_tool_names: frozenset[str],
+            toolsets: Sequence[Toolset],
+    ) -> None:
+        super().__init__(wrapped)
+        setattr(self, _DET_SPINE_TOOLSET_ATTR, True)
+        self._toolsets = tuple(toolsets)
+        static_toolset_names = frozenset(
+            tool.name
+            for ts in self._toolsets
+            if ts.mode is ToolsetMode.STATIC
+            for tool in ts.tools
+        )
+        always_visible_names = frozenset(
+            name
+            for ts in self._toolsets
+            if ts.mode is ToolsetMode.DYNAMIC
+            for name in ts.always_visible
+        )
+        self._base_visible_names: frozenset[str] = (
+                native_tool_names | static_toolset_names | always_visible_names
+        )
+        self._resolver_toolsets: tuple[tuple[Toolset, frozenset[str]], ...] = tuple(
+            (ts, frozenset(tool.name for tool in ts.tools))
+            for ts in self._toolsets
+            if ts.mode is ToolsetMode.DYNAMIC and ts.resolver is not None
+        )
+
+    async def get_tools(self, ctx: RunContext[PydanticRunDeps]) -> dict[str, ToolsetTool[PydanticRunDeps]]:
+        all_tools = await self.wrapped.get_tools(ctx)
+        deps = ctx.deps
+
+        visible: set[str] = set(self._base_visible_names | deps.tools.activated_tools)
+
+        if self._resolver_toolsets:
+            last_user_text = _extract_last_user_message(ctx.messages)
+            for ts, own_names in self._resolver_toolsets:
+                remaining = deps.budget.remaining_seconds()
+                if remaining <= 0:
+                    raise _TerminationAbort(TerminationReason.BUDGET_TIME)
+
+                select_ctx = ToolSelectContext(
+                    run_id=deps.trace.run_id,
+                    agent_name=deps.trace.agent_name,
+                    step=deps.budget.steps + 1,
+                    last_user_message=last_user_text,
+                    activated_tools=frozenset(deps.tools.activated_tools),
+                    metadata=MappingProxyType(deps.task.metadata),
+                )
+
+                assert ts.resolver is not None
+                assert ts.resolve_timeout_seconds is not None
+                timeout = min(ts.resolve_timeout_seconds, remaining)
+                t0 = time.monotonic()
+
+                try:
+                    selected = await asyncio.wait_for(ts.resolver(select_ctx), timeout=timeout)
+                except Exception as exc:
+                    latency_ms = elapsed_ms(t0)
+                    log_internal_exception(
+                        f"Toolset resolver '{ts.name}' failed.",
+                        exc,
+                        step=deps.budget.steps,
+                    )
+                    if deps.budget.remaining_seconds() <= 0:
+                        raise _TerminationAbort(TerminationReason.BUDGET_TIME) from exc
+
+                    deps.trace.error(
+                        step=deps.budget.steps,
+                        kind='toolset_resolve_error',
+                        message=ts.name,
+                        latency_ms=latency_ms,
+                        budget=deps.budget,
+                    )
+                    if ts.on_resolve_error == 'fallback':
+                        visible.update(ts.fallback_tools)
+                        continue
+                    raise _TerminationAbort(TerminationReason.LLM_ERROR) from exc
+
+                visible.update(name for name in selected if name in own_names)
+
+        return {name: tool for name, tool in all_tools.items() if name in visible}
+
+
+def build_registry_toolset(
+        tools: Sequence[Tool],
+        registry: ToolRegistry,
+        *,
+        max_retries: int,
+        toolsets: Sequence[Toolset] = (),
+) -> AbstractToolset[PydanticRunDeps]:
+    """
+    Adapt selected ``det_spine`` tools, ``toolsets``, and ``ToolRegistry`` into a managed PydanticAI toolset.
+
+    CONTRACT:
+    - The inner ``FunctionToolset`` registers every native and ``toolsets`` tool; each handler delegates schema
+      validation, timeouts, truncation, ``ToolContext`` injection, and ``args_keys`` redaction to
+      ``ToolRegistry.invoke``, and enforces ``policy.repeat_limit``, per-fingerprint dedup (``fp_locks``), RW gating
+      (``gate``), ``failed_actions`` caching, ``last_tool_ok`` tracking, scoped ``activated_tools`` updates,
+      Phase 3 tracing, and post-call ``Budget`` checks via ``PydanticRunDeps``.
+    - When ``toolsets`` is non-empty, the result is wrapped in :class:`_SpineDynamicToolset`,
+      which filters the visible tool set per step (push resolvers, pull activation via
+      ``deps.tools.activated_tools``); otherwise the bare ``FunctionToolset`` is returned.
+    """
+    inner: FunctionToolset[PydanticRunDeps] = FunctionToolset(max_retries=max_retries)
+    setattr(inner, _DET_SPINE_TOOLSET_ATTR, True)
+
+    all_tools: list[Tool] = list(tools)
+    for ts in toolsets:
+        all_tools.extend(ts.tools)
+
+    for spine_tool in all_tools:
+        inner.add_function(
+            _make_tool_handler(spine_tool, registry),
+            name=spine_tool.name,
+            description=spine_tool.description,
+            takes_ctx=True,
+            prepare=_make_tool_prepare(spine_tool.parameters, strict=spine_tool.strict),
+        )
+
+    if not toolsets:
+        return inner
+
+    return _SpineDynamicToolset(
+        inner,
+        native_tool_names=frozenset(t.name for t in tools),
+        toolsets=toolsets,
+    )

@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Ночной прогон против свежих релизов pydantic-ai-slim и openai
+    - cron: "0 4 * * *"
+
+jobs:
+  lint-and-typecheck:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen --group dev
+      - run: uv run ruff check .
+      - run: uv run mypy src
+
+  test:
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen --group dev
+      - run: uv run pytest
+
+  package-smoke:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv build
+      - run: uvx twine check --strict dist/*
+      - run: |
+          WHEEL=$(ls dist/*.whl)
+          uv run --isolated --no-project \
+            --with "$WHEEL" \
+            --with pytest --with pytest-asyncio --with hypothesis \
+            pytest -o "pythonpath=. tests" tests
+
+  canary-upstream:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen --group dev
+      - run: uv pip install --upgrade "pydantic-ai-slim[openai]>=2.73.0,<3.0.0" "openai>=3.60.0,<4.0.0" "httpx2>=2.16.2,<3.0.0"
+      - run: uv run pytest tests/runtime/ tests/contract/

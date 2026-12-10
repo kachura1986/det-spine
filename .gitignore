@@ -1,0 +1,31 @@
+# Virtual environments and IDE-related files
+.venv/
+.idea/
+.vscode/
+
+# Python cache, test, and typecheck artifacts
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/.hypothesis/
+
+# Build and release artifacts
+build/
+dist/
+*.egg-info/
+
+# Logs, traces, and temporary files
+*.log
+*.tmp
+.temp/
+.logs/
+.runs/
+
+# Local environment files
+.env
+.env.*
+!.env.example

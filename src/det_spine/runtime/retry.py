@@ -1,0 +1,155 @@
+import asyncio
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Literal
+
+from pydantic_ai.models import Model
+from pydantic_ai.settings import ModelSettings as PydanticModelSettings
+
+from ..domain import DEFAULT_RETRY_SETTINGS, MIN_EXPECTED_TOKENS, Budget, RetrySettings
+from ..providers import is_timeout_error
+from ._internal import _RunnerAbort
+from .errors import classify_pydantic_llm_error
+from .models import build_effective_model_settings
+from .output import elapsed_ms, log_internal_exception
+
+__all__ = [
+    'RetryFailure',
+    'RetryFailureKind',
+    'RetrySuccess',
+    'execute_with_retry',
+    'has_retry_budget',
+    'retry_backoff',
+]
+
+RetryFailureKind = Literal['budget_exhausted', 'budget_time', 'llm_timeout', 'llm_transient', 'llm_error']
+
+
+@dataclass(frozen=True, slots=True)
+class RetrySuccess[T]:
+    """Successful outcome returned by :func:`execute_with_retry`."""
+
+    value: T
+    latency_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class RetryFailure:
+    """Terminal failure outcome returned by :func:`execute_with_retry`."""
+
+    kind: RetryFailureKind
+    exc: Exception | None
+    latency_ms: int
+
+
+def retry_backoff(
+        remaining_seconds: float,
+        settings: RetrySettings = DEFAULT_RETRY_SETTINGS,
+) -> float:
+    """Return retry backoff in seconds, capped at ``remaining_seconds / 4``."""
+    return min(settings.backoff_seconds, remaining_seconds / 4)
+
+
+def has_retry_budget(
+        budget: Budget,
+        settings: RetrySettings = DEFAULT_RETRY_SETTINGS,
+) -> bool:
+    """Return True if wall-clock and token budgets allow a retry (ignores step limit)."""
+    remaining = budget.remaining_seconds()
+    backoff = retry_backoff(remaining, settings)
+
+    # The retry needs time to back off AND time to actually run the retry model request;
+    # settings.min_timeout_seconds reserves the latter
+    if remaining <= backoff + settings.min_timeout_seconds:
+        return False
+
+    return budget.remaining_tokens() >= MIN_EXPECTED_TOKENS
+
+
+async def execute_with_retry[T](
+        operation: Callable[[PydanticModelSettings, float], Awaitable[T]],
+        *,
+        model: Model,
+        base_settings: PydanticModelSettings | None,
+        budget: Budget,
+        retry_settings: RetrySettings,
+        request_timeout_seconds: float,
+        provider: str | None,
+        log_prefix: str,
+        before_attempt: Callable[[], None] | None = None,
+        can_retry_extra: Callable[[], bool] | None = None,
+        on_retry: Callable[[Exception, int], None] | None = None,
+) -> RetrySuccess[T] | RetryFailure:
+    """
+    Execute a bounded async LLM operation with financially safe transient retries.
+
+    CONTRACT:
+    - Checks ``budget.remaining_seconds() > 0`` before invoking ``before_attempt`` so expiring during backoff sleep
+      never consumes an unstarted step and returns ``RetryFailure(kind='budget_exhausted', exc=None, latency_ms=0)``.
+    - Propagates ``_RunnerAbort`` untouched without logging or retrying.
+    - Returns ``RetryFailure(kind='budget_time', ...)`` if overall ``budget.remaining_seconds() <= 0``
+      after an operation failure, and ``RetryFailure(kind='llm_timeout', ...)`` without retrying when
+      a non-retryable per-request/transport timeout occurs while run wall-clock time remains.
+    - Classifies other exceptions via :func:`classify_pydantic_llm_error`; retries only up to
+      ``retry_settings.max_retries`` when ``kind == 'llm_transient'``, ``can_retry_extra()``
+      (if provided) is True, and :func:`has_retry_budget` allows it.
+    - Invokes ``on_retry(exc, latency_ms)`` before sleeping only after a retry has been approved.
+    """
+    for attempt in range(retry_settings.max_retries + 1):
+        remaining = budget.remaining_seconds()
+        if remaining <= 0:
+            return RetryFailure(kind='budget_exhausted', exc=None, latency_ms=0)
+
+        if before_attempt is not None:
+            before_attempt()
+
+        timeout = min(remaining, request_timeout_seconds)
+        effective_settings = build_effective_model_settings(
+            model=model,
+            budget=budget,
+            timeout=timeout,
+            base_settings=base_settings,
+        )
+
+        t0 = time.monotonic()
+        try:
+            value = await asyncio.wait_for(operation(effective_settings, timeout), timeout=timeout)
+            return RetrySuccess(value=value, latency_ms=elapsed_ms(t0))
+        except _RunnerAbort:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            latency_ms = elapsed_ms(t0)
+            log_internal_exception(
+                f'{log_prefix} failed.' if attempt == 0 else f'{log_prefix} retry failed.',
+                exc,
+                step=budget.steps,
+            )
+
+            if budget.remaining_seconds() <= 0:
+                return RetryFailure(kind='budget_time', exc=exc, latency_ms=latency_ms)
+
+            if classify_pydantic_llm_error(exc, provider=provider):
+                kind: RetryFailureKind = 'llm_transient'
+            elif is_timeout_error(exc):
+                kind = 'llm_timeout'
+            else:
+                kind = 'llm_error'
+
+            can_retry = (
+                    attempt < retry_settings.max_retries
+                    and kind == 'llm_transient'
+                    and (can_retry_extra is None or can_retry_extra())
+                    and has_retry_budget(budget, retry_settings)
+            )
+            if not can_retry:
+                return RetryFailure(kind=kind, exc=exc, latency_ms=latency_ms)
+
+            if on_retry is not None:
+                on_retry(exc, latency_ms)
+
+            backoff = retry_backoff(budget.remaining_seconds(), retry_settings)
+            if backoff > 0:
+                await asyncio.sleep(backoff)
+
+    raise AssertionError('unreachable: retry loop exhausted without outcome')

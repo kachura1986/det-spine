@@ -1,0 +1,108 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "det-spine"
+version = "0.9.1"
+description = "Deterministic harness for bounded tool-calling LLM agents"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.13"
+authors = [{ name = "Ivan Kachura", email = "kachura1986@gmail.com" }]
+keywords = ["llm", "agents", "pydantic", "pydantic-ai", "harness"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = [
+    "pydantic>=2.14.4,<3.0.0",
+    "pyyaml>=6.0.4,<7.0.0",
+    "tzdata>=2026.6",
+    "openai>=3.60.0,<4.0.0",
+    "httpx2>=2.16.2,<3.0.0",
+    "pydantic-ai-slim[openai]>=2.73.0,<3.0.0",
+]
+
+[project.urls]
+Repository = "https://github.com/kachura1986/det-spine"
+Documentation = "https://github.com/kachura1986/det-spine/blob/main/docs/manual.md"
+Changelog = "https://github.com/kachura1986/det-spine/blob/main/CHANGELOG.md"
+Issues = "https://github.com/kachura1986/det-spine/issues"
+
+[dependency-groups]
+lint = [
+    "ruff==0.17.6",
+    "mypy==2.4.1",
+    "types-PyYAML==6.0.12.20261122",
+]
+test = [
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "hypothesis==6.170.17",
+]
+dev = [
+    { include-group = "lint" },
+    { include-group = "test" },
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/det_spine"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/docs",
+    "/examples",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+    "/pyproject.toml",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "BLE", "RUF100"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401"]
+
+[tool.mypy]
+python_version = "3.13"
+explicit_package_bases = true
+mypy_path = ["src"]
+plugins = ["pydantic.mypy"]
+ignore_missing_imports = true
+show_error_codes = true
+pretty = true
+follow_imports = "silent"
+warn_unused_ignores = true
+check_untyped_defs = true
+disallow_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["tests.*"]
+disallow_untyped_defs = false
+
+[tool.pytest.ini_options]
+addopts = ["--import-mode=importlib", "-p", "no:cacheprovider", "-m", "not benchmark"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+filterwarnings = ["error", "ignore::DeprecationWarning"]
+markers = [
+    "benchmark: scalability and latency benchmarks",
+    "invariant: property-based invariant tests (Hypothesis)",
+    "stress: high-concurrency wave stress tests",
+]

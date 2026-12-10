@@ -1,0 +1,253 @@
+"""Lifecycle tests for TraceWriter: FIFO ordering, flush barriers, shutdown, atexit, no-op degradation, and validation.
+
+CONTRACT: det_spine/tracing/writer.py decouples trace disk I/O behind a bounded FIFO queue — asserts FIFO ordering,
+flush barriers, repeatable/atexit shutdown, no-op degradation after close, and fail-fast argument validation.
+"""
+import logging
+import threading
+import time
+import weakref
+
+import pytest
+from _testing import assert_no_resource_warnings
+from tracing.conftest import _wait_until
+
+import det_spine.tracing.writer as writer_mod
+from det_spine import Trace, TraceWriter
+
+# ---------------------------------------------------------------------------
+# Ordering and flush
+# ---------------------------------------------------------------------------
+
+def test_trace_writer_preserves_order_and_flushes_buffered_records(trace_writer):
+    """Records land on disk in exact FIFO order once flush() completes, even before Trace.close()."""
+    t = Trace(trace_writer)
+    try:
+        for i in range(10):
+            t._write({'t': 'seq', 'i': i})
+
+        assert trace_writer.flush()
+        raw_lines = [line for line in t.path.read_text(encoding='utf-8').splitlines() if line.strip()]
+        assert len(raw_lines) == 10
+        assert [r['i'] for r in t.records()] == list(range(10))
+    finally:
+        t.close()
+
+
+def test_trace_writer_concurrent_flush_and_records_wait_for_inflight_flush(tmp_path, install_write_gate):
+    """Concurrent records()/flush() waits for the in-flight flush within timeout while keeping _FlushCmd <= 1."""
+    gate = install_write_gate(tmp_path, once=True)
+
+    writer = TraceWriter(tmp_path)
+    t1 = Trace(writer)
+    t2 = Trace(writer)
+    try:
+        assert writer.flush()
+
+        t1._write({'t': 'first'})
+        assert gate.entered.wait(timeout=5.0)
+        t2._write({'t': 'second'})
+
+        results: dict[str, list[dict]] = {}
+        errors: list[BaseException] = []
+
+        def _read_records(key: str, trace_obj: Trace) -> None:
+            try:
+                results[key] = trace_obj.records(flush_timeout=5.0)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        th1 = threading.Thread(target=_read_records, args=('t1', t1))
+        th1.start()
+
+        # Wait deterministically until th1 has enqueued the single in-flight flush barrier
+        def _flush_pending() -> bool:
+            with writer._lock:
+                return writer._flush_pending
+
+        _wait_until(
+            _flush_pending,
+            message='Timed out waiting for first flush barrier to enter pending state',
+        )
+
+        th2 = threading.Thread(target=_read_records, args=('t2', t2))
+        th2.start()
+
+        # Give th2 time to block on _flush_cond; it must wait rather than fail immediately,
+        # and at most one _FlushCmd may exist in the queue at any time
+        time.sleep(0.03)
+        assert th2.is_alive()
+        with writer._lock:
+            queued_flushes = sum(isinstance(cmd, writer_mod._FlushCmd) for cmd in writer._queue)
+        assert queued_flushes == 1
+
+        gate.disarm()
+        th1.join(timeout=5.0)
+        th2.join(timeout=5.0)
+
+        assert not th1.is_alive()
+        assert not th2.is_alive()
+        assert errors == []
+        assert [r['t'] for r in results['t1']] == ['first']
+        assert [r['t'] for r in results['t2']] == ['second']
+    finally:
+        gate.disarm()
+        t1.close()
+        t2.close()
+        assert writer.close(timeout=5.0)
+
+
+def test_trace_writer_waiting_flush_wakes_on_close(tmp_path, install_write_gate):
+    """A flush() waiting on an in-flight barrier wakes immediately with False when close() is initiated."""
+    gate = install_write_gate(tmp_path)
+
+    writer = TraceWriter(tmp_path)
+    t = Trace(writer)
+    try:
+        assert writer.flush()
+
+        t._write({'t': 'slow'})
+        assert gate.entered.wait(timeout=5.0)
+
+        first_outcomes: list[bool] = []
+        second_outcomes: list[bool] = []
+
+        th1 = threading.Thread(target=lambda: first_outcomes.append(writer.flush(timeout=5.0)))
+        th1.start()
+
+        def _flush_pending() -> bool:
+            with writer._lock:
+                return writer._flush_pending
+
+        _wait_until(
+            _flush_pending,
+            message='Timed out waiting for first flush barrier to enter pending state',
+        )
+
+        th2 = threading.Thread(target=lambda: second_outcomes.append(writer.flush(timeout=5.0)))
+        th2.start()
+        time.sleep(0.03)
+        assert th2.is_alive()
+
+        # Initiating close() wakes th2 immediately instead of blocking it for the full 5.0s flush timeout
+        assert writer.close(timeout=0.05) is False
+        th2.join(timeout=1.0)
+        assert not th2.is_alive()
+        assert second_outcomes == [False]
+
+        gate.disarm()
+        th1.join(timeout=5.0)
+        assert not th1.is_alive()
+        assert writer.close(timeout=5.0) is True
+    finally:
+        gate.disarm()
+        t.close()
+        writer.close(timeout=5.0)
+
+
+def test_records_raises_timeout_error_on_unflushed_writer_and_reads_after_close(tmp_path, install_write_gate):
+    """records() raises TimeoutError if an active writer cannot flush in time, and reads without flush after close()."""
+    gate = install_write_gate(tmp_path)
+
+    writer = TraceWriter(tmp_path)
+    try:
+        t = Trace(writer)
+        assert writer.flush()
+
+        t._write({'t': 'pending'})
+        assert gate.entered.wait(timeout=5.0)
+
+        with pytest.raises(TimeoutError, match='did not flush'):
+            t.records(flush_timeout=0.05)
+
+        # A concurrent flush while the first flush barrier is still pending times out cleanly without queueing another
+        assert writer.flush(timeout=0.05) is False
+
+        gate.disarm()
+        t.close()
+        assert writer.close(timeout=5.0) is True
+        assert writer.is_alive() is False
+
+        # Once the worker has cleanly stopped, records() reads directly from disk without flushing
+        assert [r['t'] for r in t.records()] == ['pending']
+    finally:
+        gate.disarm()
+        writer.close(timeout=5.0)
+
+
+# ---------------------------------------------------------------------------
+# Shutdown, atexit, and degradation to no-op
+# ---------------------------------------------------------------------------
+
+def test_trace_writer_close_timeout_retry_and_atexit_fallback(tmp_path, install_write_gate, caplog):
+    """close() returns False on timeout while worker is stuck; _atexit_close_writer still joins and stops it."""
+    gate = install_write_gate(tmp_path)
+
+    writer = TraceWriter(tmp_path)
+    try:
+        t = Trace(writer)
+        assert writer.flush()
+
+        t._write({'t': 'slow'})
+        assert gate.entered.wait(timeout=5.0)
+
+        with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
+            assert writer.close(timeout=0.05) is False
+
+        assert writer.closed is True
+        assert writer.is_alive() is True
+        assert any(getattr(r, 'error_code', None) == 'trace_close_timeout' for r in caplog.records)
+
+        # Unblock worker: _atexit_close_writer must not short-circuit on writer.closed=True and must join the thread
+        gate.disarm()
+        writer_mod._atexit_close_writer(weakref.ref(writer))
+        assert writer.is_alive() is False
+
+        # Subsequent close() is idempotent and returns True
+        assert writer.close(timeout=5.0) is True
+        t.close()
+    finally:
+        gate.disarm()
+        writer.close(timeout=5.0)
+
+
+def test_trace_writer_write_after_close_is_noop(tmp_path):
+    """Using a closed TraceWriter degrades Trace to no-op (path=None, no finalizer) and flush() returns False."""
+    writer = TraceWriter(tmp_path)
+    assert writer.close() is True
+    assert writer.closed is True
+    assert writer.flush() is False
+
+    with assert_no_resource_warnings():
+        def _make_unclosed_on_closed_writer() -> None:
+            t = Trace(writer)
+            assert t.path is None
+            assert t._writer is None
+            assert t._finalizer is None
+            t._write({'t': 'ignored'})
+            assert t.records() == []
+
+        _make_unclosed_on_closed_writer()
+
+    assert list(tmp_path.glob('*.jsonl')) == []
+
+
+# ---------------------------------------------------------------------------
+# Fail-fast validation
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('bad_size', [0, -1])
+def test_trace_writer_rejects_non_positive_max_queue_size(tmp_path, bad_size):
+    """TraceWriter fails fast on non-positive max_queue_size."""
+    with pytest.raises(ValueError, match='max_queue_size'):
+        TraceWriter(tmp_path, max_queue_size=bad_size)
+
+
+@pytest.mark.parametrize('bad_timeout', [0, -0.5])
+def test_trace_writer_rejects_non_positive_timeouts(trace_writer, bad_timeout):
+    """flush() and close() fail fast on non-positive timeouts."""
+    with pytest.raises(ValueError, match='timeout'):
+        trace_writer.flush(timeout=bad_timeout)
+
+    with pytest.raises(ValueError, match='timeout'):
+        trace_writer.close(timeout=bad_timeout)

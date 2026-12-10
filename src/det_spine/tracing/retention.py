@@ -1,0 +1,181 @@
+import math
+import os
+import time
+from collections.abc import Container
+from pathlib import Path
+
+# Count cap: maximum number of trace files to keep in runs_dir
+MAX_TRACE_FILES = 500
+
+# Time retention bound: trace files older than this are removed by retention pruning
+TRACE_TTL_DAYS = 7
+
+
+def validate_retention_limits(*, max_files: int | None, ttl_days: float | None) -> None:
+    """
+    Validate optional file-count and age retention bounds.
+
+    Raises:
+        ValueError: If ``max_files < 0`` or ``ttl_days`` is negative or not finite.
+    """
+    if max_files is not None and max_files < 0:
+        raise ValueError('max_files must be >= 0.')
+    if ttl_days is not None and (not math.isfinite(ttl_days) or ttl_days < 0):
+        raise ValueError('ttl_days must be finite and >= 0.')
+
+
+class RetentionIndex:
+    """
+    Worker-owned ``st_mtime``-ordered index of ``*.jsonl`` trace files in ``runs_dir``.
+
+    CONTRACT: owned exclusively by the single ``TraceWriter`` worker thread (not thread-safe).
+    Seeds lazily once via ``os.scandir`` on the first opened run and maintains oldest-first insertion
+    order on run open/close while never unlinking files whose ``run_id`` is currently open in ``open_runs``.
+    """
+
+    def __init__(
+            self,
+            runs_dir: Path,
+            *,
+            max_files: int | None = MAX_TRACE_FILES,
+            ttl_days: float | None = TRACE_TTL_DAYS,
+    ) -> None:
+        validate_retention_limits(max_files=max_files, ttl_days=ttl_days)
+        self._runs_dir = runs_dir
+        self._max_files = max_files
+        self._ttl_days = ttl_days
+        self._known_files: dict[str, tuple[Path, float]] = {}
+        self._seeded = False
+
+    @property
+    def enabled(self) -> bool:
+        """True when at least one retention bound (count or age) is configured."""
+        return self._max_files is not None or self._ttl_days is not None
+
+    def reset(self) -> None:
+        """Clear cached entries and mark the index unseeded (e.g. after recreating ``runs_dir``)."""
+        self._known_files.clear()
+        self._seeded = False
+
+    def _seed(self) -> None:
+        """Populate ``_known_files`` from existing ``*.jsonl`` files in ``runs_dir`` ordered oldest-first."""
+        self._known_files.clear()
+        try:
+            with os.scandir(self._runs_dir) as it:
+                entries: list[tuple[str, Path, float]] = []
+                for entry in it:
+                    if not entry.name.endswith('.jsonl'):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        mtime = entry.stat().st_mtime
+                    except OSError:
+                        continue
+                    entries.append((entry.name[:-6], Path(entry.path), mtime))
+        except OSError:
+            return
+
+        entries.sort(key=lambda item: item[2])
+        for stem, path, mtime in entries:
+            self._known_files[stem] = (path, mtime)
+
+    def evict_stale(self, open_runs: Container[str]) -> None:
+        """Evict closed trace files exceeding ``max_files`` or older than ``ttl_days``."""
+        if not self.enabled:
+            return
+
+        cutoff = (time.time() - self._ttl_days * 86400) if self._ttl_days is not None else None
+        remaining = len(self._known_files)
+        to_remove: list[tuple[str, Path]] = []
+
+        for stem, (path, mtime) in self._known_files.items():
+            if stem in open_runs:
+                continue
+            over_count = self._max_files is not None and remaining > self._max_files
+            expired = cutoff is not None and mtime < cutoff
+            if over_count or expired:
+                to_remove.append((stem, path))
+                remaining -= 1
+            else:
+                break
+
+        for stem, path in to_remove:
+            self._known_files.pop(stem, None)
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    def record_open(self, run_id: str, path: Path, open_runs: Container[str]) -> None:
+        """Seed the index if needed, register a newly opened trace file, and evict stale closed files."""
+        if not self.enabled:
+            return
+
+        if not self._seeded:
+            self._seed()
+            self._seeded = True
+
+        self._known_files.pop(run_id, None)
+        self._known_files[run_id] = (path, time.time())
+        self.evict_stale(open_runs)
+
+    def record_close(self, run_id: str, open_runs: Container[str]) -> None:
+        """Refresh ``run_id`` timestamp on close and evict stale closed files."""
+        if not self.enabled:
+            return
+
+        existing = self._known_files.pop(run_id, None)
+        if existing is not None:
+            self._known_files[run_id] = (existing[0], time.time())
+        self.evict_stale(open_runs)
+
+
+def prune_old_runs(runs_dir: Path | None, *, max_files: int | None = None, ttl_days: float | None = None) -> None:
+    """
+    Keep only the most recent ``max_files`` trace files and drop files older than ``ttl_days``.
+
+    CONTRACT: standalone maintenance utility for offline cleanup and multi-process deployments; best-effort
+    (swallows ``OSError`` on directory scan, concurrent file removal,
+    or Windows ``PermissionError`` on open files); TTL uses ``st_mtime`` rather than ``run_id`` and is
+    unsynchronized across processes. On POSIX, ``unlink()`` can remove directory entries for files still open in
+    :class:`TraceWriter`, so keep ``max_files`` well above peak concurrency when running out-of-band.
+
+    Args:
+        runs_dir: Directory containing ``*.jsonl`` trace files. ``None`` is a no-op.
+        max_files: Maximum number of most recent files to retain; defaults to ``MAX_TRACE_FILES``.
+        ttl_days: Retention window in days; defaults to ``TRACE_TTL_DAYS``.
+
+    Raises:
+        ValueError: If ``max_files < 0`` or ``ttl_days`` is negative or not finite.
+    """
+    effective_max_files = MAX_TRACE_FILES if max_files is None else max_files
+    effective_ttl_days = TRACE_TTL_DAYS if ttl_days is None else ttl_days
+    validate_retention_limits(max_files=effective_max_files, ttl_days=effective_ttl_days)
+
+    if runs_dir is None:
+        return
+
+    try:
+        candidates = list(runs_dir.glob('*.jsonl'))
+    except OSError:
+        return
+
+    entries: list[tuple[Path, float]] = []
+    for path in candidates:
+        try:
+            entries.append((path, path.stat().st_mtime))
+        except OSError:
+            # Skip files removed concurrently (FileNotFoundError) or inaccessible
+            continue
+
+    entries.sort(key=lambda item: item[1], reverse=True)
+
+    cutoff = time.time() - effective_ttl_days * 86400
+
+    for i, (stale, mtime) in enumerate(entries):
+        if i >= effective_max_files or mtime < cutoff:
+            try:
+                stale.unlink()
+            except OSError:
+                pass

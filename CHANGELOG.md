@@ -1,0 +1,395 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.9.1] - 2026-12-10
+
+### Added
+- Added configurable `chars_per_token: int = 4` to `ContextLimits` (`AgentConfig.context`) so non-ASCII workloads (such as Cyrillic or CJK) can tune the pre-flight minimum input cost heuristic.
+- Added numeric run totals (`steps`, `tokens`, `cost`, `seconds`) to `finish` JSONL trace records alongside the stringified `budget` snapshot, keeping `seconds` consistent with `AgentResult.seconds`.
+- Added step-level tool visibility and history-trimming telemetry (`visible_tools` and `dropped_msgs`) to `step` and `finalize` JSONL trace records.
+- Added the `Hardened Profile` configuration preset (`strict_usage=True`, `fail_closed_on_budget=True`, `postcondition_limit=1`, `truncation_limit=1`) to `docs/manual.md`.
+
+### Changed
+- `AgentService.run()` now emits a one-shot `WARNING` (`error_code='postcondition_disabled_for_run'`) per service instance when an explicit `postcondition=None` disables a configured default service `postcondition`.
+- Returning a `ToolError` directly from a tool with `ToolErrorCode.EXECUTION_FAILED` or `ToolErrorCode.TEMPORARY_FAILURE` now logs at `WARNING` (with `retryable` in `extra`) instead of `DEBUG`, while preserving `is_user_message=True` so `Trace.tool()` hashes the error message.
+- Eliminated redundant deep-snapshot passes over `initial_messages` during `AgentService.run()` so starting conversation history is validated and snapshotted once per run while preserving full validation on `Task(...)`.
+- Clarified in `Trace.tool()` and `docs/manual.md` that `error_hash` and `error_chars` are computed from `ToolError.message` after its 2,000-character truncation, and synchronized `README.md` and `docs/manual.md`.
+
+## [0.9.0] - 2026-12-09
+
+### Added
+- **Domain statuses & verification:**
+  - `IncompleteReason` `StrEnum` (`MAX_OUTPUT_TOKENS`, `CONTENT_FILTER`, `ERROR`, `UNKNOWN`) in `det_spine.domain.types` (re-exported from `det_spine`), replacing raw string literals on `Reply.incomplete_reason`.
+  - Dedicated `TerminationReason` outcomes in `det_spine.domain.reason`: `LLM_TIMEOUT`, `OUTPUT_TRUNCATED`, `CONTENT_FILTER`, and `POSTCONDITION_FAILED`.
+  - `AgentResult.verified: bool` field in `det_spine.domain.result` enforcing the invariant `verified is True` if and only if `reason is TerminationReason.DONE`.
+  - Singleton sentinel `Unset` / `UNSET` (`det_spine.domain.types`, re-exported from `det_spine`) to distinguish omitted `postcondition` overrides from explicit `None`.
+- **Policy & retry controls:**
+  - Per-agent transient LLM retry configuration `RetrySettings` (`max_retries` `0..2`, default `1`; `backoff_seconds`, default `1.0`; `min_timeout_seconds`, default `5.0`) and `DEFAULT_RETRY_SETTINGS` in `det_spine.domain.policy` (re-exported from `det_spine`) wired via `AgentConfig.retry` (`det_spine.config`), plus shared retry execution helpers (`execute_with_retry`, `has_retry_budget`, `retry_backoff`, `RetrySuccess`, `RetryFailure`) in `det_spine.runtime.retry`.
+  - Generation, verification, and fail-closed budget controls on `AgentPolicy` (`det_spine.domain.policy`):
+    - `truncation_limit: int = 1` (`0..3`) bounding `IncompleteReason.MAX_OUTPUT_TOKENS` replies without intervening progress (`StepProgressState.truncation_steps_since_progress`, decoupled from `empty_limit` / `consecutive_no_progress_steps` and reset only on a valid progress step) before terminating with `TerminationReason.OUTPUT_TRUNCATED`.
+    - `postcondition_limit: int | None = None` (`0..10`) bounding failed postcondition retries before terminating with `TerminationReason.POSTCONDITION_FAILED` while preserving the last candidate `answer` (`verified=False`).
+    - `fail_closed_on_budget: bool = False` forcing `answer=None` and `Finalization.NONE` on all `BUDGET_*` terminations (skipping `finalize_after_max_steps()` on `BUDGET_STEPS`).
+    - `DEFAULT_MAX_TOOL_CALLS_PER_STEP = 8` (re-exported from `det_spine`).
+- **Billing, usage, providers & concurrency:**
+  - Immutable `TariffRates` billing schedule (`input_cost_per_million`, `output_cost_per_million`, and optional `cached_input_cost_per_million`, `cache_write_cost_per_million`, `reasoning_output_cost_per_million` overrides) with `calculate_cost()` in `det_spine.domain.budget` (re-exported from `det_spine.domain` and `det_spine`).
+  - Fail-closed token usage flag `strict_usage: bool = False` on `ModelSettings` (`det_spine.config`), `LLMRunConfig` (`det_spine.runtime.deps`), `build_pydantic_runner()` / `PydanticAgentRunner` (`det_spine.runtime.runner`), and `extract_response_usage()` (`det_spine.runtime.output`, forwarded by `det_spine.builder`): rejects responses lacking valid usage (`usage is None`, missing input/output token counts, or both `in_tokens == 0` and `out_tokens == 0`), mapping regular steps to `TerminationReason.LLM_ERROR` and finalizer calls to `Finalization.FALLBACK` / `NONE` (`accounting_failed`).
+  - Chat Completions model factory `create_openai_chat_model(settings, *, client, profile=None)` in `det_spine.runtime.models` (re-exported from `det_spine.runtime` and lazily exposed from `det_spine`), validating `AsyncOpenAI` via `validate_openai_client()` without injecting `openai_store=False` for strict third-party `/v1/chat/completions` gateways and supporting `OpenAIModelProfile` compatibility overrides.
+  - Non-connect request/transport timeout detector `is_timeout_error()` in `det_spine.providers.errors` (re-exported from `det_spine.providers`).
+  - Two-level concurrency limiting via optional `AgentConfig.max_concurrent_runs`, `build_agent_services(..., agent_semaphores=...)`, and `AgentService(..., agent_semaphore=...)`: acquires `agent_semaphore -> semaphore` under a shared `queue_timeout_seconds` deadline so slow agents cannot starve the global pool, with safe permit rollback on timeout or cancellation.
+- **Context window & pre-flight checks:**
+  - Pre-flight step cost check in `InstrumentedModel._prepare_step_context()` (`det_spine.runtime.instrumentation`): enforces `remaining_cost <= 0.0` whenever `budget.remaining_cost()` is finite (`max_cost > 0`) — including when `tariff is None` — and estimates a conservative lower-bound input cost from `estimate_message_size()` (`chars // 4` multiplied by the lowest configured input/cache tariff rate) when `tariff is not None`, running strictly in `time -> tokens -> cost` order (`kind='preflight_cost'`, terminating with `TerminationReason.BUDGET_COST` before step increment).
+  - Optional `tail_observation: str | None = None` parameter on `trim_model_messages()` and `prepare_model_history()` (`det_spine.runtime.history`) to attach an ephemeral trailing `[observation]` `UserPromptPart` to the active turn without mutating `system_prompt`.
+  - Structural multimodal typing aliases `MessageContent` and `MultimodalContentItem` (`det_spine.domain.types`, re-exported from `det_spine`) and shared mapping parser `parse_user_content_mapping()` (`det_spine.domain.task`).
+- **Tools, correlation & internal runtime:**
+  - Controlled domain refusal exception `ToolDomainError` and `ToolErrorCode.DOMAIN_REFUSED` (`det_spine.tools.tool`, re-exported from `det_spine.tools` and `det_spine`), plus `ToolError.__post_init__` field validation (`error_code`, non-empty `message`, `hint`, `retryable`, finite non-negative `retry_after` coerced to `float`), `ToolError.is_user_message` (`kw_only=True`), and 2,000-char message cap: handled without `logger.error` (logged at `DEBUG`), cached in `failed_actions` when `retryable=False` (`ToolFailed`), surfaced via `ModelRetry` when `retryable=True`, and redacted to `message=None` with `error_hash` and `error_chars` in `Trace.tool()`.
+  - Strict JSON Schema option `Tool.strict: bool | None = None` (`det_spine.tools.tool`) with fail-fast recursive validation (`validate_strict_json_schema()`) for `additionalProperties: false` and required properties, normalized (`required: []` on empty object schemas) and forwarded to `ToolDefinition.strict` in `_make_tool_prepare()` (`det_spine.runtime.toolset`).
+  - Zero-dependency `run_id` context correlation backed by stdlib `contextvars` (`get_current_run_id()` and `RunIdLogFilter` in `det_spine._context`, re-exported from `det_spine.tracing` and `det_spine`, designed for `logging.Handler.addFilter(...)` with `%(run_id)s` formatters), plus `'run_id': get_current_run_id()` injected into `extra` across internal `det_spine` log records.
+  - Shared internal runtime module `det_spine.runtime._internal` consolidating cross-module runtime signals and constants (`_TERMINATION_REASON_PRIORITY`, `_merge_termination_reason`, `_RunnerAbort`, `_PostconditionAbort`, `_TerminationAbort`, `_DISCARDED_RESPONSE_FLAG`, `_DET_SPINE_TOOLSET_ATTR`), enforced by `test_runtime_private_imports_hygiene_ast_guard`.
+
+### Changed
+- **BREAKING:** `AgentResult` now enforces `verified is True` iff `reason is TerminationReason.DONE` via `_check_verified_consistency`; callers constructing `AgentResult(reason=TerminationReason.DONE, ...)` directly must pass `verified=True`.
+- **BREAKING:** `AgentService.run(..., postcondition=UNSET)` now defaults `postcondition` to `UNSET` (inheriting the service default) instead of `None`; passing `postcondition=None` explicitly disables final-answer verification for that run (`TerminationReason.DONE_UNVERIFIED`).
+- **BREAKING:** `AgentPolicy.max_tool_calls_per_step` now defaults to `DEFAULT_MAX_TOOL_CALLS_PER_STEP` (`8`) instead of `None`; pass `None` (`null` in YAML) explicitly to disable single-step tool fan-out limits.
+- **BREAKING:** Non-connect per-call request and transport timeouts (`ModelSettings.request_timeout_seconds`, `TimeoutError`, `openai.APITimeoutError`, `httpx2` / `httpx` read/write/pool timeouts) while overall run `BudgetLimits.max_seconds` remains now terminate immediately with `TerminationReason.LLM_TIMEOUT` (`kind='llm_timeout'`, never retried to prevent double-billing) instead of `TerminationReason.LLM_ERROR`.
+- **BREAKING:** `IncompleteReason.CONTENT_FILTER` (including OpenAI Responses API refusal blocks) now terminates immediately with `TerminationReason.CONTENT_FILTER`, and `IncompleteReason.MAX_OUTPUT_TOKENS` is bounded independently by `AgentPolicy.truncation_limit` (`TerminationReason.OUTPUT_TRUNCATED`) instead of sharing `empty_limit` (`TerminationReason.NO_PROGRESS`).
+- **BREAKING:** Replaced the five flat `*_cost_per_million` fields/parameters with `tariff: TariffRates` on `ModelSettings` (`det_spine.config`, `model.tariff.*` in YAML) and `tariff: TariffRates | None = None` on `LLMRunConfig` (`det_spine.runtime.deps`), `build_pydantic_runner()` / `PydanticAgentRunner.__init__()` (`det_spine.runtime.runner`), and `extract_response_usage()` (`det_spine.runtime.output`).
+- **BREAKING:** `trace_writer` is now a required keyword-only argument on `build_agent_services()` and `build_agent_services_from_yaml()` (validated fail-fast against non-`TraceWriter` values and closed writers); passing `trace_writer=None` explicitly disables tracing and emits a startup `WARNING` (`error_code='tracing_disabled'`).
+- When `AgentPolicy.postcondition_limit` is exhausted on the final allowed step (`step == max_steps`), `TerminationReason.POSTCONDITION_FAILED` takes precedence over `TerminationReason.BUDGET_STEPS` without invoking `finalize_after_max_steps()`.
+- Updated `estimate_message_size()` in `det_spine.context.context_window` to count tool call names and compact JSON/raw arguments from `message.get('tool_calls')` alongside `content` (without altering `messages_to_canonical_history()`), preventing `content=None` tool-call turns from bypassing context budgets.
+- Replaced unconditional hard-pinning of the initial turn (group `0`) in `_trim_model_messages_with_budget()` (`det_spine.runtime.history`) with soft-pinning: group `0` is retained ahead of intermediate turns while budget permits, but dropped cleanly before raising `ContextOverflow` when hard-pinned active or capability turns require the space.
+- Moved the one-shot 80% `Budget.soft_warning()` injection in `InstrumentedModel._prepare_step_context()` from `system_prompt` to a trailing `[observation]` `UserPromptPart` on the active request, keeping `system_hash` invariant across all regular steps to preserve provider prefix caching (while `FINALIZE_ANCHOR` remains in system instructions during `finalize_after_max_steps()`).
+- Made `Message(Protocol)` (`det_spine.service`) covariant via read-only `@property` attributes (`role`, `content: MessageContent`), and upgraded `validate_initial_messages()` / `AgentService.run()` to deep-snapshot nested multimodal structures (including `tuple`/`set`/`frozenset`, `vendor_metadata`, and freezing `bytearray`/`memoryview` buffers to `bytes`) while rejecting cyclic structures fail-fast with `ValueError` before semaphore acquisition.
+- Decomposed flat `PydanticRunDeps` into structured sub-dataclasses (`LLMRunConfig`, `StepProgressState`, `ToolRunState`, and `PydanticRunDeps.create()`) in `det_spine.runtime.deps`, and made `ToolConcurrencyGate` public in `det_spine.runtime.toolset`.
+- Updated `README.md`, `docs/manual.md`, `examples/README.md`, and `examples/` (`01`, `02`, `03`, `04`, `05`, `06`, `agents.yaml`) for `TariffRates`, `get_current_run_id()` / `RunIdLogFilter` handler attachment, `ToolDomainError`, `Tool.strict`, `postcondition=UNSET`/`None`, invariant `system_hash`, and `PRAGMA query_only = ON` + CTE (`WITH ... SELECT`) support in NL2SQL.
+
+### Removed
+- **BREAKING:** Removed the `structlog` runtime dependency from `det-spine/pyproject.toml` and `structlog.contextvars` binding from `det_spine.service` (enforced via AST isolation guard in `tests/test_architecture.py`).
+- **BREAKING:** Removed legacy public and submodule exports: `AgentContextWindow` from `det_spine.__all__` and `det_spine.context.__all__`, `ToolRegistry.schemas()`, `MAX_ESTIMATED_CHARS` / `MAX_MESSAGES` / `PER_TOOL_MSG_LIMIT` / `RESERVED_OUTPUT_CHARS` from `det_spine.runtime.history.__all__`, and the `max_messages` parameter from `trim_model_messages()` and `prepare_model_history()`.
+
+### Fixed
+- Fixed `_valid_fallback()` in `det_spine.tools.truncation` to try the preferred empty-container literal (`"[]"` for lists, `"{}"` for dicts) before string/scalar fallbacks so `truncate_for_model()` preserves the outer JSON container type whenever `max_chars >= 2` (eliminating unreachable `'[]'` / `'{}'` / `'null'` branches), and synchronized `docs/manual.md` with `truncate_for_model()`.
+
+## [0.8.2] - 2026-12-03
+
+### Changed
+- Added a one-shot `WARNING` log per distinct unrecognized explicit `provider` in `_build_agent_services()` (`det_spine.builder`) so configuration typos (e.g. `provider: OpenAI`) do not silently disable HTTP `429` retries.
+- Keyed the Push preselect LRU cache in `create_tool_search_toolset()` (`det_spine.tools.search`) by `(run_id, sha256(query))` instead of raw `query` text to bound per-toolset memory on long prompts.
+- Upgraded `_tokenize()` in `InMemoryBM25SearchBackend` (`det_spine.tools.search`) with Unicode `NFKC` normalization and combining-diacritics (`Mn`) stripping while preserving Cyrillic `й`, enabling NFD-safe and diacritic-insensitive matching for accented Latin, Greek, and Cyrillic queries.
+- Compacted `InMemoryBM25SearchBackend` index storage (`slots=True` on `_IndexedDoc`, plain `dict[str, int]` term-frequency maps, and shared `_EMPTY_TF` for empty fields) and enforced upper `index_mem_mb` budgets in `tests/tools/test_search_benchmark.py`.
+- Documented the point-in-time snapshot semantics of `ToolContext.remaining_seconds` (`det_spine.tools.context`), clarified PII-minimized pseudonymized tracing guarantees in `README.md`, and added contract tests for idempotent `ToolOutput.activate_tools` reactivation and `search_tools` `repeat_limit` enforcement.
+
+### Fixed
+- Moved the `remaining <= 0` wall-clock check ahead of `budget.steps += 1` in `InstrumentedModel._request_with_retry()` (`det_spine.runtime.instrumentation`) so expiring during retry backoff sleep does not consume an unstarted LLM step.
+- Hardened `get_header_ci()` (`det_spine._utils`) for symmetric case-insensitive lookup and exception safety across both `Mapping` and non-`Mapping` header containers.
+- Updated `_truncate_tool_return_parts()` (`det_spine.runtime.history`) to use `isinstance(part, ToolReturnPart)` instead of exact type matching so `ToolReturnPart` subclasses are truncated consistently during history trimming.
+
+## [0.8.1] - 2026-12-02
+
+### Added
+- Fail-fast tariff validation (`validate_tariff_rates()` in `det_spine.runtime.deps`), invoked in `PydanticRunDeps.__post_init__` and `PydanticAgentRunner.__init__` before mutating external `Agent` instances: rejects incomplete base `input_cost_per_million` / `output_cost_per_million` pairs, orphan cache/reasoning tariff overrides without base rates, and negative, `bool`, or non-finite numbers.
+- Canary contract tests in `tests/runtime/test_runner.py` verifying `WrapperModel._settings` / `wrapped` invariants (`test_private_wrapper_model_settings_contract`) and `_SpineDynamicToolset(WrapperToolset)` compatibility with `_validate_external_agent()`.
+- Opt-in scalability, ranking-recall, and hybrid Push memoization benchmarks (`tests/tools/test_search_benchmark.py`, `@pytest.mark.benchmark`, excluded from default `pytest` runs) across synthetic catalogs of 100, 1,000, and 10,000 tools, plus a fifth `parallel_abort` workload profile in `tests/contract/test_concurrency_stress.py` verifying zero-drop parallel tool trace completeness under load.
+- Operational manual (`docs/manual.md`, included in `sdist` and linked from `README.md`) covering `concurrency_safe=True` safety criteria, `ContextLimits` character-heuristic caveats, and `InMemoryBM25SearchBackend` Unicode language scope.
+
+### Changed
+- Added bounded per-run LRU memoization (`OrderedDict`, 256 entries keyed by `(run_id, query)`) to the Push preselect resolver in `create_tool_search_toolset()` (`det_spine.tools.search`) so steps 2..N reuse step-1 preselection results without hitting `backend.search(...)` again while leaving transient errors uncached.
+- Upgraded `InMemoryBM25SearchBackend` (`det_spine.tools.search`) to Unicode `casefold()` and `[\W_]+` tokenization (supporting accented Latin, German `ß`/`ss`, Greek, Cyrillic, and other whitespace/punctuation-delimited Unicode scripts alongside `snake_case` splitting) and separated exact-token scoring (`_EXACT_WEIGHT = 1.0`) from 4–6 char prefix stems (`_STEM_WEIGHT = 0.25`) using true word-count field lengths without stem inflation.
+- Made `httpx` an optional import in `det_spine.providers.errors` so environments installing only `det_spine`'s declared runtime dependencies (`httpx2` + `openai`) import and classify retryable errors without requiring `httpx`.
+- Updated `resolve_model_settings()` in `det_spine.runtime.models` to read `getattr(current, '_settings', None)` on `WrapperModel` layers instead of delegating through `WrapperModel.settings`, preserving cycle safety across self-referential wrapper chains.
+- Restructured and deduplicated the `tests/` suite to mirror package boundaries (`tests/tools/`, `tests/runtime/`, and `tests/contract/`), consolidating shared fixtures and helpers in `tests/_testing.py`.
+
+### Fixed
+- Fixed parallel tool batch accounting in `_make_tool_handler()` (`det_spine.runtime.toolset`) to record `Trace.tool()` and update `has_tool_results`, `last_tool_ok`, `activated_tools`, and `failed_actions` unconditionally in Phase 3 before checking `deps.termination_reason` or post-call budget exhaustion, preventing silent trace/state loss for in-flight sibling tool calls when a parallel batch aborts.
+- Made `last_tool_ok` selection for `Finalization.FALLBACK` deterministic on parallel `concurrency_safe=True` batches by tracking `(step, index)` declaration order (`deps.tool_call_order` / `deps.last_tool_ok_order`) instead of wall-clock completion order.
+- Unified parallel termination precedence via `_TERMINATION_REASON_PRIORITY` and `_merge_termination_reason()` (`det_spine.runtime.deps`), merging racing `deps.termination_reason` updates across `_make_tool_handler()` (`det_spine.runtime.toolset`) and ordering multiple `_TerminationAbort` leaves in `_extract_expected_from_group()` (`det_spine.runtime.runner`) (`BUDGET_TIME` > `BUDGET_TOKENS` > `BUDGET_COST` > `REPEATED_ACTION` > `BUDGET_STEPS` > `NO_PROGRESS` > `LLM_ERROR` > `CONTEXT_OVERFLOW`).
+
+## [0.8.0] - 2026-12-01
+
+### Added
+- Cache and reasoning token billing support: added `cached_tokens` and `cache_write_tokens` to `Reply` and `Trace.step()` / `Trace.finalize()`, optional `cached_input_cost_per_million`, `cache_write_cost_per_million`, and `reasoning_output_cost_per_million` overrides to `ModelSettings` (falling back to base rates when `None` without double-counting), and `ExtractedUsage` in `det_spine.runtime.output` with `usage.details` fallback and inconsistent-gateway clamping.
+- Configurable per-agent `ContextLimits` (`DEFAULT_CONTEXT_LIMITS`, `max_messages`, `max_estimated_chars`, `reserved_output_chars`, `per_tool_msg_limit`, `multimodal_part_weight`) on `AgentConfig.context` and `ModelSettings.request_timeout_seconds` (default `120.0`), propagated through pre-flight, regular steps, and `finalize_after_max_steps()`.
+- Anti-fanout guard (`AgentPolicy.max_tool_calls_per_step`) discarding oversized tool batches before execution as no-progress steps toward `empty_limit` with `tool_fanout_exceeded` trace events.
+- Opt-in parallel tool execution (`Tool.concurrency_safe = False` by default, `AgentPolicy.max_concurrent_tools = 4`) backed by a writer-preference RW gate (`_ToolConcurrencyGate`) and per-fingerprint batch deduplication (`fp_locks`).
+- Read-only `ToolContext` (`det_spine.tools.context`, `Tool.takes_context = False`) and shallow-immutable `Task.metadata` / `AgentService.run(..., metadata=...)` (validated and snapshotted before semaphore acquisition, exposed via `MappingProxyType`).
+- Side-channel tool activation (`ToolOutput.activate_tools` → `ToolResult.activated_tools`, scoped against `activatable_tools`), explicit `Toolset` abstraction (`ToolsetMode.STATIC` / `ToolsetMode.DYNAMIC`, `ToolSelectContext`, `ToolResolver`), `AgentConfig.toolsets`, `select_toolsets()`, and `_SpineDynamicToolset` adapter with multimodal `last_user_message` extraction and `on_resolve_error` (`'fallback'` / `'fail'`) handling.
+- Zero-dependency hybrid (Push + Pull) tool search module `det_spine.tools.search` (`ToolSearchEntry`, `ToolSearchBackend`, `InMemoryBM25SearchBackend`, `create_tool_search_toolset`) re-exported from `det_spine.tools` and `det_spine`, plus E2E example `examples/06_dynamic_tool_search.py` across 25 enterprise entity tools.
+
+### Changed
+- **BREAKING (submodule import):** `extract_response_usage()` in `det_spine.runtime.output` now returns a frozen `ExtractedUsage` dataclass instead of a 4-tuple `(in_tokens, out_tokens, reasoning_tokens, cost)`; direct callers unpacking the positional tuple must switch to attribute access (`usage.in_tokens`, `usage.cost`, etc.). Standard `AgentService` / `PydanticAgentRunner` consumers are unaffected.
+- Increased `Budget.snapshot()['cost']` string formatting precision from 4 to 6 decimal places (`.4f` → `.6f`, e.g. `'0.000001/0.5'`) to match `AgentResult.cost` and JSONL trace `cost` rounding; downstream consumers or tests matching the exact string format in snapshots or trace `budget` fields should update their expectations.
+- `infer_provider()` in `det_spine.runtime.models` now recognizes `OpenAIChatModel` alongside `OpenAIResponsesModel` (including through `WrapperModel` layers) so HTTP `429` retries work out of the box for `/v1/chat/completions`.
+- Updated `AgentConfig._check_tool_defaults` so `tool_defaults` is required whenever `tools` is non-empty/omitted or `toolsets` is non-empty (and forbidden only when both `tools == ()` and `toolsets == ()`).
+- Marked built-in `get_datetime` tool in `create_base_tools()` with `concurrency_safe=True`.
+
+### Security
+- Redacted unknown (and currently hidden deferred) tool names in `Trace.step()` and `Trace.finalize()` as `<unknown:<12hex>>` matching `Trace.tool()` `tool_name_hash` when `known_tools` is provided.
+- Enforced zero-PII isolation for `Task.metadata` (never exposed in LLM tool schemas or serialized into JSONL trace files).
+
+## [0.7.1] - 2026-11-27
+
+### Added
+- `validate_initial_messages()` helper in `det_spine.domain.task` (re-exported from `det_spine.domain`) for fail-fast validation of starting conversation histories and multimodal user content items.
+- Structural and behavioral canary tests in `tests/contract/test_tracing_and_wire_contracts.py` verifying all five private `pydantic_ai.Agent` attributes inspected by `_validate_external_agent()` (`_output_validators`, `_function_toolset`, `_user_toolsets`, `_dynamic_toolsets`, `_cap_toolsets`) and rejecting external agents with dynamic or capability toolsets.
+- Runnable end-to-end examples in `examples/` (`01_classification.py`, `02_tools_resilience.py`, `03_budget_finalization.py`, `04_nl2sql_and_zero_pii_trace.py`, `05_yaml_multi_agent.py`, `agents.yaml`, and `examples/README.md`) covering strict JSON postconditions, tool validation/truncation/anti-loop resilience, 80% `soft_warning()` (`system_hash`) and `Finalization.LLM` / `FALLBACK`, read-only NL2SQL with zero-PII `TraceWriter` verification, and multi-agent YAML configuration with multi-turn history.
+
+### Changed
+- **BREAKING:** `Task.initial_messages` in `det_spine.domain.task` is now required and must be non-empty (no longer defaults to `[]`), enforcing `validate_initial_messages()` at construction time for roles (`'user'` / `'assistant'`) and multimodal user content items.
+- Restored a defense-in-depth `UsageLimits(request_limit=task.budget_limits.max_steps * 2 + 3, total_tokens_limit=None)` ceiling in `PydanticAgentRunner.run()` while keeping `Budget` authoritative and preserving `finalization_overrun` / last-step answer retention.
+- Documented the one-shot 80% `Budget.soft_warning()` policy and `system_hash` / `window_hash` stability contract in `det_spine.domain.budget` and `det_spine.runtime.instrumentation`.
+- Narrowed `InstrumentedModel._record_usage_and_trace()` return value from 5 items to `(cleaned_response, reply, tool_calls)` while keeping raw `tool_calls` separate for `_audit_unmanaged_tool_calls()`.
+- Updated `det_spine.runtime.instrumentation` and `det_spine.runtime.finalizer` to read `LLM_DEFAULT_TIMEOUT_SECONDS` via module reference (`_retry.LLM_DEFAULT_TIMEOUT_SECONDS`) for consistent test patching.
+
+### Fixed
+- Hardened usage accounting and `Reply` construction in `extract_response_usage()`, `normalize_model_response()`, `messages_to_canonical_history()`, `InstrumentedModel._record_usage_and_trace()`, and `finalize_after_max_steps()`: strictly validates `in_tokens`, `out_tokens`, `reasoning_tokens`, and `cost` (including `response.cost()` fallbacks), coerces non-string `ToolCallPart` `id`/`name` fields to `''`, and wraps the full accounting block so malformed metrics or tool envelopes map cleanly to `TerminationReason.LLM_ERROR` (`malformed_tool_call`) or `Finalization.FALLBACK` (`accounting_failed`) instead of raising unhandled `ValidationError`/`ValueError`.
+- Added fail-fast `validate_initial_messages()` before semaphore acquisition in `AgentService.run()` and closed the fallback pass-through in `_adapt_user_content_item()` (`det_spine.runtime.history`), rejecting arbitrary non-string/non-mapping multimodal items with `ValueError` without consuming a concurrency slot or writing `unexpected_error` to `Trace`.
+- Added `_close_unpaired_tool_calls()` in `finalize_after_max_steps()` (`det_spine.runtime.finalizer`) to append synthetic `ToolReturnPart` entries for any orphaned `ToolCallPart` before trimming, preserving the OpenAI Responses API `function_call` ↔ `function_call_output` pairing invariant on interrupted batches.
+
+### Security
+- Redacted hallucinated tool names in `Trace.tool()` (`det_spine.tracing.recorder`) for `ToolErrorCode.UNKNOWN_TOOL`: writes `tool='<unknown>'`, `tool_name_hash=stable_hash(raw_name)`, and static `message='Tool is not registered.'` so unvalidated model output cannot leak into JSONL trace files.
+
+## [0.7.0] - 2026-11-25
+
+### Added
+- Optional per-agent `provider: str | None = None` field on `ModelSettings` (`det_spine.config`), overriding the global `provider` passed to `build_agent_services()` and `build_agent_services_from_yaml()` (validated non-empty when set).
+- Wave-scheduled 200-run concurrent stress test (`tests/contract/test_concurrency_stress.py`) verifying semaphore balance, `structlog.contextvars` isolation, `TraceWriter` backpressure/retention, and zero-PII invariants under load.
+
+### Changed
+- **BREAKING:** Converted `Reply` in `det_spine.domain.types` from a slotted dataclass to an immutable Pydantic `BaseModel(frozen=True, extra='forbid')` enforcing non-negative `strict=True` integer token counts (`in_tokens`, `out_tokens`, `reasoning_tokens`) and finite non-negative `cost`.
+- **BREAKING:** Hardened `PydanticAgentRunner` and `ensure_agent_configured()` to reject externally constructed `Agent` instances carrying custom `output_validators` (use `Task.postcondition` / `AgentService(..., postcondition=...)` instead) or unmanaged tools/toolsets outside `ToolRegistry`.
+- Clamped per-call `max_tokens` to `budget.remaining_tokens()` via `_build_effective_model_settings()` in `InstrumentedModel._request_with_retry()` and `finalize_after_max_steps()` (cycle-safely unwrapping `WrapperModel` layers while preserving base `model_settings`) so a single LLM request never asks for more output tokens than remain in the run budget.
+- Disabled PydanticAI's built-in `UsageLimits` (`request_limit=None`, `total_tokens_limit=None`) in `PydanticAgentRunner.run()` so `Budget` remains the sole owner of step and token termination (keeping `except UsageLimitExceeded` as a safeguard).
+- Split PydanticAI retry quotas via `_compute_retry_limits()` into `retries={'tools': max(max_steps * repeat_limit + 2, 8), 'output': max_steps + 1}` across `build_pydantic_runner()`, `FunctionToolset(max_retries=...)`, and `PydanticAgentRunner.run()` so both composition-root and external `Agent` instances obey `Budget` and `policy.empty_limit` without premature `UnexpectedModelBehavior` failures.
+- Mapped tool execution outcomes in `det_spine.runtime.toolset` onto native PydanticAI retry/failure signals (`ModelRetry` for retryable `ToolResult` errors and `ToolFailed` for non-retryable errors instead of plain error strings), and recorded `Trace.tool()` audit events for cached `failed_actions` hits.
+- Extended `_truncate_tool_return_parts()` in `det_spine.runtime.history` to serialize and cap oversized `dict` and `list` `ToolReturnPart` payloads via `truncate_for_model()` to `PER_TOOL_MSG_LIMIT` (leaving small structured payloads untouched), and consolidated duplicate plain-text truncation helpers into `det_spine._utils.truncate_text()`.
+- Renamed internal module `det_spine.runtime.capabilities` to `det_spine.runtime.instrumentation`, decomposed `InstrumentedModel.request()` and `PydanticAgentRunner.run()` into focused helpers, aligned the `AgentContextWindow` docstring with its canonical trace projection contract, and moved `pydantic_ai_harness` to `GLOBAL_DENYLIST` in `tests/test_architecture.py`.
+
+### Removed
+- Removed the `pydantic-ai-harness` dependency from `pyproject.toml` and `uv.lock`, along with `build_harness_capabilities()` (`ReinjectSystemPrompt`, `DetectLoops`, `ReportRemainingBudget`), `_UnreachableHarnessError`, `_LoopDetectedError`, and `_RunTimedOut`.
+- Removed private `metadata['__pydantic_ai__']['request_scoped_tail']` inspection (`_request_scoped_tail_count` and `_non_ephemeral_parts`) from `det_spine.runtime.history`.
+
+### Fixed
+- Fixed `normalize_model_response()` in `det_spine.runtime.output` to map `finish_reason == 'error'` to `incomplete_reason = 'error'` (discarding broken fragments and tool calls) and to keep `ThinkingPart` blocks ahead of `TextPart` blocks for strict provider compatibility.
+- Fixed `_ensure_system_instructions()` in `det_spine.runtime.instrumentation` to inspect the latest `ModelRequest` instead of short-circuiting on index `0`, and unified `effective_system` attachment via `force=True` in `InstrumentedModel`.
+- Fixed `_adapt_user_content_item()` in `det_spine.runtime.history` to raise `ValueError` on unsupported dictionary content items or empty/malformed `image_url` entries instead of silently falling back to empty `BinaryContent(b'')`.
+- Fixed `_normalize_user_content()` in `det_spine.runtime.history` to include stable PII-safe hashes (`url_hash` / `data_hash`) and metadata for `ImageUrl` and `BinaryContent` items so distinct images produce distinct `window_hash` digests.
+
+## [0.6.0] - 2026-11-20
+
+### Added
+- `AgentRunner` protocol in `det_spine.runner` decoupling `AgentService` from concrete execution backends, with explicit caller-owned `Trace` lifecycle semantics.
+- PydanticAI + `pydantic-ai-harness` execution runtime in `det_spine.runtime` (`PydanticAgentRunner`, `build_pydantic_runner`, `create_openai_responses_model`, `InstrumentedModel`, `FunctionToolset` adapter over `ToolRegistry`, `ReinjectSystemPrompt` / `DetectLoops` / `ReportRemainingBudget` capabilities, and `finalize_after_max_steps` with deterministic fallback), lazily exposed via `det_spine.__getattr__` so `import det_spine` does not eagerly load `pydantic_ai`, `pydantic_ai_harness`, or `openai`.
+- Native `ModelMessage`-level history trimming (`trim_model_messages`, `prepare_model_history`) in `det_spine.runtime.history`: groups indivisible turns and `ToolCallPart` ↔ `ToolReturnPart` / retry pairs by `tool_call_id`, preserves active incomplete turns, `SystemPromptPart` deduplication, Harness `request_scoped_tail` metadata, and deferred capability metadata (`ToolAvailabilityDeltaPart`), caps oversized string `ToolReturnPart` payloads to `PER_TOOL_MSG_LIMIT` (4,000 chars), stays idempotent across tool steps, and keeps `Trace.step()` / `Trace.finalize()` `window_hash` aligned with the trimmed model payload.
+- Financially safe, provider-aware retry classifier in `det_spine.providers.errors` (`classify_retry`, `RetryDecision`, `ErrorCategory`, `CANDIDATE_RETRY_STATUSES`, `NON_RETRYABLE_QUOTA_CODES`, `has_provider_rule`) and PydanticAI exception adapter in `det_spine.runtime.errors` (`classify_pydantic_llm_error`).
+- Isolated `det_spine.providers` package (`validate_openai_client` in `det_spine.providers.openai`) and pure `det_spine.domain.types` (`ReasoningEffort`, `ToolCall`, frozen slotted `Reply`).
+- Comprehensive contract test suite (`tests/contract/`), `ModelMessage` trimming unit/property tests (`tests/runtime/test_history_trimming.py`), retry classifier tests (`tests/test_errors.py`), OpenAI client validation tests (`tests/test_openai_client.py`), and layered AST import isolation matrix in `tests/test_architecture.py`.
+
+### Changed
+- **BREAKING:** Replaced the LangGraph execution engine (`det_spine.graph`) and custom LLM adapter layer (`det_spine.llm`) with `PydanticAgentRunner` and `pydantic-ai-slim[openai]` + `pydantic-ai-harness`.
+- **BREAKING:** Updated `AgentService.__init__` to accept `runner: AgentRunner` instead of `llm`, `tools`, and `policy`. `AgentService.run()` now owns the `Trace` context manager (`with trace:`) inside `structlog.contextvars`, ensuring zero-PII `unexpected_error` recording and single-close semantics on unhandled runner exceptions.
+- **BREAKING:** Updated `build_agent_services()` and `build_agent_services_from_yaml()` `model_factory` contract to return a PydanticAI `Model` (e.g. via `create_openai_responses_model(settings, client=client)`) instead of `LLMModel`.
+- **BREAKING:** Tightened LLM retry classification to prevent double-billing: only confirmed connect-phase failures (`ConnectTimeout`, `ConnectError`, `ModelConnectionError(phase='connect')`) and non-quota HTTP `429` rate limits (for `provider='openai'`) are retried; HTTP `500`/`502`/`503`/`504`, 8 permanent quota/billing `429` codes, `x-should-retry: false` / `provider_retry_hint=False`, `ReadTimeout`/`WriteTimeout`/`PoolTimeout`, builtin `TimeoutError`, post-connect transport/protocol errors (`ReadError`, `WriteError`, `CloseError`, `RemoteProtocolError`, `LocalProtocolError`, `BrokenPipeError`, `ConnectionResetError`, `ConnectionAbortedError`), bare `ConnectionError`/`APIConnectionError`/`TransportError`, unknown providers, and unknown exceptions return non-retryable (`False`), with global vetoes taking priority across all unpruned `__cause__`/`__context__` branches.
+- **BREAKING:** Moved `ReasoningEffort`, `Reply`, and `ToolCall` from `det_spine.llm.schemas` to `det_spine.domain.types` (still re-exported from `det_spine`); made `Reply` a frozen slotted dataclass with `model: str = ''` (replacing default `'fake'`).
+- Consolidated `strip_reasoning_tags()` / `RE_REASONING_TAGS` into `det_spine._utils`, and added `langgraph`, `langchain`, and `langsmith` to the architectural `GLOBAL_DENYLIST`.
+- Updated `README.md` Quickstart, architecture diagram, and runtime invariants for `PydanticAgentRunner` and `create_openai_responses_model`.
+
+### Removed
+- **BREAKING:** Removed `det_spine.graph` (`run_graph`, LangGraph nodes/services/state) and the `langgraph` dependency from `pyproject.toml`.
+- **BREAKING:** Removed `det_spine.llm` (`LLMModel`, `BaseLLMModel`, `OpenAICompatibleModel`, `CANONICAL_ROLES`, `UnknownRoleError`).
+- **BREAKING:** Removed `det_spine.context.messages` (`build_observation_message`, `build_tool_message`) and `build_context` from `det_spine.context` and top-level `det_spine` exports.
+
+### Fixed
+- Fixed missing `f`-string prefix in `validate_openai_client()` timeout `ValueError` message so the actual `client.timeout` value is interpolated.
+- Fixed per-agent configuration tracking in `ensure_agent_configured()` / `mark_agent_configured()` to store a flag directly on the `Agent` instance instead of a global `set[int]` of object IDs, preventing GC address-reuse collisions.
+- Fixed `finalize_after_max_steps()` to pass `FINALIZE_ANCHOR` solely via `warning=` (instructions) and attach `pending_postcondition_observation` via `RetryFeedbackPart`, preventing double-sending/double-budgeting of the anchor and keeping the active turn pinned on overflow.
+- Fixed `_is_rejected_text_response()` in `det_spine.runtime.history` to inspect only the immediately following message (`index + 1`), preventing an output-validation retry from stripping earlier assistant turns in multi-turn dialogs.
+- Fixed malformed JSON and non-object tool arguments for registered tools in `InstrumentedModel.request()` to enforce `repeat_limit`, record `trace.tool(...)`, and mark `has_tool_results = True` before PydanticAI rejects them prior to handler invocation.
+- Restored diagnostic `WARNING` logs with token and `reasoning_tokens` counts for empty and discarded incomplete LLM responses in `InstrumentedModel.request()`.
+
+## [0.5.3] - 2026-11-15
+
+### Changed
+- Unified assistant tool-call `name` validation in `OpenAICompatibleModel._format_assistant_tool_call()` via `is_non_empty_str()` (rejecting whitespace-only names consistently with `id` and `tool_call_id` checks), imported `validate_positive_int` and `validate_positive_finite_number` directly from `det_spine._utils` in `det_spine.tools.registry`, added an explicit `None` guard in `OpenAICompatibleModel._get_field()`, and converted `AgentService._validate_postcondition_args()` to a `@staticmethod`.
+- Removed redundant class-name prefixes (`AgentService:`, `OpenAICompatibleModel:`, `ToolRegistry:`) from exception messages and validation labels across `det_spine.service`, `det_spine.llm.openai_compatible_model`, and `det_spine.tools.registry`.
+- Aligned docstrings, `CONTRACT` notes, `Raises:` sections, comments, and Pydantic field descriptions with current runtime behavior across `AgentPolicy` (`empty_limit`, `finalize_on_max_steps`), `BudgetLimits.max_steps`, `AgentResult.answer`, `TerminationReason` (`BUDGET_TOKENS`, `LLM_ERROR`), `LLMModel.chat()`, `BaseLLMModel.chat()`, `OpenAICompatibleModel.chat()`, `AgentContext`, `FinalizeService.run()`, `LLMStepService._attempt()`, `ToolRegistry.fingerprint()`, `ToolResult.to_model()`, `create_base_tools()`, `get_datetime()`, and `stable_hash()`.
+- Expanded `Raises:` documentation on `build_agent_services()` and `build_agent_services_from_yaml()`, and deduplicated forwarded parameter descriptions in `build_agent_services_from_yaml()`.
+- Declared explicit `httpx2` dependency and tightened `ruff` and `mypy` checks in `pyproject.toml`.
+- Deduplicated the test suite and replaced inline YAML fixtures with shared test factories.
+
+### Fixed
+- Fixed a minor spacing typo in `GetDatetimeArgs.timezone` field description.
+
+## [0.5.2] - 2026-11-11
+
+### Changed
+- Consolidated shared internal validators, `TypeGuard` predicates (`is_async_callable`, `is_non_empty_str`, `is_positive_int`, `is_positive_finite_number`, `validate_positive_int`, `validate_positive_finite_number`), and 12-char SHA-256 hashing (`stable_hash`) into `det_spine._utils`, deduplicating checks across `builder`, `config`, `service`, `domain.postcondition`, `graph.nodes.decide`, `llm.openai_compatible_model`, `tools.tool`, `tools.registry`, and `tracing.recorder`.
+- Hardened `Trace.__init__(max_file_bytes=...)` validation via `validate_positive_int()` to reject `bool`, `float`, and non-`int` values with `ValueError`.
+- Renamed internal `GraphState` counter `consecutive_empty_steps` to `consecutive_no_progress_steps` (and updated the corresponding `decide_node` warning log) to reflect that both empty and discarded incomplete replies count toward `TerminationReason.NO_PROGRESS`.
+- Decomposed internal helpers to reduce complexity: extracted `_get_field()`, `_is_transient_http_status()`, `_format_assistant_tool_call()`, `_format_tools()`, `_parse_tool_arguments()`, `_log_empty_response()`, and `_log_incomplete_response()` in `OpenAICompatibleModel`; extracted `_validate_postcondition_args()` and `_acquire_slot()` in `AgentService`; refactored `validation_hint()` in `det_spine.tools.errors` into table-driven `_format_single_error()`; extracted `FinalizeService._classify_invalid_final_reply()`, shared `elapsed_ms()` in `det_spine.graph._common`, and unified `ctx.trace.postcondition()` emission in `verify_node`.
+- Reused a single UTC timestamp (`ts`) per `Trace._write()` call across both regular records and `truncated_at_bytes` markers.
+- Streamlined boilerplate docstrings on internal validators and helpers while preserving `CONTRACT` / `INVARIANT` specifications on public and cross-module boundaries.
+
+### Fixed
+- Handled `OverflowError` in `is_positive_finite_number()` so huge integer values passed to `Tool` and `ToolRegistry` timeout limits raise `ValueError` instead of an unhandled `OverflowError`.
+- Fixed minor spacing typos in `AgentConfig._check_budget_tokens` error text and `AgentConfig.tools` field description.
+
+## [0.5.1] - 2026-11-09
+
+### Added
+- Incomplete LLM response handling across the Responses API adapter, graph loop, and tracing: added `Reply.incomplete_reason` and `OpenAICompatibleModel._extract_incomplete_reason()`, warning logs for incomplete replies, `decision='incomplete'` and `incomplete_reason` fields in `Trace.step()` / `Trace.finalize()`, automatic discard-and-retry with concise-rewrite observations on `max_output_tokens` (bounded by `empty_limit`; fail-fast `TerminationReason.NO_PROGRESS` on `content_filter`, and excluded from budget-overrun answer preservation), plus `incomplete_reply` fallback in `FinalizeService`.
+- Absolute 500,000-character memory safety ceiling (`_HARD_MAX_OUTPUT_CHARS`) in `ToolRegistry.invoke()`, enforced on all tool outputs even when `truncate=False` or a higher `max_output_chars` is configured.
+- Configurable `max_file_bytes` parameter on `Trace.__init__` (defaults to `MAX_FILE_BYTES`, validated `> 0`).
+
+### Changed
+- **BREAKING (submodule path):** Split `det_spine.trace` into the `det_spine.tracing` package (`recorder`, `retention`, `writer`; top-level `det_spine` exports `Trace`, `TraceWriter`, and `prune_old_runs` remain unchanged) and simplified `TraceWriter._worker()` into dedicated command handlers backed by `RetentionIndex`.
+- Updated `OpenAICompatibleModel` transient error classification (`_is_transient_openai_error`) to traverse the full `__cause__` / `__context__` exception graph (cycle-safe), treat TCP/TLS `ConnectTimeout` (including when wrapped in `APITimeoutError`) as transient while keeping read/write/pool and `asyncio.wait_for` timeouts permanent, and restrict transient HTTP status codes to `429` and `500`–`599`.
+- Relaxed `_validate_openai_client()` in `OpenAICompatibleModel` to accept a connect-only client `Timeout` (`read=write=pool=None`, positive finite `connect`) in addition to `timeout=None`.
+- Hardened `Tool` and `ToolRegistry` limit validation to reject non-positive, non-finite, or `bool` values for `timeout_seconds`, `default_timeout_seconds`, and `max_output_chars` at construction time.
+- Refactored internals and maintenance: extracted `_build_agent_services()` in `det_spine.builder` to remove `# type: ignore[call-overload]`, dropped leading underscores from internal helper functions in `det_spine.graph._common` and `det_spine.graph._fallback`, removed redundant type annotations from docstrings, and split trace tests into `recorder`, `retention`, and `writer` suites.
+
+## [0.5.0] - 2026-11-06
+
+### Added
+- Non-blocking background `TraceWriter` (`flush`, `close`, `is_alive`, bounded open/write/close queues with deferred descriptor closing on close-queue overflow, automatic single-writer retention by `max_files` / `ttl_days` protecting open handles, and `atexit` shutdown fallback) decoupling filesystem I/O from the asyncio event loop, plus standalone `prune_old_runs` retention utility for offline or multi-process cleanup.
+- In-band `records_dropped` JSONL markers emitted in FIFO order when the `TraceWriter` queue overflows (including on `Trace.close()`, `flush()`, and writer shutdown), and latched `truncated_at_bytes` emission so the size-cap marker is not lost under queue saturation.
+- Postcondition verification telemetry in JSONL traces (`Trace.postcondition` and `Trace.postcondition_error`) recording rule identifier (`rule`), attempt/retry counters (`attempt`, `retries`, `remaining_retries`), verification latency, and hashed diagnostics (`diag_hash`, `diag_chars`) without persisting raw notes or exception messages.
+- `postcondition_name` support across `Task`, `AgentService.__init__`, `AgentService.run()`, and `build_agent_services` / `build_agent_services_from_yaml`, plus `resolve_postcondition_name()` and `evaluate_postcondition()` helpers in `det_spine.domain.postcondition`.
+- Per-agent `ToolSettings` (`timeout_seconds`, `max_output_chars`, `frozen=True`, `extra='forbid'`) configuration schema in `det_spine.config` (re-exported from `det_spine`).
+
+### Changed
+- **BREAKING:** Replaced `runs_dir: Path | None` with `trace_writer: TraceWriter | None` across `Trace`, `AgentService`, `build_agent_services`, and `build_agent_services_from_yaml` (disabled tracing now falls back when `trace_writer` is `None` or `trace_writer.closed`).
+- **BREAKING:** `Trace.records(flush_timeout=5.0)` now flushes the active `TraceWriter` before reading and raises `TimeoutError` if the background worker fails to flush within `flush_timeout`.
+- **BREAKING:** Made `system_prompt` required per-agent on `AgentConfig` and added conditional `tool_defaults` (`ToolSettings | None`): required when the agent can have tools (`tools` omitted or non-empty) and forbidden (must be omitted or `null`) when `tools` is empty (`[]`), removing `default_system_prompt`, `default_tool_timeout_seconds`, and `default_tool_max_output_chars` from `build_agent_services` and `build_agent_services_from_yaml`.
+- **BREAKING:** Removed the built-in `SYSTEM_PROMPT` constant from `det_spine`; each agent must declare its `system_prompt` explicitly.
+- **BREAKING:** `Task`, `AgentResult`, and `Budget` now set `extra='forbid'` in `model_config`; passing unknown keyword arguments or input keys now raises `pydantic.ValidationError` instead of being silently ignored.
+- Counted `Trace._bytes_written` only for records accepted by `TraceWriter` so queue-overflow drops do not prematurely trigger `MAX_FILE_BYTES`.
+- Made `default_timeout_seconds` and `max_output_chars` optional (`None` by default) in `ToolRegistry.__init__` when no tools are registered (still required for non-empty registries and validated as `> 0` whenever provided).
+- Enforced `allow_inf_nan=False` on floating-point limits and rates in `ModelSettings` (`temperature`, `input_cost_per_million`, `output_cost_per_million`) and `BudgetLimits` (`max_seconds`, `max_cost`), and rejected empty or whitespace-only `ModelSettings.model_name` values.
+- Hardened `load_agent_configs()` to validate that the YAML root is a mapping (returning `{}` for empty files) and that every agent name is a non-empty string, raising `ValueError` on malformed config files.
+- Deduplicated retry-budget checks in `LLMStepService._can_retry()` and `FinalizeService._can_retry()` into shared `_has_retry_budget()` helper.
+
+## [0.4.0] - 2026-10-29
+
+### Added
+- Named `postconditions` catalog support in `AgentConfig`, `select_postcondition()`, `build_agent_services`, and `build_agent_services_from_yaml`, plus per-run `postcondition` override in `AgentService.run()` and fail-fast synchronous callable validation (`validate_postcondition`) in `Task`.
+- Fail-fast `AsyncOpenAI` client validation (`_validate_openai_client`: `timeout=None`, `max_retries=0`) in `OpenAICompatibleModel.__init__`.
+- HTTP `429` and `5xx` status code detection in `is_temporary_failure()` and fallback `exc.headers` lookup in `retry_after_seconds()`.
+- PEP 561 `py.typed` marker file for downstream static type checking.
+
+### Changed
+- **BREAKING:** `OpenAICompatibleModel` and `BaseLLMModel.is_transient_error()` now treat all timeouts (`APITimeoutError`, `httpx.TimeoutException`, `asyncio.wait_for` `TimeoutError`) as permanent errors to prevent double-billing already-accepted upstream requests.
+- **BREAKING:** Enforced `extra='forbid'` on `ModelSettings`, `AgentConfig`, `BudgetLimits`, and `AgentPolicy` configuration schemas.
+- **BREAKING:** Malformed JSON or non-mapping tool arguments in `OpenAICompatibleModel._extract_tool_calls()` now pass through to `ToolRegistry.invoke()` as model-facing `ToolErrorCode.VALIDATION` errors instead of raising `ValueError`/`TypeError`.
+- Recorded `bytes_out` in `Trace.tool()` as UTF-8 encoded byte length (`len(res.content.encode())`) instead of character count.
+- Normalized `None` tool call `arguments` to `{}` in `OpenAICompatibleModel._format_chat_messages()`.
+
+### Fixed
+- Hardened `Trace._prune_old_runs()` against concurrent file deletions (`FileNotFoundError` / `OSError` during `stat()`).
+
+### Security
+- Eliminated raw `str(exc)[:500]` persistence in `Trace.__exit__`: unhandled exceptions are now recorded as `message_hash` (12-char SHA-256) and `message_chars`.
+
+## [0.3.4] - 2026-10-20
+
+### Added
+- Reasoning model support via `ReasoningEffort` (`'none'`, `'minimal'`, `'low'`, `'medium'`, `'high'`, `'xhigh'`) in `ModelSettings` and `OpenAICompatibleModel`.
+- `reasoning_tokens` extraction from Responses API `usage.output_tokens_details` (supporting both object attributes and mapping payloads) and recording in `Reply`, `Trace.step()`, and `Trace.finalize()`.
+
+### Changed
+- **BREAKING:** Removed `DEFAULT_AGENT_KEY`, `require_default_agent()`, and the `require_default` parameter from `build_agent_services` and `build_agent_services_from_yaml`.
+- **BREAKING:** `ModelSettings.temperature` is now nullable (`float | None`) and `ModelSettings.reasoning_effort` (`ReasoningEffort | None`) is required explicitly; `OpenAICompatibleModel.chat()` omits `temperature` and `reasoning` from the request payload when `None` instead of sending `null`.
+- Replaced eager module-level graph compilation (`GRAPH`) with lazy `get_graph()` caching (`@lru_cache(maxsize=1)`).
+
+## [0.3.3] - 2026-10-17
+
+### Added
+- Typed `@overload` signatures on `build_agent_services` and `build_agent_services_from_yaml` enforcing mutual exclusivity between `max_concurrent_runs` and `semaphore`.
+- `store=False` enforcement on Responses API requests in `OpenAICompatibleModel.chat()` so prompts and model outputs are not persisted on provider servers.
+
+### Changed
+- **BREAKING:** Renamed the core library package from `agent_core` to `det_spine` and removed the embedded FastAPI application layer from the package repository.
+- Updated `FinalizeService` to build its prompt through `build_context(..., FINALIZE_ANCHOR, history)` (handling `ContextOverflow` via `message='context_overflow'` fallback) and record `window_hash` / `window_msgs` in `Trace.finalize()`.
+- Changed `GraphState.failed_actions` from `list[str]` to `dict[str, None]` for JSON-serializable state checkpointing and O(1) lookups.
+- Updated `finalize_node` to fail fast with `RuntimeError` if invoked with `needs_finalization=False`.
+- Included `run_id` in the fallback warning log when `Trace` initialization fails with `OSError` in `AgentService.run()`.
+
+### Fixed
+- Checked `repeat_limit` before `failed_actions` in `execute_node` so repeated irrecoverable tool calls terminate with `TerminationReason.REPEATED_ACTION` instead of looping on `already_failed` responses until step exhaustion.
+
+## [0.3.2] - 2026-10-15
+
+### Changed
+- Removed redundant runtime `getattr(self._llm, 'chat', None)` check in `LLMStepService._attempt()`, invoking `self._llm.chat()` directly in accordance with the `LLMModel` protocol (matching `FinalizeService._call()`).
+
+## [0.3.1] - 2026-10-14
+
+### Added
+- Automatic `run_id` binding in `structlog.contextvars` during `AgentService.run()` (restored via `reset_contextvars` on exit) for log-to-trace correlation.
+- Structural envelope validation (`_is_valid_tool_call_envelope`) in `decide_node` rejecting malformed tool calls without valid string `id`/`name` as `TerminationReason.LLM_ERROR` (`malformed_tool_call`).
+- Runtime return-contract check in `verify_node` ensuring `postcondition(answer)` returns a `(bool, str)` tuple (raising `TypeError` -> `TerminationReason.POSTCONDITION_ERROR` otherwise).
+- `reasoning_tokens` and `incomplete_details` fields in `OpenAICompatibleModel.chat()` empty-response warning logs.
+
+### Changed
+- Made tracing fail-open across `AgentService.run()` and `Trace._write()`: `OSError` during trace file creation or write/flush falls back to no-op tracing with a one-shot warning (`trace_create_failed` / `trace_write_failed`) instead of aborting the run.
+- Hardened `ToolRegistry.fingerprint()`, `Trace._hash()`, and `Trace.tool()` to tolerate malformed `call` shapes and non-JSON-serializable values (falling back to `repr`) without raising.
+- Replaced direct `Enum(value)` casts in `api/endpoints/agent.py` with explicit mapping tables and safe fallbacks (`LLM_ERROR` / `NONE`) for unmapped domain enum values.
+
+### Security
+- Sanitized `RequestValidationError` logs in `ErrorHandler` by stripping raw `input` values and logging `request.url.path` instead of the full URL with query parameters.
+
+## [0.3.0] - 2026-10-12
+
+### Added
+- Composition root helpers (`build_agent_services`, `build_agent_services_from_yaml`, `select_tools`) with fail-fast validation of limits, tool whitelists, and duplicate tool names.
+- Per-agent `system_prompt` override support in `AgentConfig` (validated non-empty and preserved verbatim without stripping).
+- Optional tracing mode (`runs_dir=None` in `Trace` and `AgentService`) that completely disables trace file creation and `ResourceWarning` finalizers.
+- Strict per-call usage validation (`_LLMUsage`) in `Budget.record_llm()` rejecting negative token/cost increments, non-strict ints, and non-finite (`NaN`/`inf`) costs.
+- Fail-fast `AgentConfig` validation rejecting `budget.max_tokens < MIN_EXPECTED_TOKENS` at config load time, plus file/agent context notes on `ValidationError`.
+- `logging.NullHandler()` registration on the package root logger for library-safe logging.
+
+### Changed
+- **BREAKING:** Extracted the agent runtime, LLM adapters, tools, and domain models from `services/agent`, `services/llm`, `use_cases`, and `services/datetime_utils.py` into a standalone `agent_core` package decoupled from FastAPI and application settings (`core.config`).
+- **BREAKING:** `AgentService.__init__` and `Trace.__init__` now accept `runs_dir: Path | None` instead of a required `Path`.
+- Strengthened `AgentResult` validation to reject whitespace-only `answer` values when `finalization=Finalization.LLM`.
+- Handled `Budget.record_llm()` failures in `FinalizeService.run()` by falling back cleanly with `message='accounting_failed'` instead of retrying an already-billed call.
+
+### Fixed
+- Prevented double JSON-encoding of `str` tool outputs in `ToolRegistry.invoke()` by introducing `_truncate_text()` for plain-text truncation.
+- Updated `BaseLLMModel` reasoning-tag regex (`RE_REASONING_TAGS`) to strip unclosed trailing `<think>` / `<reasoning>` tags caused by output truncation.
+
+## [0.2.1] - 2026-10-08
+
+### Changed
+- Made `AgentResult` immutable (`frozen=True`) to prevent accidental post-run mutation of execution outcomes and metrics.
+
+### Fixed
+- Caught `BaseException` (including `asyncio.CancelledError`) instead of only `Exception` in `PipelineDependencies.create()`, ensuring the `AsyncOpenAI` client and underlying `httpx` connection pool are closed cleanly if lifespan startup is cancelled.
+
+## [0.2.0] - 2026-10-07
+
+### Added
+- Bounded concurrency queue wait via `queue_timeout_seconds` in `AgentService` (configured through `AGENT_QUEUE_TIMEOUT_SECONDS`, default `30.0s`) and `AgentQueueTimeoutError`.
+- HTTP `503 Service Unavailable` error handler in `ErrorHandler` for `AgentQueueTimeoutError` with `Retry-After: 1` header.
+- Diagnostic `WARNING` logging in `OpenAICompatibleModel.chat()` when postprocessed text and tool calls are both empty (catches upstream format shifts and reasoning-only outputs).
+
+### Changed
+- **BREAKING:** Removed synthetic tool call ID generation (`f'{name}:{index}'`) across `OpenAICompatibleModel._format_chat_messages`, `OpenAICompatibleModel._extract_tool_calls`, and `build_tool_message` — missing or whitespace-only `id` / `tool_call_id` / `call_id` / `name` now fail fast with `ValueError` instead of fabricating IDs.
+- `AgentService.run()` now validates and snapshots `messages` before acquiring the concurrency semaphore, preventing queue slot waste on invalid inputs and isolating runs from caller mutation while queued.
+- Decoupled HTTP API schemas (`api/schemas/agent.py`) from service-layer domain enums by introducing API-owned `TerminationReason` and `Finalization` `StrEnum` definitions.
+
+### Fixed
+- Guarded `AgentService.run()` semaphore acquisition so a `TimeoutError` while waiting in queue never triggers an unmatched `semaphore.release()`.
+
+## [0.1.0] - 2026-10-01
+
+### Added
+- Initial agent runtime implemented as embedded application services (`services/agent`, `services/llm`, `use_cases/agent_service.py`) behind a FastAPI HTTP API (`/api/agent/chat`).
+- Controlled LangGraph execution loop (`decide -> execute -> verify / finalize -> finish`) returning typed `AgentResult` outcomes (`TerminationReason`, `Finalization`, step/token/cost/time metrics).
+- Four-axis run budget enforcement (`max_steps`, `max_seconds`, `max_tokens`, `max_cost`) with 80% soft warnings and `finalize_on_max_steps` synthesis / deterministic fallback from the last successful tool result.
+- Anti-loop safeguards (`empty_limit`, `repeat_limit`, and `failed_actions` caching) plus budgeted context window management (`build_context` with turn eviction and `ContextOverflow` handling).
+- `ToolRegistry` enforcing async-only tools, dual timeout caps, structured `ToolError` responses with LLM hints, recursive output truncation, and the built-in `get_datetime` tool.
+- PII-minimized JSONL `Trace` logging (12-char SHA-256 hashes, lengths, schema-redacted `args_keys`) with a 10 MB per-file cap and automatic retention pruning (500 files / 7 days).
+- `OpenAICompatibleModel` adapter for the Responses API (`<think>`/`<reasoning>` stripping) and YAML-based multi-agent configuration (`load_agent_configs`).

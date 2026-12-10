@@ -1,0 +1,49 @@
+triage:
+  model:
+    model_name: gpt-4o-mini
+    temperature: 0.0
+    reasoning_effort: null
+    max_tokens: 512
+    tariff:
+      input_cost_per_million: 0.15
+      output_cost_per_million: 0.60
+  policy:
+    empty_limit: 2
+    repeat_limit: 1
+    finalize_on_max_steps: false
+  budget:
+    max_steps: 2
+    max_seconds: 20.0
+    max_tokens: 4000
+    max_cost: 0.02
+  system_prompt: >
+    You are a fast request triage agent. Identify the topic and timezone involved in one short sentence in English.
+  tools: []
+  postcondition: non_empty
+
+assistant:
+  model:
+    model_name: gpt-4o-mini
+    temperature: 0.0
+    reasoning_effort: null
+    max_tokens: 1024
+    tariff:
+      input_cost_per_million: 0.15
+      output_cost_per_million: 0.60
+  policy:
+    empty_limit: 2
+    repeat_limit: 3
+    finalize_on_max_steps: true
+  budget:
+    max_steps: 5
+    max_seconds: 30.0
+    max_tokens: 12000
+    max_cost: 0.05
+  tool_defaults:
+    timeout_seconds: 5.0
+    max_output_chars: 4000
+  system_prompt: >
+    You are a concise timezone and scheduling assistant. Always call get_datetime whenever current local date or time is requested, and reply in English.
+  tools:
+    - get_datetime
+  postcondition: non_empty

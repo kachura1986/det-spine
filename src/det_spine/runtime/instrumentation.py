@@ -1,0 +1,619 @@
+import logging
+import math
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import Any, Final
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.settings import ModelSettings as PydanticModelSettings
+
+from .._context import get_current_run_id
+from .._utils import is_non_empty_str
+from ..context import ContextLimits, ContextOverflow
+from ..context.context_window import AgentContextWindow, estimate_message_size
+from ..domain import MIN_EXPECTED_TOKENS, IncompleteReason, Reply, TariffRates, TerminationReason, ToolCall
+from ..tools import ToolRegistry
+from ..tools.errors import unknown_tool_result, validation_error_result
+from ._internal import (
+    _DET_SPINE_TOOLSET_ATTR,
+    _DISCARDED_RESPONSE_FLAG,
+    _merge_termination_reason,
+    _TerminationAbort,
+)
+from .deps import PydanticRunDeps
+from .history import ensure_system_instructions, prepare_model_history
+from .output import (
+    extract_response_usage,
+    format_observation,
+    log_internal_exception,
+    normalize_model_response,
+    validate_output,
+)
+from .retry import RetryFailure, execute_with_retry
+
+logger = logging.getLogger(__name__)
+
+_DISCARDED_RESPONSE_SENTINEL: Final[str] = '__det_spine_discarded__'
+_DET_SPINE_CONFIGURED_ATTR: Final[str] = '_det_spine_configured'
+
+
+def _estimate_preflight_min_cost(
+        context_window: AgentContextWindow,
+        *,
+        tariff: TariffRates,
+        limits: ContextLimits,
+) -> float:
+    """
+    Estimate an approximate pre-flight input cost for ``context_window`` using character heuristics.
+
+    CONTRACT: heuristic approximation covering only input text, multimodal weights, and recorded ``tool_calls``
+    (excludes completion tokens and tool JSON schemas). Divides estimated characters by ``limits.chars_per_token``
+    (default ``4``, tuned for ASCII/English): underestimates token counts on Cyrillic/CJK text (configure a lower
+    ``ContextLimits.chars_per_token``, e.g. ``2``, for such agents) and may overestimate on long repetitive ASCII
+    sequences where BPE merges repeated characters into fewer tokens.
+    """
+    estimated_chars = len(context_window.system) + sum(
+        estimate_message_size(msg, limits=limits)
+        for msg in context_window.messages
+    )
+    estimated_in_tokens = estimated_chars // limits.chars_per_token
+
+    min_input_rate = tariff.input_cost_per_million
+    if tariff.cached_input_cost_per_million is not None:
+        min_input_rate = min(min_input_rate, tariff.cached_input_cost_per_million)
+    if tariff.cache_write_cost_per_million is not None:
+        min_input_rate = min(min_input_rate, tariff.cache_write_cost_per_million)
+
+    return (estimated_in_tokens * min_input_rate) / 1_000_000.0
+
+
+def _discarded_model_response(response: ModelResponse) -> ModelResponse:
+    """Return a non-empty placeholder ModelResponse that reaches output_validator and is filtered from history."""
+    details: dict[str, Any] = (
+        dict(response.provider_details)
+        if isinstance(response.provider_details, Mapping)
+        else {}
+    )
+    details[_DISCARDED_RESPONSE_FLAG] = True
+    # PydanticAI ignores empty TextParts instead of running output_validator; a non-empty
+    # sentinel forces output_validator (ModelRetry) while metadata marks it for exclusion
+    return replace(
+        response,
+        parts=[TextPart(content=_DISCARDED_RESPONSE_SENTINEL)],
+        finish_reason=None,
+        provider_details=details,
+    )
+
+
+class InstrumentedModel(WrapperModel):
+    """
+    Per-run ``WrapperModel`` enforcing ``det_spine`` budgets, retries, and PII-minimized ``Trace`` records.
+
+    CONTRACT: wraps a single run's ``Model`` for the duration of that run; all enforced checks are
+    documented in ``_prepare_step_context``, ``_request_with_retry``, ``_record_usage_and_trace``,
+    ``_handle_no_progress``, and ``_audit_unmanaged_tool_calls``.
+    """
+
+    def __init__(self, wrapped: Model, deps: PydanticRunDeps) -> None:
+        super().__init__(wrapped)
+        self._deps = deps
+
+    def _prepare_step_context(
+            self,
+            messages: list[ModelMessage],
+    ) -> tuple[list[ModelMessage], AgentContextWindow]:
+        """
+        Enforce pre-flight step/time/token/cost budgets, trim history, and attach effective system instructions.
+
+        CONTRACT: injects ``budget.soft_warning()`` at most once per run (gated by
+        ``deps.progress.budget_warning_emitted``) as a trailing ``[observation]`` ``UserPromptPart`` on the active
+        request rather than mutating ``system_prompt``. Keeping the effective system prompt and ``system_hash``
+        invariant across all regular steps preserves provider prefix caching and post-mortem JSONL trace diffing (while
+        ``finalize_after_max_steps`` still places ``FINALIZE_ANCHOR`` in system instructions for its single tool-less
+        synthesis call). Pre-flight checks run in strict ``time -> tokens -> cost`` order; ``remaining_cost <= 0.0`` is
+        enforced whenever ``budget.remaining_cost()`` is finite (``max_cost > 0``), while the heuristic cost lower bound
+        runs only when ``tariff is not None``.
+        """
+        deps = self._deps
+        budget = deps.budget
+        progress = deps.progress
+
+        if not budget.can_start_step():
+            raise _TerminationAbort(TerminationReason.BUDGET_STEPS)
+
+        tail_observation: str | None = None
+        if not progress.budget_warning_emitted:
+            raw_warning = budget.soft_warning()
+            if raw_warning is not None:
+                progress.budget_warning_emitted = True
+                tail_observation = format_observation(raw_warning)
+
+        try:
+            trimmed_messages, context_window = prepare_model_history(
+                messages,
+                system_prompt=deps.task.system_prompt,
+                tail_observation=tail_observation,
+                limits=deps.llm.context_limits,
+            )
+        except ContextOverflow as exc:
+            logger.info(
+                'Context overflow: %s (step=%s): %s',
+                exc.code,
+                budget.steps,
+                str(exc),
+                extra={'run_id': get_current_run_id(), 'step': budget.steps},
+            )
+            deps.trace.error(
+                step=budget.steps,
+                kind='context_overflow',
+                message=exc.code,
+                latency_ms=0,
+                budget=budget,
+            )
+            raise _TerminationAbort(TerminationReason.CONTEXT_OVERFLOW) from exc
+
+        if budget.remaining_seconds() <= 0:
+            raise _TerminationAbort(TerminationReason.BUDGET_TIME)
+
+        if budget.remaining_tokens() < MIN_EXPECTED_TOKENS:
+            logger.info(
+                'Preflight token check failed | step=%s | remaining=%s | min=%s',
+                budget.steps,
+                budget.remaining_tokens(),
+                MIN_EXPECTED_TOKENS,
+                extra={'run_id': get_current_run_id(), 'step': budget.steps, 'error_code': 'preflight_tokens'},
+            )
+            deps.trace.error(
+                step=budget.steps,
+                kind='preflight_tokens',
+                message='budget_tokens',
+                latency_ms=0,
+                budget=budget,
+            )
+            raise _TerminationAbort(TerminationReason.BUDGET_TOKENS)
+
+        tariff = deps.llm.tariff
+        remaining_cost = budget.remaining_cost()
+        if not math.isinf(remaining_cost):
+            estimated_min_cost = (
+                _estimate_preflight_min_cost(
+                    context_window,
+                    tariff=tariff,
+                    limits=deps.llm.context_limits,
+                )
+                if tariff is not None
+                else 0.0
+            )
+            over_estimate = tariff is not None and estimated_min_cost > remaining_cost
+            if remaining_cost <= 0.0 or over_estimate:
+                logger.info(
+                    'Preflight cost check failed | step=%s | remaining=%.6f | estimated_min=%.6f',
+                    budget.steps,
+                    remaining_cost,
+                    estimated_min_cost,
+                    extra={'run_id': get_current_run_id(), 'step': budget.steps, 'error_code': 'preflight_cost'},
+                )
+                deps.trace.error(
+                    step=budget.steps,
+                    kind='preflight_cost',
+                    message='budget_cost',
+                    latency_ms=0,
+                    budget=budget,
+                )
+                raise _TerminationAbort(TerminationReason.BUDGET_COST)
+
+        prepared_messages = ensure_system_instructions(
+            trimmed_messages,
+            context_window.system,
+            force=True,
+        )
+        return prepared_messages, context_window
+
+    async def _request_with_retry(
+            self,
+            prepared_messages: list[ModelMessage],
+            model_settings: PydanticModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+    ) -> tuple[ModelResponse, int]:
+        """Execute the wrapped model request with per-call timeout and configured transient retries."""
+        deps = self._deps
+        budget = deps.budget
+        llm = deps.llm
+
+        def _before_attempt() -> None:
+            budget.steps += 1
+
+        def _on_retry(exc: Exception, latency_ms: int) -> None:
+            deps.trace.error(
+                step=budget.steps,
+                kind='llm_transient',
+                message=type(exc).__name__,
+                latency_ms=latency_ms,
+                budget=budget,
+            )
+            deps.trace.error(
+                step=budget.steps + 1,
+                kind='llm_retry',
+                message=type(exc).__name__,
+                latency_ms=latency_ms,
+                budget=budget,
+            )
+
+        outcome = await execute_with_retry(
+            lambda effective_settings, _timeout: self.wrapped.request(
+                prepared_messages,
+                effective_settings,
+                model_request_parameters,
+            ),
+            model=self.wrapped,
+            base_settings=model_settings,
+            budget=budget,
+            retry_settings=llm.retry_settings,
+            request_timeout_seconds=llm.request_timeout_seconds,
+            provider=llm.provider,
+            log_prefix='LLM request',
+            before_attempt=_before_attempt,
+            can_retry_extra=budget.can_start_step,
+            on_retry=_on_retry,
+        )
+
+        if isinstance(outcome, RetryFailure):
+            if outcome.kind == 'budget_exhausted':
+                raise _TerminationAbort(TerminationReason.BUDGET_TIME)
+
+            err_message = type(outcome.exc).__name__ if outcome.exc is not None else outcome.kind
+            deps.trace.error(
+                step=budget.steps,
+                kind=outcome.kind,
+                message=err_message,
+                latency_ms=outcome.latency_ms,
+                budget=budget,
+            )
+            if outcome.kind == 'budget_time':
+                raise _TerminationAbort(TerminationReason.BUDGET_TIME) from outcome.exc
+            if outcome.kind == 'llm_timeout':
+                raise _TerminationAbort(TerminationReason.LLM_TIMEOUT) from outcome.exc
+
+            raise _TerminationAbort(TerminationReason.LLM_ERROR) from outcome.exc
+
+        return outcome.value, outcome.latency_ms
+
+    def _record_usage_and_trace(
+            self,
+            raw_response: ModelResponse,
+            context_window: AgentContextWindow,
+            latency_ms: int,
+            model_request_parameters: ModelRequestParameters,
+    ) -> tuple[ModelResponse, Reply, list[ToolCall]]:
+        """Account for LLM usage, normalize the response, emit ``Trace.step``, and enforce post-step budgets."""
+        deps = self._deps
+        budget = deps.budget
+        llm = deps.llm
+
+        try:
+            usage = extract_response_usage(
+                raw_response,
+                tariff=llm.tariff,
+                strict_usage=llm.strict_usage,
+            )
+            budget.record_llm(usage.in_tokens, usage.out_tokens, usage.cost)
+            cleaned_response, cleaned_text, tool_calls, incomplete_reason = normalize_model_response(raw_response)
+            reply = Reply(
+                text=cleaned_text,
+                tool_calls=tool_calls,
+                model=getattr(raw_response, 'model_name', None) or self.wrapped.model_name,
+                in_tokens=usage.in_tokens,
+                out_tokens=usage.out_tokens,
+                cached_tokens=usage.cached_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                reasoning_tokens=usage.reasoning_tokens,
+                cost=usage.cost,
+                incomplete_reason=incomplete_reason,
+            )
+        except Exception as acc_exc:
+            log_internal_exception('Failed to record LLM usage.', acc_exc, step=budget.steps)
+            deps.trace.error(
+                step=budget.steps,
+                kind='llm_error',
+                message=type(acc_exc).__name__,
+                latency_ms=latency_ms,
+                budget=budget,
+            )
+            raise _TerminationAbort(TerminationReason.LLM_ERROR) from acc_exc
+
+        known_tools = {t.name for t in model_request_parameters.function_tools}
+        try:
+            deps.trace.step(
+                budget.steps,
+                context_window.messages,
+                reply,
+                budget,
+                latency_ms,
+                system_prompt=context_window.system,
+                known_tools=known_tools,
+                dropped_msgs=context_window.dropped_msgs,
+            )
+        except Exception as trace_exc:  # noqa: BLE001
+            log_internal_exception('Failed to write step trace.', trace_exc, step=budget.steps)
+
+        exceeded = budget.exceeded_without_steps()
+        if exceeded is not None:
+            candidate = (
+                None
+                if deps.policy.fail_closed_on_budget
+                else (
+                    cleaned_text
+                    if (incomplete_reason is None and not tool_calls and cleaned_text.strip())
+                    else None
+                )
+            )
+            deps.progress.last_text_candidate = candidate
+            raise _TerminationAbort(exceeded, answer=candidate)
+
+        return cleaned_response, reply, tool_calls
+
+    def _handle_no_progress(
+            self,
+            cleaned_response: ModelResponse,
+            reply: Reply,
+            tool_calls: list[ToolCall],
+    ) -> ModelResponse | None:
+        """Handle incomplete, fan-out-exceeded, or empty model replies, returning a discarded placeholder or ``None`` on progress."""
+        deps = self._deps
+        budget = deps.budget
+        progress = deps.progress
+
+        if reply.incomplete_reason is not None:
+            progress.last_text_candidate = None
+            reason_val = reply.incomplete_reason.value
+            if reply.incomplete_reason is IncompleteReason.MAX_OUTPUT_TOKENS:
+                progress.truncation_steps_since_progress += 1
+            elif reply.incomplete_reason is not IncompleteReason.CONTENT_FILTER:
+                progress.consecutive_no_progress_steps += 1
+            logger.warning(
+                'Incomplete LLM response discarded | step=%s | model=%s | in_tokens=%s | out_tokens=%s | '
+                'reasoning_tokens=%s | incomplete_reason=%s | tool_calls=%s | consecutive_no_progress_steps=%s | '
+                'truncation_steps_since_progress=%s',
+                budget.steps,
+                reply.model,
+                reply.in_tokens,
+                reply.out_tokens,
+                reply.reasoning_tokens,
+                reason_val,
+                len(tool_calls),
+                progress.consecutive_no_progress_steps,
+                progress.truncation_steps_since_progress,
+                extra={'run_id': get_current_run_id(), 'step': budget.steps, 'incomplete_reason': reason_val},
+            )
+            if reply.incomplete_reason is IncompleteReason.CONTENT_FILTER:
+                raise _TerminationAbort(TerminationReason.CONTENT_FILTER)
+
+            if reply.incomplete_reason is IncompleteReason.MAX_OUTPUT_TOKENS:
+                if progress.truncation_steps_since_progress > deps.policy.truncation_limit:
+                    raise _TerminationAbort(TerminationReason.OUTPUT_TRUNCATED)
+
+                obs = (
+                    'Previous response was truncated at max_output_tokens and discarded. '
+                    'Rewrite the complete response much more concisely, or issue fewer/smaller tool calls.'
+                )
+                if reply.reasoning_tokens > 0 and not reply.text.strip():
+                    obs += ' Keep internal reasoning brief so tokens remain for the final response.'
+            else:
+                if progress.consecutive_no_progress_steps > deps.policy.empty_limit:
+                    raise _TerminationAbort(TerminationReason.NO_PROGRESS)
+                obs = (
+                    f'Previous response was incomplete ({reason_val}) and discarded. '
+                    'Provide a complete, concise final answer or choose a tool.'
+                )
+            progress.pending_retry_observation = format_observation(obs)
+            # Force output validation path so truncated tool calls are never executed and
+            # PydanticAI does not short-circuit with OutputTokenLimitExceeded before truncation_limit
+            return _discarded_model_response(cleaned_response)
+
+        max_calls = deps.policy.max_tool_calls_per_step
+        if max_calls is not None and len(tool_calls) > max_calls:
+            progress.last_text_candidate = None
+            progress.consecutive_no_progress_steps += 1
+            logger.warning(
+                'Tool fan-out exceeded | step=%s | model=%s | tool_calls=%s | max_tool_calls_per_step=%s | '
+                'consecutive_no_progress_steps=%s',
+                budget.steps,
+                reply.model,
+                len(tool_calls),
+                max_calls,
+                progress.consecutive_no_progress_steps,
+                extra={'run_id': get_current_run_id(), 'step': budget.steps, 'error_code': 'tool_fanout_exceeded'},
+            )
+            deps.trace.error(
+                step=budget.steps,
+                kind='tool_fanout_exceeded',
+                message='max_tool_calls_per_step',
+                latency_ms=0,
+                budget=budget,
+            )
+            if progress.consecutive_no_progress_steps > deps.policy.empty_limit:
+                raise _TerminationAbort(TerminationReason.NO_PROGRESS)
+
+            progress.pending_retry_observation = format_observation(
+                f'Too many tool calls in one step ({len(tool_calls)} > {max_calls}). '
+                f'Issue at most {max_calls} tool calls per step.'
+            )
+            return _discarded_model_response(cleaned_response)
+
+        if not tool_calls and not reply.text.strip():
+            progress.last_text_candidate = None
+            progress.consecutive_no_progress_steps += 1
+            logger.warning(
+                'Empty LLM response | step=%s | model=%s | in_tokens=%s | out_tokens=%s | '
+                'reasoning_tokens=%s | consecutive_no_progress_steps=%s',
+                budget.steps,
+                reply.model,
+                reply.in_tokens,
+                reply.out_tokens,
+                reply.reasoning_tokens,
+                progress.consecutive_no_progress_steps,
+                extra={'run_id': get_current_run_id(), 'step': budget.steps},
+            )
+            if progress.consecutive_no_progress_steps > deps.policy.empty_limit:
+                raise _TerminationAbort(TerminationReason.NO_PROGRESS)
+
+            progress.pending_retry_observation = format_observation(
+                'Empty response. Choose a tool or provide a final answer.'
+            )
+            return _discarded_model_response(cleaned_response)
+
+        progress.consecutive_no_progress_steps = 0
+        progress.truncation_steps_since_progress = 0
+        progress.pending_retry_observation = None
+        return None
+
+    def _audit_unmanaged_tool_calls(
+            self,
+            tool_calls: list[ToolCall],
+            model_request_parameters: ModelRequestParameters,
+    ) -> None:
+        """Validate tool call envelopes and enforce ``repeat_limit`` + tracing for unknown or non-dict calls."""
+        deps = self._deps
+        budget = deps.budget
+        tools = deps.tools
+        progress = deps.progress
+
+        if not all(
+                is_non_empty_str(c.get('id')) and is_non_empty_str(c.get('name'))
+                for c in tool_calls
+        ):
+            progress.last_text_candidate = None
+            logger.error(
+                'LLM returned malformed tool call envelope | step=%s',
+                budget.steps,
+                extra={'run_id': get_current_run_id(), 'step': budget.steps, 'error_code': 'malformed_tool_call'},
+            )
+            deps.trace.error(
+                step=budget.steps,
+                kind='llm_error',
+                message='malformed_tool_call',
+                latency_ms=0,
+                budget=budget,
+            )
+            raise _TerminationAbort(TerminationReason.LLM_ERROR)
+
+        registered_tools = {tool_def.name for tool_def in model_request_parameters.function_tools}
+        available_tools = ', '.join(sorted(registered_tools))
+        for call in tool_calls:
+            is_registered = call['name'] in registered_tools
+            # Non-dict arguments (malformed JSON, arrays, scalars) are rejected by PydanticAI before
+            # reaching _make_tool_handler(**kwargs), so enforce repeat_limit and tracing here
+            if is_registered and isinstance(call.get('arguments'), dict):
+                continue
+
+            fp = ToolRegistry.fingerprint(call)
+            count = tools.action_counts.get(fp, 0) + 1
+            tools.action_counts[fp] = count
+
+            if count > deps.policy.repeat_limit:
+                tools.has_tool_results = True
+                progress.termination_reason = _merge_termination_reason(
+                    progress.termination_reason,
+                    TerminationReason.REPEATED_ACTION,
+                )
+                raise _TerminationAbort(progress.termination_reason)
+
+            err_result = (
+                validation_error_result(
+                    'Invalid tool arguments structure.',
+                    "The 'arguments' field must be an object with named fields.",
+                )
+                if is_registered
+                else unknown_tool_result(call['name'], available_tools)
+            )
+            deps.trace.tool(
+                budget.steps,
+                call,
+                err_result,
+                0,
+            )
+            tools.has_tool_results = True
+
+    async def request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: PydanticModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        prepared_messages, context_window = self._prepare_step_context(messages)
+        raw_response, latency_ms = await self._request_with_retry(
+            prepared_messages,
+            model_settings,
+            model_request_parameters,
+        )
+        cleaned_response, reply, tool_calls = self._record_usage_and_trace(
+            raw_response,
+            context_window,
+            latency_ms,
+            model_request_parameters,
+        )
+
+        discarded = self._handle_no_progress(cleaned_response, reply, tool_calls)
+        if discarded is not None:
+            return discarded
+
+        if tool_calls:
+            self._deps.progress.last_text_candidate = None
+            self._audit_unmanaged_tool_calls(tool_calls, model_request_parameters)
+            self._deps.tools.tool_call_order = {}
+            for idx, call in enumerate(tool_calls):
+                self._deps.tools.tool_call_order.setdefault(call['id'], (self._deps.budget.steps, idx))
+        else:
+            self._deps.progress.last_text_candidate = reply.text if reply.text.strip() else None
+
+        return cleaned_response
+
+
+def task_instructions(ctx: RunContext[PydanticRunDeps]) -> str:
+    """Inject ``Task.system_prompt`` into every model request regardless of ``message_history``."""
+    return ctx.deps.task.system_prompt.strip()
+
+
+def mark_agent_configured(agent: Agent[Any, str]) -> None:
+    """Record that ``agent`` already has ``det_spine`` instructions and output validator hooks."""
+    setattr(agent, _DET_SPINE_CONFIGURED_ATTR, True)
+
+
+def _validate_external_agent(agent: Agent[Any, str]) -> None:
+    """Reject external ``Agent`` instances carrying unmanaged output validators or tools/toolsets."""
+    if getattr(agent, '_output_validators', None):
+        raise ValueError(
+            'External Agent must not define custom output_validators; '
+            'pass final-answer verifiers via Task.postcondition or AgentService(..., postcondition=...).'
+        )
+
+    fn_toolset = getattr(agent, '_function_toolset', None)
+    fn_tools = getattr(fn_toolset, 'tools', None)
+    has_unmanaged_fn_tools = bool(fn_tools)
+
+    has_unmanaged_toolsets = False
+    for attr in ('_user_toolsets', '_dynamic_toolsets', '_cap_toolsets'):
+        toolsets = getattr(agent, attr, None)
+        if toolsets and any(not getattr(ts, _DET_SPINE_TOOLSET_ATTR, False) for ts in toolsets):
+            has_unmanaged_toolsets = True
+            break
+
+    if has_unmanaged_fn_tools or has_unmanaged_toolsets:
+        raise ValueError(
+            'External Agent must not register unmanaged tools or toolsets; '
+            'register tools via ToolRegistry and build_pydantic_runner.'
+        )
+
+
+def ensure_agent_configured(agent: Agent[Any, str]) -> None:
+    """Validate an external ``Agent`` and idempotently attach ``task_instructions`` and ``validate_output``."""
+    if getattr(agent, _DET_SPINE_CONFIGURED_ATTR, False):
+        return
+
+    _validate_external_agent(agent)
+    agent.instructions(task_instructions)
+    agent.output_validator(validate_output)
+    mark_agent_configured(agent)

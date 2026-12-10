@@ -1,0 +1,31 @@
+name: Release
+
+on:
+  release:
+    types: [ published ]
+
+jobs:
+  pypi-publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/det-spine
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Verify tag matches package version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          uv sync --frozen --group dev
+          CODE_VERSION=$(uv run python -c "import tomllib, det_spine; p = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']; assert p == det_spine.__version__, (p, det_spine.__version__); print(p)")
+          if [ "$TAG_VERSION" != "$CODE_VERSION" ]; then
+            echo "Tag ($TAG_VERSION) does not match package version ($CODE_VERSION)"
+            exit 1
+          fi
+      - run: uv run pytest
+      - run: uv build
+      - run: uvx twine check --strict dist/*
+      - uses: pypa/gh-action-pypi-publish@release/v1
