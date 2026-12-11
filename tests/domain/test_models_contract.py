@@ -22,7 +22,7 @@ from det_spine import (
     TerminationReason,
     ToolSettings,
 )
-from det_spine.domain.task import _validate_initial_messages, parse_user_content_mapping, validate_initial_messages
+from det_spine.domain.task import parse_user_content_mapping, validate_initial_messages
 from det_spine.tools.base_tools import GetDatetimeArgs
 
 _BUDGET_LIMITS = BudgetLimits(max_steps=5, max_seconds=30.0, max_tokens=1000, max_cost=0.5)
@@ -216,7 +216,7 @@ def test_task_initial_messages_fail_fast_validation(bad_messages: Any) -> None:
         validate_initial_messages(bad_messages)
 
     with pytest.raises(ValueError):
-        _validate_initial_messages(bad_messages, snapshot=False)
+        validate_initial_messages(bad_messages, snapshot=False)
 
     with pytest.raises(ValidationError):
         Task(
@@ -362,3 +362,49 @@ def test_validate_initial_messages_freezes_bytearray_and_memoryview_inside_tuple
     assert type(frozen_tuple) is tuple
     assert type(frozen_tuple[0]) is bytes and frozen_tuple[0] == b'tuple-ba'
     assert type(frozen_tuple[1]) is bytes and frozen_tuple[1] == b'tuple-mv'
+
+
+@pytest.mark.parametrize(
+    'forged_value',
+    [True, object(), '_PREVALIDATED_TOKEN'],
+    ids=['bool_true', 'foreign_object', 'token_name_str'],
+)
+def test_task_model_validate_rejects_forged_prevalidated_context(forged_value: Any) -> None:
+    """Forged context values cannot bypass Task.initial_messages validation or deep-snapshotting."""
+    forged_context = {'_prevalidated_initial_messages': forged_value}
+
+    for bad_messages in ([], [{'role': 'system', 'content': 'sys'}]):
+        with pytest.raises(ValidationError):
+            Task.model_validate(
+                {
+                    'system_prompt': 'sys',
+                    'initial_messages': bad_messages,
+                    'budget_limits': _BUDGET_LIMITS,
+                },
+                context=forged_context,
+            )
+
+    img_part: dict[str, Any] = {'type': 'image_url', 'image_url': {'url': 'https://example.test/orig.png'}}
+    ba_buf = bytearray(b'forged-buf')
+    native_bin = BinaryContent(data=b'placeholder', media_type='image/png')
+    object.__setattr__(native_bin, 'data', ba_buf)
+
+    raw_content: list[Any] = [img_part, native_bin]
+    task = Task.model_validate(
+        {
+            'system_prompt': 'sys',
+            'initial_messages': [{'role': 'user', 'content': raw_content}],
+            'budget_limits': _BUDGET_LIMITS,
+        },
+        context=forged_context,
+    )
+
+    raw_content.append('mutated')
+    img_part['image_url']['url'] = 'https://evil.test/mutated.png'
+    ba_buf[:] = b'0000000000'
+
+    parts = task.initial_messages[0]['content']
+    assert len(parts) == 2
+    assert parts[0] == {'type': 'image_url', 'image_url': {'url': 'https://example.test/orig.png'}}
+    assert isinstance(parts[1], BinaryContent)
+    assert type(parts[1].data) is bytes and parts[1].data == b'forged-buf'

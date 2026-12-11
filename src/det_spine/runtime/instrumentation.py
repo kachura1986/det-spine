@@ -51,15 +51,16 @@ def _estimate_preflight_min_cost(
 
     CONTRACT: heuristic approximation covering only input text, multimodal weights, and recorded ``tool_calls``
     (excludes completion tokens and tool JSON schemas). Divides estimated characters by ``limits.chars_per_token``
-    (default ``4``, tuned for ASCII/English): underestimates token counts on Cyrillic/CJK text (configure a lower
-    ``ContextLimits.chars_per_token``, e.g. ``2``, for such agents) and may overestimate on long repetitive ASCII
-    sequences where BPE merges repeated characters into fewer tokens.
+    (default ``4.0``, tuned for ASCII/English) and truncates to an integer token count: underestimates token counts
+    on Cyrillic/CJK text (configure a lower ``ContextLimits.chars_per_token``, e.g. ``2.5`` for mixed prompts or
+    ``2`` for Cyrillic/CJK) and may overestimate on long repetitive ASCII sequences where BPE merges repeated
+    characters into fewer tokens.
     """
     estimated_chars = len(context_window.system) + sum(
         estimate_message_size(msg, limits=limits)
         for msg in context_window.messages
     )
-    estimated_in_tokens = estimated_chars // limits.chars_per_token
+    estimated_in_tokens = int(estimated_chars / limits.chars_per_token)
 
     min_input_rate = tariff.input_cost_per_million
     if tariff.cached_input_cost_per_million is not None:

@@ -215,7 +215,7 @@ def domain_refusal_result(tool_name: str, error: ToolDomainError | ToolError) ->
     Log a controlled domain refusal or returned :class:`ToolError` and wrap it as a user-sourced :class:`ToolResult`.
 
     Logs at ``WARNING`` for ``EXECUTION_FAILED`` and ``TEMPORARY_FAILURE``, and at ``DEBUG`` otherwise, while
-    forcing ``is_user_message=True`` so ``Trace.tool()`` hashes ``message`` (Zero-PII).
+    forcing ``is_user_message=True`` so ``Trace.tool()`` hashes ``message`` (PII-minimized; no raw PII).
     """
     tool_error = (
         error.to_tool_error()

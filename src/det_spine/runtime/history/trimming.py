@@ -59,10 +59,10 @@ def _group_model_messages(messages: Sequence[ModelMessage]) -> list[tuple[int, i
     - Every ``ModelRequest`` containing a ``UserPromptPart`` (without tool returns or retry parts)
       starts a new turn once the current group holds non-system content.
     - All messages sharing a non-empty ``tool_call_id`` (``ToolCallPart``, ``ToolReturnPart``,
-      or ``RetryPromptPart``) are merged into a single contiguous span so tool call/return pairs
-      are never broken, even when non-adjacent.
-    - Output-validation ``RetryPromptPart`` without ``tool_call_id`` and active incomplete
-      tool cycles stay attached to the trailing turn.
+      ``RetryPromptPart``, or ``RetryFeedbackPart``) are merged into a single contiguous span so
+      tool call/return pairs are never broken, even when non-adjacent.
+    - Output-validation ``RetryPromptPart`` / ``RetryFeedbackPart`` without ``tool_call_id`` and
+      active incomplete tool cycles stay attached to the trailing turn.
     """
     n = len(messages)
     if n == 0:
@@ -201,8 +201,8 @@ def _trim_model_messages_with_budget(
     ``list`` ``ToolReturnPart`` payloads are trimmed on copies to ``limits.per_tool_msg_limit`` before sizing, and an
     optional ``tail_observation`` is attached to the trailing active group before sizing so its weight is budgeted
     honestly. Hard-pins only the active (latest) turn. Soft-pins group 0: retains the initial turn ahead of middle
-    turns while budget permits, but drops it cleanly before raising ``ContextOverflow`` when mandatory turns leave
-    insufficient room. Extends with a continuous recent tail (``break`` on first non-fitting group). Idempotent:
+    turns while budget permits, but drops it cleanly before raising ``ContextOverflow`` when the mandatory active turn
+    leaves insufficient room. Extends with a continuous recent tail (``break`` on first non-fitting group). Idempotent:
     repeating on the returned list yields an equal list with ``dropped_msgs == 0``.
 
     Returns:
@@ -210,7 +210,8 @@ def _trim_model_messages_with_budget(
         across omitted groups.
 
     Raises:
-        ContextOverflow: If hard-pinned groups alone exceed ``limits.max_messages`` or ``history_budget_chars``.
+        ContextOverflow: If the hard-pinned active turn alone exceeds ``limits.max_messages`` or
+            ``history_budget_chars``.
     """
     if not messages and (tail_observation is None or not tail_observation.strip()):
         return [], 0

@@ -454,6 +454,30 @@ def test_snapshot_format(monkeypatch):
     assert re.fullmatch(r'\d+\.\d/60\.0', snap['seconds'])
 
 
+def test_snapshot_honors_explicit_elapsed_seconds_and_rejects_invalid_values(monkeypatch):
+    """snapshot(elapsed_seconds=...) formats the provided value without calling elapsed() and rejects invalid values."""
+    elapsed_calls = 0
+
+    def _counting_elapsed(self: Budget) -> float:
+        nonlocal elapsed_calls
+        elapsed_calls += 1
+        return 99.9
+
+    monkeypatch.setattr(Budget, 'elapsed', _counting_elapsed)
+    budget = Budget(limits=_limits(max_seconds=60.0))
+
+    assert budget.snapshot(elapsed_seconds=0)['seconds'] == '0.0/60.0'
+    assert budget.snapshot(elapsed_seconds=1.24)['seconds'] == '1.2/60.0'
+    assert budget.snapshot(elapsed_seconds=12)['seconds'] == '12.0/60.0'
+    assert elapsed_calls == 0
+
+    for bad_elapsed in (-0.1, -1, True, False, math.nan, math.inf, -math.inf, '1.0', 10 ** 400):
+        with pytest.raises(ValueError, match='elapsed_seconds'):
+            budget.snapshot(elapsed_seconds=bad_elapsed)  # type: ignore[arg-type]
+
+    assert elapsed_calls == 0
+
+
 def test_record_llm_accumulates_and_rejects_invalid_values():
     """record_llm accumulates usage and raises ValidationError on negative, non-strict, or non-finite values."""
     budget = Budget(limits=_limits())

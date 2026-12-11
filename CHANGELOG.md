@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2026-12-11
+
+### Added
+- Added public keyword-only `snapshot: bool = True` (with `@overload` signatures) to `validate_initial_messages()` in `det_spine.domain.task` (`snapshot=False` validates message structure in place without deep-copying and returns `None`), replacing cross-layer imports of private `_validate_initial_messages`.
+- Added optional keyword-only `elapsed_seconds: float | None = None` to `Budget.snapshot()` in `det_spine.domain.budget` with fail-fast validation against `bool`, negative, and non-finite values.
+- Added cross-layer private import AST isolation guard (`test_cross_layer_private_imports_ast_guard`) in `tests/test_architecture.py` forbidding imports of `_`-prefixed symbols or private submodules across `det_spine` subpackages and root modules.
+
+### Changed
+- Widened `ContextLimits.chars_per_token` (`CHARS_PER_TOKEN = 4.0`) in `det_spine.context.context_window` from `int` to `float` (`gt=0`, `allow_inf_nan=False`, rejecting `bool`) and updated `_estimate_preflight_min_cost()` in `det_spine.runtime.instrumentation` to compute `int(estimated_chars / limits.chars_per_token)`, supporting fractional token densities (such as `2.5` for mixed RU/EN + JSON prompts) while staying backward-compatible with integer YAML values.
+- Short-circuited inactive `Trace` instances (`writer=None`, closed, or size-capped) via `_is_active` in `det_spine.tracing.recorder` before computing `stable_hash(...)`, `sorted(set(known_tools))`, UTF-8 byte lengths, or `Budget.snapshot()`, while running fail-fast `O(1)` argument checks (including strict non-negative `int` validation for `dropped_msgs` in `Trace.step()` and `Trace.finalize()`) beforehand.
+- Documented `ToolError` and synchronized `ToolDomainError` (`det_spine.tools.tool`) and `build_agent_services()` (`det_spine.builder`) docstrings with `domain_refusal_result()` logging (`DEBUG` by default; per-call `WARNING` without `exc_info` on `TEMPORARY_FAILURE` and `EXECUTION_FAILED`) and cycle-safe `WrapperModel` unwrapping in `infer_provider()`, alongside `docs/manual.md` and `README.md`.
+
+### Fixed
+- Passed the single pre-sampled `elapsed` value from `Trace.finish()` (`det_spine.tracing.recorder`) into `budget.snapshot(elapsed_seconds=elapsed)` so `finish['seconds']` and `finish['budget']['seconds']` stay synchronized across `.1f` rounding boundaries.
+- Protected `Task._from_validated()` / `Task._check_initial_messages()` (`det_spine.domain.task`) with an identity-checked module-private sentinel (`_PREVALIDATED_TOKEN = object()`) so external `Task.model_validate(..., context=...)` calls cannot bypass initial-message validation or deep-snapshotting.
+
 ## [0.9.1] - 2026-12-10
 
 ### Added

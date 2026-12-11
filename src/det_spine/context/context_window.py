@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # --- Limits ---------------------------------------------------------------
 # Sizes are in *characters*, not tokens: a heuristic character-based estimate, not a hard guarantee that the
@@ -23,9 +23,9 @@ PER_TOOL_MSG_LIMIT = 4_000
 # Approximate char cost of a non-text multimodal part (image, audio, ...)
 MULTIMODAL_PART_WEIGHT = 1_000
 
-# Approximate characters per token for the pre-flight cost heuristic (4 ≈ ASCII/English;
-# override lower, e.g. 2, for Cyrillic or CJK workloads)
-CHARS_PER_TOKEN = 4
+# Approximate characters per token for the pre-flight cost heuristic (4.0 ≈ ASCII/English;
+# override lower, e.g. 2.5 for mixed RU/EN + JSON or 2 for Cyrillic/CJK workloads)
+CHARS_PER_TOKEN = 4.0
 
 # Machine-readable codes of ContextOverflow are snake_case, lowercase, ASCII
 _CODE_RE = re.compile(r'[a-z0-9_]+')
@@ -61,14 +61,24 @@ class ContextLimits(BaseModel):
         gt=0,
         description="Approximate character cost assigned to each non-text multimodal content part.",
     )
-    chars_per_token: int = Field(
+    chars_per_token: float = Field(
         default=CHARS_PER_TOKEN,
         gt=0,
+        allow_inf_nan=False,
         description=(
             "Approximate characters per token used by the pre-flight minimum input cost heuristic "
-            "(defaults to 4 for ASCII/English; set lower, e.g. 2, for Cyrillic or CJK workloads)."
+            "(defaults to 4.0 for ASCII/English; set lower, e.g. 2.5 for mixed prompts or 2 for "
+            "Cyrillic/CJK workloads)."
         ),
     )
+
+    @field_validator('chars_per_token', mode='before')
+    @classmethod
+    def _reject_bool_chars_per_token(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError('chars_per_token must be a positive finite number, not bool.')
+
+        return value
 
     @model_validator(mode='after')
     def _check_budget_headroom(self) -> 'ContextLimits':
@@ -87,14 +97,16 @@ DEFAULT_CONTEXT_LIMITS: Final = ContextLimits()
 @dataclass(frozen=True)
 class AgentContextWindow:
     """
-    Canonical trace projection of the context prepared for a single LLM step.
+    Canonical projection of the context prepared for a single LLM step.
 
     CONTRACT: ``messages`` is the canonical dict projection of ``trimmed_messages`` minus text answers rejected by
     ``output_validator`` (``_is_rejected_text_response``), built in one pass by ``prepare_model_history``; it is used
-    to compute ``window_hash`` and ``window_msgs`` in ``Trace.step`` and ``Trace.finalize`` while ``system`` holds
-    the effective system instructions and ``dropped_msgs`` counts how many canonical messages were omitted by history
-    trimming. Because rejected answers are excluded, ``window_msgs`` may be smaller than the number of messages
-    actually sent to the model on a postcondition retry.
+    both for pre-flight minimum input cost estimation (``_estimate_preflight_min_cost``) and to compute
+    ``window_hash`` and ``window_msgs`` in ``Trace.step`` and ``Trace.finalize``, while ``system`` holds the effective
+    system instructions and ``dropped_msgs`` counts how many canonical messages were omitted by history trimming.
+    ``window_msgs`` can differ from ``len(trimmed_messages)`` in either direction: smaller when rejected answers are
+    excluded on a postcondition retry, or larger when a single ``ModelRequest`` with multiple ``ToolReturnPart`` items
+    expands into separate canonical ``role='tool'`` entries.
     """
 
     system: str
@@ -104,12 +116,14 @@ class AgentContextWindow:
 
 class ContextOverflow(Exception):
     """
-    System prompt + pinned turns or the current request alone exceed the budget.
+    System prompt + pinned turn or the current request alone exceed the budget.
 
-    CONTRACT: raised by context-window builders (``prepare_context`` and ``prepare_model_history``) when
-    mandatory context cannot fit within the configured limits. Callers MUST catch it and terminate with
-    ``TerminationReason.CONTEXT_OVERFLOW`` so the run finishes cleanly. Use ``exc.code`` for traces
-    (machine-readable, PII-free); ``str(exc)`` carries the human-readable detail for logs only.
+    CONTRACT: raised by context-window builders (``prepare_context``, ``trim_model_messages``, and
+    ``prepare_model_history``) when mandatory context cannot fit within the configured limits. Callers MUST catch it
+    so the run finishes cleanly: pre-flight and regular steps terminate with ``TerminationReason.CONTEXT_OVERFLOW``,
+    while ``finalize_after_max_steps`` falls back deterministically (``TerminationReason.BUDGET_STEPS`` with
+    ``message='context_overflow'``). Use ``exc.code`` for traces (machine-readable, PII-free); ``str(exc)`` carries
+    the human-readable detail for logs only.
 
     Attributes:
         code: Machine-readable, PII-free identifier of the overflow subtype.

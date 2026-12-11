@@ -68,6 +68,11 @@ _CORE_NON_PROVIDER_FORBIDDEN = frozenset({
     'httpx2',
 })
 
+_SHARED_INTERNAL_MODULES = frozenset({
+    'det_spine._context',
+    'det_spine._utils',
+})
+
 LAYER_ISOLATION_RULES: tuple[tuple[str, tuple[str, ...], frozenset[str]], ...] = (
     (
         'domain',
@@ -119,7 +124,7 @@ def test_package_version_matches_pyproject_and_metadata() -> None:
     """det_spine.__version__ is exported in __all__ and matches pyproject.toml and installed package metadata."""
     assert '__version__' in det_spine.__all__
     assert isinstance(det_spine.__version__, str)
-    assert det_spine.__version__ == '0.9.1'
+    assert det_spine.__version__ == '0.9.2'
 
     pyproject_path = Path(__file__).resolve().parent.parent / 'pyproject.toml'
     pyproject = tomllib.loads(pyproject_path.read_text(encoding='utf-8'))
@@ -381,6 +386,24 @@ def _collect_top_level_defined_symbols(py_file: Path) -> set[str]:
     return defined
 
 
+def _package_layer_scope(mod_path: str) -> str | None:
+    """Return the top-level subpackage or root module scope for a ``det_spine`` dotted path."""
+    if mod_path == 'det_spine':
+        return 'det_spine'
+    if not mod_path.startswith('det_spine.'):
+        return None
+    parts = mod_path.split('.')
+    return '.'.join(parts[:2])
+
+
+def _file_layer_scope(py_file: Path) -> str:
+    """Return the top-level subpackage or root module scope for a ``det_spine`` source file."""
+    parts = py_file.relative_to(SOURCE_ROOT).with_suffix('').parts
+    if len(parts) >= 2 and parts[1] == '__init__':
+        return parts[0]
+    return '.'.join(parts[:2])
+
+
 def test_core_import_isolation_ast_guard() -> None:
     """Static AST check: det_spine isolates provider/runtime SDKs and never imports forbidden libs or reads os env."""
     core_dir = SOURCE_ROOT / 'det_spine'
@@ -513,3 +536,66 @@ def test_runtime_private_imports_hygiene_ast_guard() -> None:
             "Symbols in det_spine/runtime/_internal.py must be shared by at least 2 runtime modules:\n"
             + "\n".join(underused)
     )
+
+
+def test_cross_layer_private_imports_ast_guard() -> None:
+    """Static AST check: forbid importing private symbols or private submodules across det_spine subpackages/layers."""
+    core_dir = SOURCE_ROOT / 'det_spine'
+    assert core_dir.is_dir(), f"Expected directory not found: {core_dir}"
+
+    violations: list[str] = []
+
+    for py_file in sorted(core_dir.rglob('*.py')):
+        rel_path = py_file.relative_to(SOURCE_ROOT)
+        file_scope = _file_layer_scope(py_file)
+        tree = ast.parse(py_file.read_text(encoding='utf-8'), filename=str(py_file))
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    target_scope = _package_layer_scope(alias.name)
+                    if target_scope is None or target_scope == file_scope:
+                        continue
+                    if alias.name in _SHARED_INTERNAL_MODULES:
+                        continue
+                    if any(_is_private_symbol(part) for part in alias.name.split('.')[1:]):
+                        violations.append(
+                            f"{rel_path}:{node.lineno} imports private module '{alias.name}' across layers"
+                        )
+
+            elif isinstance(node, ast.ImportFrom):
+                target_mod = _resolve_import_from_target(py_file, node)
+                if target_mod is None or (target_mod != 'det_spine' and not target_mod.startswith('det_spine.')):
+                    continue
+
+                if target_mod in _SHARED_INTERNAL_MODULES:
+                    for alias in node.names:
+                        if _is_private_symbol(alias.name):
+                            violations.append(
+                                f"{rel_path}:{node.lineno} imports private symbol '{alias.name}' from '{target_mod}'"
+                            )
+                    continue
+
+                mod_has_private_segment = any(_is_private_symbol(part) for part in target_mod.split('.')[1:])
+
+                for alias in node.names:
+                    full_path = f"{target_mod}.{alias.name}"
+                    target_scope = (
+                        _package_layer_scope(full_path)
+                        if target_mod == 'det_spine'
+                        else _package_layer_scope(target_mod)
+                    )
+                    if target_scope is None or target_scope == file_scope:
+                        continue
+                    if target_mod == 'det_spine' and full_path in _SHARED_INTERNAL_MODULES:
+                        continue
+                    if mod_has_private_segment:
+                        violations.append(
+                            f"{rel_path}:{node.lineno} imports '{alias.name}' from private module '{target_mod}' across layers"
+                        )
+                    elif _is_private_symbol(alias.name):
+                        violations.append(
+                            f"{rel_path}:{node.lineno} imports private symbol '{alias.name}' from '{target_mod}' across layers"
+                        )
+
+    assert not violations, "Cross-layer private import violations in det_spine:\n" + "\n".join(violations)

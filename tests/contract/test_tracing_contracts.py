@@ -181,8 +181,8 @@ async def test_trace_finalize_failure_is_best_effort_without_losing_answer_or_re
 def test_runner_finish_samples_elapsed_once_for_result_and_trace_consistency(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PydanticAgentRunner._finish() shares one elapsed sample between Trace.finish() and AgentResult across .xx5 rounding."""
-    samples = iter([1.234, 1.236, 9.999])
+    """PydanticAgentRunner._finish() shares one elapsed sample across AgentResult, Trace.finish(), and budget.snapshot()."""
+    samples = iter([1.24, 1.26, 9.99])
     monkeypatch.setattr(Budget, 'elapsed', lambda self: next(samples))
 
     budget = Budget(
@@ -205,8 +205,10 @@ def test_runner_finish_samples_elapsed_once_for_result_and_trace_consistency(
         records = trace.records()
 
     finish_rec = [r for r in records if r['t'] == 'finish'][0]
-    assert result.seconds == 1.23
-    assert finish_rec['seconds'] == 1.23
+    assert result.seconds == 1.24
+    assert finish_rec['seconds'] == 1.24
+    assert finish_rec['budget']['seconds'] == '1.2/30.0'
     assert finish_rec['steps'] == result.steps == 2
     assert finish_rec['tokens'] == result.tokens == 150
     assert finish_rec['cost'] == result.cost == round(0.0023456, 6)
+    assert next(samples) == 1.26

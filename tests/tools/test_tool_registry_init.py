@@ -58,7 +58,7 @@ class _StrictWithFreeDictArgs(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# ToolRegistry.__init__: rejects sync callables and accepts async callable objects
+# ToolRegistry.__init__: rejects non-Tool items, sync callables, and accepts async callable objects
 # ---------------------------------------------------------------------------
 
 def _sync_fn(value: str = "ok"):
@@ -67,6 +67,21 @@ def _sync_fn(value: str = "ok"):
 
 def _sync_returning_coro(value: str = "ok"):
     return echo_fn(value)
+
+
+@pytest.mark.parametrize(
+    "bad_tools",
+    [
+        [echo_fn],
+        ["not-a-tool"],
+        [Tool(name="good", description="", fn=echo_fn, args_model=EchoArgs), object()],
+    ],
+    ids=["raw_async_fn", "str_item", "non_tool_after_valid_tool"],
+)
+def test_registry_rejects_non_tool_items_at_registration(bad_tools):
+    """Non-Tool items in the tools iterable fail fast with TypeError."""
+    with pytest.raises(TypeError, match="Tool instances"):
+        ToolRegistry(bad_tools, default_timeout_seconds=5.0, max_output_chars=1000)
 
 
 @pytest.mark.parametrize(

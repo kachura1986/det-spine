@@ -420,8 +420,8 @@ async def test_budget_cost_preflight_blocks_step_zero_multimodal_and_mid_run_too
 async def test_budget_cost_preflight_respects_custom_chars_per_token_and_remaining_cost_boundary(
         tmp_path: Path,
 ) -> None:
-    """Pre-flight cost uses ContextLimits.chars_per_token and allows exact equality estimated_min_cost == remaining_cost."""
-    # (A) Cyrillic prompt (2,003 chars): default chars_per_token=4 estimates 500 tokens ($0.05 <= $0.075),
+    """Pre-flight cost uses ContextLimits.chars_per_token (int or float) and allows exact equality estimated_min_cost == remaining_cost."""
+    # (A) Cyrillic prompt (2,003 chars): default chars_per_token=4.0 estimates 500 tokens ($0.05 <= $0.075),
     # while chars_per_token=2 estimates 1,001 tokens ($0.1001 > $0.075) and blocks pre-flight.
     cyrillic_dialog = [user_msg('я' * 2_000)]
     cfg_default_cpt = make_agent_config(
@@ -462,7 +462,48 @@ async def test_budget_cost_preflight_respects_custom_chars_per_token_and_remaini
     assert spy_cyrillic.call_count == 0
     assert any(r.get('kind') == 'preflight_cost' and r.get('step') == 0 for r in rec_cyrillic)
 
-    # (B) Exact boundary: 4,000 chars / 4 = 1,000 est. tokens @ $125/1M = $0.125 exact binary float.
+    # (B) Fractional chars_per_token=2.5: int(2,003 / 2.5) = 801 est. tokens @ $100/1M = $0.0801.
+    # Blocks at max_cost=$0.075 and passes at max_cost=$0.081 (proving 2.5 is not rounded to 2 or 3).
+    cfg_frac_block = make_agent_config(
+        system_prompt='sys',
+        model={'tariff': {'input_cost_per_million': 100.0, 'output_cost_per_million': 100.0}},
+        budget={'max_steps': 3, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.075},
+        context={'chars_per_token': 2.5},
+        tools=[],
+    )
+    res_frac_block, rec_frac_block, _, spy_frac_block = await run_contract_scenario(
+        tmp_path=tmp_path / 'fractional_cpt_block',
+        steps=[ScriptStep(text='never reached')],
+        config=cfg_frac_block,
+        tools=[],
+        dialog=cyrillic_dialog,
+    )
+    assert res_frac_block.reason is TerminationReason.BUDGET_COST
+    assert res_frac_block.answer is None
+    assert res_frac_block.steps == 0
+    assert spy_frac_block.call_count == 0
+    assert any(r.get('kind') == 'preflight_cost' and r.get('step') == 0 for r in rec_frac_block)
+
+    cfg_frac_pass = make_agent_config(
+        system_prompt='sys',
+        model={'tariff': {'input_cost_per_million': 100.0, 'output_cost_per_million': 100.0}},
+        budget={'max_steps': 3, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.081},
+        context={'chars_per_token': 2.5},
+        tools=[],
+    )
+    res_frac_pass, rec_frac_pass, _, spy_frac_pass = await run_contract_scenario(
+        tmp_path=tmp_path / 'fractional_cpt_pass',
+        steps=[ScriptStep(text='fractional ok', in_tokens=10, out_tokens=5)],
+        config=cfg_frac_pass,
+        tools=[],
+        dialog=cyrillic_dialog,
+    )
+    assert res_frac_pass.reason is TerminationReason.DONE_UNVERIFIED
+    assert res_frac_pass.answer == 'fractional ok'
+    assert spy_frac_pass.call_count == 1
+    assert not any(r.get('kind') == 'preflight_cost' for r in rec_frac_pass)
+
+    # (C) Exact boundary: 4,000 chars / 4.0 = 1,000 est. tokens @ $125/1M = $0.125 exact binary float.
     # remaining_cost == $0.125 is allowed; remaining_cost == $0.124999 aborts pre-flight.
     boundary_dialog = [user_msg('x' * 3_996)]
     cfg_exact = make_agent_config(

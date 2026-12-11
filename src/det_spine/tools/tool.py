@@ -23,6 +23,19 @@ class ToolErrorCode(StrEnum):
 
 @dataclass(frozen=True)
 class ToolError:
+    """
+    Structured error payload carried by a failed :class:`ToolResult` or returned directly from a tool.
+
+    CONTRACT: returning a ``ToolError`` directly from a tool is handled by :meth:`ToolRegistry.invoke` via
+    ``domain_refusal_result()`` with ``is_user_message=True`` so ``Trace.tool()`` redacts ``message`` to ``None``
+    and records only ``error_hash`` / ``error_chars`` (computed after the 2,000-character truncation in
+    ``__post_init__``) to preserve PII-minimized tracing (no raw PII). Returning ``ToolErrorCode.UNKNOWN_TOOL`` from
+    a tool is forbidden (converted to an internal ``EXECUTION_FAILED`` error). Returning
+    ``ToolErrorCode.TEMPORARY_FAILURE`` or ``ToolErrorCode.EXECUTION_FAILED`` logs a ``WARNING`` on every call
+    without ``exc_info`` — a deliberate operational trade-off to keep flapping upstreams visible in standard logs
+    without ``ERROR`` tracebacks — while other codes (``DOMAIN_REFUSED``, ``VALIDATION``) log at ``DEBUG``.
+    """
+
     error_code: ToolErrorCode
     message: str
     hint: str = ''
@@ -88,11 +101,14 @@ class ToolDomainError(Exception):
     """
     Controlled business or domain refusal raised (or returned) from a tool implementation.
 
-    CONTRACT: handled by :meth:`ToolRegistry.invoke` as a structured ``ToolResult(status=ToolStatus.ERROR)`` with
-    ``ToolError.is_user_message=True`` — logged at ``DEBUG`` (never ``logger.error``), hashed as ``error_hash`` /
-    ``error_chars`` in JSONL ``Trace.tool()`` records to preserve Zero-PII, cached in ``failed_actions`` when
-    ``retryable=False`` (``ToolFailed``), and surfaced via ``ModelRetry`` when ``retryable=True``.
-    ``ToolErrorCode.UNKNOWN_TOOL`` is forbidden because it triggers unknown-tool name redaction in traces.
+    CONTRACT: handled by :meth:`ToolRegistry.invoke` via ``domain_refusal_result()`` as a structured
+    ``ToolResult(status=ToolStatus.ERROR)`` with ``ToolError.is_user_message=True`` — logged at ``DEBUG`` by
+    default (``DOMAIN_REFUSED``, as well as ``VALIDATION``), at ``WARNING`` on every call when ``error_code`` is
+    overridden to ``EXECUTION_FAILED`` or ``TEMPORARY_FAILURE``, and never via ``logger.error`` with a traceback.
+    Hashed as ``error_hash`` / ``error_chars`` in JSONL ``Trace.tool()`` records to preserve PII-minimized tracing
+    (no raw PII), cached in ``failed_actions`` when ``retryable=False`` (``ToolFailed``), and surfaced via
+    ``ModelRetry`` when ``retryable=True``. ``ToolErrorCode.UNKNOWN_TOOL`` is forbidden because it triggers
+    unknown-tool name redaction in traces.
     """
 
     def __init__(

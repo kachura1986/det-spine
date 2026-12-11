@@ -1,4 +1,5 @@
 import json
+import math
 from typing import Any
 
 import pytest
@@ -40,6 +41,21 @@ def test_context_limits_rejects_non_positive_fields(field_name: str, bad_value: 
     """All ContextLimits fields enforce strict positivity (gt=0)."""
     with pytest.raises(ValidationError, match=field_name):
         ContextLimits(**{field_name: bad_value})
+
+
+def test_context_limits_chars_per_token_accepts_floats_and_rejects_bool_or_non_finite():
+    """chars_per_token defaults to 4.0, accepts positive int/float values, and rejects bool, negative, or non-finite values."""
+    assert DEFAULT_CONTEXT_LIMITS.chars_per_token == 4.0
+    assert isinstance(DEFAULT_CONTEXT_LIMITS.chars_per_token, float)
+
+    for valid_value in (2, 4, 2.5, 3.2):
+        limits = ContextLimits(chars_per_token=valid_value)
+        assert limits.chars_per_token == float(valid_value)
+        assert isinstance(limits.chars_per_token, float)
+
+    for bad_value in (-0.5, math.nan, math.inf, -math.inf, True, False):
+        with pytest.raises(ValidationError, match="chars_per_token"):
+            ContextLimits(chars_per_token=bad_value)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(

@@ -9,9 +9,12 @@ import io
 import json
 import logging
 import re
+from typing import Any
 
 import pytest
+from tracing.conftest import emit_all_trace_events
 
+import det_spine.tracing.recorder as recorder_mod
 from det_spine import (
     Budget,
     BudgetLimits,
@@ -510,8 +513,9 @@ def test_step_and_finalize_record_visible_tools_and_dropped_msgs(trace_writer):
 
 
 def test_trace_finish_records_numeric_totals_and_honors_elapsed_seconds(trace_writer, monkeypatch):
-    """Trace.finish() writes numeric steps, tokens, cost, and seconds alongside budget snapshot and honors elapsed_seconds."""
-    monkeypatch.setattr(Budget, 'elapsed', lambda self: 3.456)
+    """Trace.finish() writes consistent numeric seconds and budget.seconds from a single elapsed sample."""
+    samples = iter([1.24, 1.26, 9.99])
+    monkeypatch.setattr(Budget, 'elapsed', lambda self: next(samples))
     budget = Budget(limits=BudgetLimits(max_steps=5, max_seconds=60.0, max_tokens=1000, max_cost=1.0))
     budget.steps = 3
     budget.tokens = 420
@@ -532,14 +536,135 @@ def test_trace_finish_records_numeric_totals_and_honors_elapsed_seconds(trace_wr
     assert rec_default['steps'] == 3
     assert rec_default['tokens'] == 420
     assert rec_default['cost'] == round(0.00123456, 6)
-    assert rec_default['seconds'] == 3.46
-    assert rec_default['budget'] == budget.snapshot()
+    assert rec_default['seconds'] == 1.24
+    assert rec_default['budget'] == budget.snapshot(elapsed_seconds=1.24)
+    assert rec_default['budget']['seconds'] == '1.2/60.0'
 
     assert rec_explicit['steps'] == 3
     assert rec_explicit['tokens'] == 420
     assert rec_explicit['cost'] == round(0.00123456, 6)
     assert rec_explicit['seconds'] == 1.24
-    assert rec_explicit['budget'] == budget.snapshot()
+    assert rec_explicit['budget'] == budget.snapshot(elapsed_seconds=1.236)
+    assert rec_explicit['budget']['seconds'] == '1.2/60.0'
+
+    # Only the default call sampled Budget.elapsed(), and only once
+    assert next(samples) == 1.26
+
+
+@pytest.mark.parametrize('mode', ['active', 'noop', 'closed', 'capped'])
+@pytest.mark.parametrize('bad_dropped', [-1, True, False, 1.5, '0'], ids=['neg', 'true', 'false', 'float', 'str'])
+def test_step_and_finalize_reject_invalid_dropped_msgs_even_when_inactive(
+        trace_writer,
+        mode: str,
+        bad_dropped: Any,
+):
+    """step() and finalize() validate dropped_msgs fail-fast before early-return on inactive traces."""
+    budget = Budget(limits=BudgetLimits(max_steps=5, max_seconds=60.0, max_tokens=1000, max_cost=1.0))
+    reply = Reply(text='ok', model='gpt-4o-mini', in_tokens=10, out_tokens=5, cost=0.001)
+    window = [{'role': 'user', 'content': 'hi'}]
+
+    if mode == 'noop':
+        t = Trace(None)
+    elif mode == 'capped':
+        t = Trace(trace_writer, max_file_bytes=200)
+        t._write({'t': 'overflow', 'pad': 'x' * 250})
+        assert t._capped is True
+    else:
+        t = Trace(trace_writer)
+        if mode == 'closed':
+            t.close()
+
+    try:
+        with pytest.raises(ValueError, match='dropped_msgs'):
+            t.step(1, window, reply, budget, 10, system_prompt='sys', dropped_msgs=bad_dropped)
+        with pytest.raises(ValueError, match='dropped_msgs'):
+            t.finalize(1, window, reply, budget, 10, system_prompt='sys', dropped_msgs=bad_dropped)
+    finally:
+        t.close()
+
+
+@pytest.mark.parametrize('mode', ['noop', 'closed', 'capped'])
+def test_inactive_trace_validates_args_fail_fast_and_skips_heavy_work(
+        trace_writer,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+):
+    """Disabled, closed, and size-capped traces still validate O(1) args fail-fast and skip stable_hash/Budget.snapshot."""
+    budget = Budget(limits=BudgetLimits(max_steps=5, max_seconds=60.0, max_tokens=1000, max_cost=1.0))
+    reply = Reply(text='ok', model='gpt-4o-mini', in_tokens=10, out_tokens=5, cost=0.001)
+
+    if mode == 'noop':
+        t = Trace(None)
+    elif mode == 'capped':
+        t = Trace(trace_writer, max_file_bytes=200)
+        t._write({'t': 'overflow', 'pad': 'x' * 250})
+        assert t._capped is True
+    else:
+        t = Trace(trace_writer)
+        t.close()
+
+    hash_calls = 0
+    snapshot_calls = 0
+    real_hash = recorder_mod.stable_hash
+    real_snapshot = Budget.snapshot
+
+    def _spy_hash(obj: Any) -> str:
+        nonlocal hash_calls
+        hash_calls += 1
+        return real_hash(obj)
+
+    def _spy_snapshot(self: Budget, *, elapsed_seconds: float | None = None) -> dict[str, str]:
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return real_snapshot(self, elapsed_seconds=elapsed_seconds)
+
+    monkeypatch.setattr(recorder_mod, 'stable_hash', _spy_hash)
+    monkeypatch.setattr(Budget, 'snapshot', _spy_snapshot)
+
+    try:
+        with pytest.raises(ValueError, match='status'):
+            t.postcondition(
+                1,
+                rule='rule_a',
+                status='invalid',  # type: ignore[arg-type]
+                attempt=1,
+                retries=0,
+                remaining_retries=4,
+                note='note',
+                latency_ms=0,
+                budget=budget,
+            )
+        with pytest.raises(ValueError, match='elapsed_seconds'):
+            t.finish(TerminationReason.DONE, budget, 'ok', elapsed_seconds=-1.0)
+
+        emit_all_trace_events(t)
+        t.step(
+            1,
+            [{'role': 'user', 'content': 'hi'}],
+            reply,
+            budget,
+            10,
+            system_prompt='sys',
+            known_tools=['beta', 'alpha'],
+        )
+        t.tool(
+            1,
+            {'name': 'transfer', 'arguments': {'k': 'v'}},
+            ToolResult(
+                status=ToolStatus.ERROR,
+                error=ToolError(ToolErrorCode.DOMAIN_REFUSED, 'refused'),
+            ),
+            5,
+        )
+
+        with pytest.raises(RuntimeError, match='boom'):
+            with t:
+                raise RuntimeError('boom')
+    finally:
+        t.close()
+
+    assert hash_calls == 0
+    assert snapshot_calls == 0
 
 
 def test_step_and_finalize_redact_unknown_tool_names_matching_tool_hash(trace_writer):

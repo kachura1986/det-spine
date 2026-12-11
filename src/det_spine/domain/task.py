@@ -1,12 +1,14 @@
 import copy
 import dataclasses
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, overload
+from typing import Any, Final, Literal, overload
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from .budget import BudgetLimits
 from .postcondition import Postcondition, validate_postcondition
+
+_PREVALIDATED_TOKEN: Final = object()
 
 
 def _is_native_multimodal_item(item: Any) -> bool:
@@ -46,12 +48,7 @@ def parse_user_content_mapping(item: Mapping[str, Any]) -> tuple[Literal['text',
     raise ValueError(f"Unsupported user content item type: {item_type!r}.")
 
 
-def _deep_snapshot(
-        value: Any,
-        *,
-        _memo: dict[int, Any] | None = None,
-        _active: set[int] | None = None,
-) -> Any:
+def _deep_snapshot(value: Any, *, _memo: dict[int, Any] | None = None, _active: set[int] | None = None) -> Any:
     """Recursively snapshot nested containers, freezing ``bytearray``/``memoryview`` and rejecting cycles."""
     if value is None or isinstance(value, (str, bytes, int, float, bool)):
         return value
@@ -174,7 +171,7 @@ def _validate_user_content_item(item: Any, *, snapshot: bool) -> Any:
 
 
 @overload
-def _validate_initial_messages(
+def validate_initial_messages(
         messages: Sequence[Mapping[str, Any]],
         *,
         snapshot: Literal[True] = True,
@@ -182,19 +179,39 @@ def _validate_initial_messages(
 
 
 @overload
-def _validate_initial_messages(
+def validate_initial_messages(messages: Sequence[Mapping[str, Any]], *, snapshot: Literal[False]) -> None: ...
+
+
+@overload
+def validate_initial_messages(
         messages: Sequence[Mapping[str, Any]],
         *,
-        snapshot: Literal[False],
-) -> None: ...
+        snapshot: bool,
+) -> list[dict[str, Any]] | None: ...
 
 
-def _validate_initial_messages(
+def validate_initial_messages(
         messages: Sequence[Mapping[str, Any]],
         *,
         snapshot: bool = True,
 ) -> list[dict[str, Any]] | None:
-    """Validate starting conversation history structure and optionally return a deep-snapshotted copy."""
+    """
+    Validate (and optionally deep-snapshot) starting conversation history fail-fast.
+
+    CONTRACT: requires a non-empty sequence of mappings with ``role`` in ``('user', 'assistant')``, ``content`` of
+    type ``str | None`` for assistant messages, and ``str | None`` or a valid multimodal sequence (rejecting raw
+    ``bytes``/``bytearray``/``memoryview``, scalars, and bare mappings) for user messages. When ``snapshot=True``
+    (default), returns a deep-snapshotted copy of nested multimodal lists, mappings, ``vendor_metadata``, and mutable
+    binary buffers (``bytearray`` / ``memoryview`` frozen to ``bytes``), rejecting cyclic structures fail-fast; note
+    that snapshotting (including ``copy.deepcopy`` on native multimodal and non-container objects) runs synchronously
+    before semaphore acquisition so caller mutations while queued cannot affect the run. When ``snapshot=False``,
+    validates message structure in place without copying and returns ``None``.
+
+    Raises:
+        ValueError: If ``messages`` is empty, contains a non-mapping entry, an unsupported role, an invalid top-level
+            ``content`` type, an invalid/unsupported multimodal content item, or (when ``snapshot=True``) a cyclic
+            structure.
+    """
     if not messages:
         raise ValueError('Task.initial_messages cannot be empty.')
 
@@ -255,32 +272,13 @@ def _validate_initial_messages(
     return validated
 
 
-def validate_initial_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """
-    Validate and deep-snapshot starting conversation history fail-fast.
-
-    CONTRACT: requires a non-empty sequence of mappings with ``role`` in ``('user', 'assistant')``, ``content`` of
-    type ``str | None`` for assistant messages, and ``str | None`` or a valid multimodal sequence (rejecting raw
-    ``bytes``/``bytearray``/``memoryview``, scalars, and bare mappings) for user messages. Deep-snapshots nested
-    multimodal lists, mappings, ``vendor_metadata``, and mutable binary buffers (``bytearray`` / ``memoryview``
-    frozen to ``bytes``), rejecting cyclic structures fail-fast. Note that snapshotting (including ``copy.deepcopy``
-    on native multimodal and non-container objects) runs synchronously before semaphore acquisition so caller mutations
-    while queued cannot affect the run.
-
-    Raises:
-        ValueError: If ``messages`` is empty, contains a non-mapping entry, an unsupported role, an invalid top-level
-            ``content`` type, an invalid/unsupported multimodal content item, or a cyclic structure.
-    """
-    return _validate_initial_messages(messages, snapshot=True)
-
-
 class Task(BaseModel):
     """
     A single agent task.
 
-    CONTRACT: ``initial_messages`` is the non-empty, append-only starting history — the run may add to it,
-    never rewrite it; its contents are validated and deep-snapshotted per the :func:`validate_initial_messages`
-    contract. ``postcondition``, when set, must be a synchronous callable returning ``(ok, note)``
+    CONTRACT: ``initial_messages`` is the non-empty, immutable starting conversation snapshot — validated and
+    deep-snapshotted per the :func:`validate_initial_messages` contract at construction and never mutated by the
+    runtime. ``postcondition``, when set, must be a synchronous callable returning ``(ok, note)``
     (validated fail-fast at construction). ``postcondition_name`` may only be set alongside ``postcondition``.
     ``metadata`` follows a shallow-immutability contract: the top-level mapping is copied at construction and
     exposed to tools/resolvers via ``MappingProxyType``; host applications must not mutate nested mutable objects
@@ -292,7 +290,7 @@ class Task(BaseModel):
     system_prompt: str = Field(description="System prompt used to build the context window.")
     initial_messages: list[dict[str, Any]] = Field(
         ...,
-        description="Non-empty append-only conversation history the run starts from.",
+        description="Non-empty starting conversation history snapshot the run starts from.",
     )
 
     postcondition: Postcondition | None = Field(
@@ -342,7 +340,7 @@ class Task(BaseModel):
                 'budget_limits': budget_limits,
                 'metadata': {} if metadata is None else metadata,
             },
-            context={'_prevalidated_initial_messages': True},
+            context={'_prevalidated_initial_messages': _PREVALIDATED_TOKEN},
         )
 
     @field_validator('initial_messages')
@@ -352,7 +350,10 @@ class Task(BaseModel):
             value: list[dict[str, Any]],
             info: ValidationInfo,
     ) -> list[dict[str, Any]]:
-        if isinstance(info.context, Mapping) and info.context.get('_prevalidated_initial_messages') is True:
+        if (
+                isinstance(info.context, Mapping)
+                and info.context.get('_prevalidated_initial_messages') is _PREVALIDATED_TOKEN
+        ):
             return value
 
         return validate_initial_messages(value)

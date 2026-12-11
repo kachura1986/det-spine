@@ -19,8 +19,8 @@ from pydantic_ai.messages import (
 )
 
 from ..._utils import stable_hash
-from ...domain import ToolCall
-from ...domain.task import _validate_initial_messages, parse_user_content_mapping
+from ...domain import ToolCall, validate_initial_messages
+from ...domain.task import parse_user_content_mapping
 from .._internal import _DISCARDED_RESPONSE_FLAG
 
 
@@ -108,7 +108,7 @@ def adapt_initial_messages(
     Convert ``Task.initial_messages`` into ``(user_prompt, message_history)`` for PydanticAI.
 
     CONTRACT: validates message structure fail-fast via
-    :func:`~det_spine.domain.task._validate_initial_messages` with ``snapshot=False`` (non-empty history,
+    :func:`~det_spine.domain.validate_initial_messages` with ``snapshot=False`` (non-empty history,
     ``'user'`` / ``'assistant'`` roles, valid multimodal user content) without deep-snapshotting, because this
     function allocates new PydanticAI message objects and never mutates input containers. Multimodal list payloads
     in user messages are converted into valid PydanticAI ``UserContent`` items. When the final message has
@@ -125,7 +125,7 @@ def adapt_initial_messages(
     Raises:
         ValueError: If ``initial_messages`` fails structural validation per ``validate_initial_messages``.
     """
-    _validate_initial_messages(initial_messages, snapshot=False)
+    validate_initial_messages(initial_messages, snapshot=False)
 
     if initial_messages[-1].get('role') == 'user':
         raw_history = initial_messages[:-1]

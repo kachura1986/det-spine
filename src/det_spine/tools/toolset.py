@@ -41,10 +41,11 @@ class Toolset:
     name: str
     mode: ToolsetMode
     tools: tuple[Tool, ...]
-    # Only for mode=DYNAMIC:
+    # Only for mode=DYNAMIC (except on_resolve_error, which is accepted but ignored for mode=STATIC):
     # - deferred=True: hides tools except always_visible; remaining tools open via ToolOutput.activate_tools (Pull).
     # - resolver != None: selects tool names before each LLM step (Push).
-    # - deferred=True + resolver != None: Hybrid (Push on start + Pull as fallback)
+    # - deferred=True + resolver != None: Hybrid (Push resolver before each LLM step + Pull activation).
+    # - on_resolve_error: applies only when resolver is set.
     deferred: bool = False
     always_visible: tuple[str, ...] = ()
     resolver: ToolResolver | None = None

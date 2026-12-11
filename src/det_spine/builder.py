@@ -436,9 +436,10 @@ def build_agent_services(
         configs: Mapping of agent names to their configurations.
         model_factory: Factory function to create PydanticAI ``Model`` instances for configured agents.
         provider: Optional explicit provider identifier (e.g. ``'openai'``) for retry classification on
-            custom or wrapped models; per-agent ``ModelSettings.provider`` takes precedence when set, and
-            ``None`` falls back to automatic inference from the model instance. See
-            :class:`~det_spine.config.ModelSettings` for normalization caveats.
+            custom non-OpenAI ``Model`` implementations; ``WrapperModel`` chains around ``OpenAIResponsesModel``
+            and ``OpenAIChatModel`` are unwrapped automatically (cycle-safe) when ``None``. Per-agent
+            ``ModelSettings.provider`` takes precedence when set, and explicit values are case- and
+            whitespace-sensitive without normalization (see :class:`~det_spine.config.ModelSettings`).
         trace_writer: Required explicit background writer for trace files. Pass ``None`` explicitly to disable
             tracing (logs a startup ``WARNING``).
         tools: Optional sequence of available native tools. Defaults to base tools.
@@ -463,11 +464,12 @@ def build_agent_services(
             collide with toolset tools, ``postconditions`` contains a blank key, or an agent references an
             unknown tool, toolset, or postcondition.
         TypeError: If ``trace_writer`` is not a :class:`TraceWriter` or ``None``, ``agent_semaphores`` is not a
-            mapping of ``asyncio.Semaphore`` values, any tool's ``fn`` is not an async callable, or any
-            postcondition is not a synchronous callable. The ``fn`` async-callable check runs only for tools
-            actually selected by at least one configured agent; unselected tools from ``tools`` and tools inside
-            unselected ``toolsets`` are checked only for name uniqueness (``is_async_callable`` is verified in
-            ``ToolRegistry``, not in ``Tool.__post_init__``).
+            mapping of ``asyncio.Semaphore`` values, any selected tool is not a :class:`Tool` instance or its
+            ``fn`` is not an async callable, or any postcondition is not a synchronous callable. The
+            ``isinstance(..., Tool)`` and ``is_async_callable(tool.fn)`` checks run in ``ToolRegistry`` only for
+            tools and toolsets actually selected by at least one configured agent; unselected entries in ``tools``
+            and unselected ``Toolset`` objects in ``toolsets`` are checked only for catalog ``name`` uniqueness
+            (tool name uniqueness within each ``Toolset`` is enforced by ``Toolset.__post_init__``).
     """
     return _build_agent_services(
         configs,

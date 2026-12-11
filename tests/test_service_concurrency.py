@@ -242,14 +242,16 @@ async def test_service_run_snapshots_initial_messages_once_across_service_task_a
     real_validate = task_mod.validate_initial_messages
     real_deep_snapshot = task_mod._deep_snapshot
 
-    def _spy_validate(messages: Any) -> list[dict[str, Any]]:
+    def _spy_validate(messages: Any, *, snapshot: bool = True) -> list[dict[str, Any]] | None:
         nonlocal validate_calls, in_validate_pass
-        validate_calls += 1
-        in_validate_pass = True
+        if snapshot:
+            validate_calls += 1
+            in_validate_pass = True
         try:
-            return real_validate(messages)
+            return real_validate(messages, snapshot=snapshot)
         finally:
-            in_validate_pass = False
+            if snapshot:
+                in_validate_pass = False
 
     def _spy_deep_snapshot(value: Any, **kwargs: Any) -> Any:
         nonlocal image_part_snapshots

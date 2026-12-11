@@ -1,4 +1,5 @@
 import json
+import math
 import secrets
 import time
 import warnings
@@ -127,6 +128,11 @@ class Trace:
         return self._closed
 
     @property
+    def _is_active(self) -> bool:
+        """True when this trace can still accept and enqueue records."""
+        return self._writer is not None and not self._closed and not self._capped
+
+    @property
     def run_id(self) -> str:
         """Public run identifier; matches the trace file stem."""
         return self._run_id
@@ -196,7 +202,7 @@ class Trace:
         :func:`~det_spine._utils.stable_hash`) and ``message_chars``; correlate with structured application logs
         via ``run_id`` for full diagnostics.
         """
-        if exc_type is not None and not self._closed:
+        if exc_type is not None and self._is_active:
             try:
                 msg = str(exc)
                 self._write({
@@ -270,6 +276,12 @@ class Trace:
             dropped_msgs: int = 0,
     ) -> None:
         """Record a ``'step'`` or ``'finalize'`` call (priority: ``incomplete`` > ``tool_call`` > ``answer`` > ``empty``)."""
+        if isinstance(dropped_msgs, bool) or not isinstance(dropped_msgs, int) or dropped_msgs < 0:
+            raise ValueError('dropped_msgs must be a non-negative int.')
+
+        if not self._is_active:
+            return
+
         if reply.incomplete_reason is not None:
             decision = 'incomplete'
         elif reply.tool_calls:
@@ -328,7 +340,7 @@ class Trace:
             n: Step number.
             window: Canonical context-window projection; stored as ``window_hash`` + ``window_msgs``
                 (text answers rejected by ``output_validator`` are excluded, as in
-                :class:`~det_spine.context.AgentContextWindow` / ``prepare_model_history``).
+                :class:`~det_spine.context.context_window.AgentContextWindow` / ``prepare_model_history``).
             reply: Model reply (tokens, cost, tool calls).
             budget: Budget snapshot after the call.
             latency_ms: Call latency in milliseconds.
@@ -339,6 +351,9 @@ class Trace:
                 Callers pass only the tools actually sent to the model, so names of hidden (e.g. deferred,
                 not-yet-activated) tools are masked the same way.
             dropped_msgs: Number of canonical history messages dropped by context trimming on this step.
+
+        Raises:
+            ValueError: If ``dropped_msgs`` is negative or not a strict ``int``.
         """
         self._record_llm_call(
             'step',
@@ -369,6 +384,9 @@ class Trace:
 
         Same signature as :meth:`step`; ``known_tools`` is normally ``()`` because finalization runs with tools
         disabled. ``window`` is the canonical context-window projection described in :meth:`step`.
+
+        Raises:
+            ValueError: If ``dropped_msgs`` is negative or not a strict ``int``.
         """
         self._record_llm_call(
             'finalize',
@@ -402,6 +420,9 @@ class Trace:
             res: Tool result (status, error fields, truncation, redacted arg keys).
             ms: Duration in milliseconds.
         """
+        if not self._is_active:
+            return
+
         if isinstance(call, Mapping):
             raw_name = call.get('name')
             tool_name = raw_name if is_non_empty_str(raw_name) else '?'
@@ -489,6 +510,9 @@ class Trace:
                 f"Trace.postcondition: status must be 'passed' or 'failed', got {status!r}."
             )
 
+        if not self._is_active:
+            return
+
         self._write({
             't': 'postcondition',
             'kind': kind,
@@ -534,6 +558,9 @@ class Trace:
             latency_ms: Verification duration in milliseconds.
             budget: Current budget snapshot source.
         """
+        if not self._is_active:
+            return
+
         diag = str(exc)
         self._write({
             't': 'error',
@@ -565,6 +592,9 @@ class Trace:
             latency_ms: Latency in milliseconds.
             budget: Current budget.
         """
+        if not self._is_active:
+            return
+
         self._write({
             't': 'error',
             'step': step,
@@ -597,8 +627,24 @@ class Trace:
             finalization: How the answer was produced. Defaults to ``NONE``.
             elapsed_seconds: Optional pre-sampled wall-clock duration in seconds (defaults to ``budget.elapsed()``)
                 so callers can keep ``seconds`` consistent between the trace record and ``AgentResult``.
+
+        Raises:
+            ValueError: If ``elapsed_seconds`` is provided and is not a non-negative finite number.
         """
-        elapsed = budget.elapsed() if elapsed_seconds is None else elapsed_seconds
+        if elapsed_seconds is not None:
+            if isinstance(elapsed_seconds, bool) or not isinstance(elapsed_seconds, (int, float)):
+                raise ValueError('elapsed_seconds must be a non-negative finite number.')
+            try:
+                is_valid = math.isfinite(elapsed_seconds) and elapsed_seconds >= 0
+            except OverflowError:
+                is_valid = False
+            if not is_valid:
+                raise ValueError('elapsed_seconds must be a non-negative finite number.')
+
+        if not self._is_active:
+            return
+
+        elapsed = budget.elapsed() if elapsed_seconds is None else float(elapsed_seconds)
         self._write({
             't': 'finish',
             'reason': reason.value,
@@ -606,7 +652,7 @@ class Trace:
             'tokens': budget.tokens,
             'cost': round(budget.cost, 6),
             'seconds': round(elapsed, 2),
-            'budget': budget.snapshot(),
+            'budget': budget.snapshot(elapsed_seconds=elapsed),
             'answer_chars': len(answer or ''),
             'finalization': finalization.value,
         })

@@ -293,11 +293,33 @@ class Budget(BaseModel):
 
         return None
 
-    def snapshot(self) -> dict[str, str]:
-        """Return a human-readable snapshot of current budget usage."""
+    def snapshot(self, *, elapsed_seconds: float | None = None) -> dict[str, str]:
+        """
+        Return a human-readable snapshot of current budget usage.
+
+        Args:
+            elapsed_seconds: Optional pre-sampled wall-clock duration in seconds (defaults to ``self.elapsed()``)
+                so callers can keep ``seconds`` consistent across trace fields and ``AgentResult``.
+
+        Raises:
+            ValueError: If ``elapsed_seconds`` is provided and is not a non-negative finite number.
+        """
+        if elapsed_seconds is None:
+            elapsed = self.elapsed()
+        else:
+            if isinstance(elapsed_seconds, bool) or not isinstance(elapsed_seconds, (int, float)):
+                raise ValueError('elapsed_seconds must be a non-negative finite number.')
+            try:
+                is_valid = math.isfinite(elapsed_seconds) and elapsed_seconds >= 0
+            except OverflowError:
+                is_valid = False
+            if not is_valid:
+                raise ValueError('elapsed_seconds must be a non-negative finite number.')
+            elapsed = float(elapsed_seconds)
+
         return {
             'steps': f'{self.steps}/{self.limits.max_steps}',
             'tokens': f'{self.tokens}/{self.limits.max_tokens}',
             'cost': f'{self.cost:.6f}/{self.limits.max_cost}',
-            'seconds': f'{self.elapsed():.1f}/{self.limits.max_seconds}',
+            'seconds': f'{elapsed:.1f}/{self.limits.max_seconds}',
         }

@@ -268,24 +268,54 @@ def test_domain_refusal_result_and_handle_execution_exception_log_debug_not_erro
 
 
 @pytest.mark.parametrize(
-    ('error_code', 'retryable'),
+    ('error_obj', 'error_code', 'retryable'),
     [
-        (ToolErrorCode.EXECUTION_FAILED, False),
-        (ToolErrorCode.TEMPORARY_FAILURE, True),
+        (
+                ToolError(ToolErrorCode.EXECUTION_FAILED, 'Upstream service error', retryable=False),
+                ToolErrorCode.EXECUTION_FAILED,
+                False,
+        ),
+        (
+                ToolError(ToolErrorCode.TEMPORARY_FAILURE, 'Upstream service error', retryable=True),
+                ToolErrorCode.TEMPORARY_FAILURE,
+                True,
+        ),
+        (
+                ToolDomainError(
+                    'upstream flap',
+                    error_code=ToolErrorCode.TEMPORARY_FAILURE,
+                    retryable=True,
+                ),
+                ToolErrorCode.TEMPORARY_FAILURE,
+                True,
+        ),
+        (
+                ToolDomainError(
+                    'upstream hard failure',
+                    error_code=ToolErrorCode.EXECUTION_FAILED,
+                    retryable=False,
+                ),
+                ToolErrorCode.EXECUTION_FAILED,
+                False,
+        ),
     ],
-    ids=['execution_failed', 'temporary_failure'],
+    ids=[
+        'tool_error_execution_failed',
+        'tool_error_temporary_failure',
+        'tool_domain_error_temporary_failure',
+        'tool_domain_error_execution_failed',
+    ],
 )
 def test_domain_refusal_result_logs_warning_for_execution_and_temporary_failures(
         caplog,
+        error_obj: ToolError | ToolDomainError,
         error_code: ToolErrorCode,
         retryable: bool,
 ):
-    """EXECUTION_FAILED and TEMPORARY_FAILURE in domain_refusal_result log at WARNING (not DEBUG) with is_user_message=True."""
-    err = ToolError(error_code, 'Upstream service error', retryable=retryable)
-
+    """EXECUTION_FAILED and TEMPORARY_FAILURE in domain_refusal_result log at WARNING without exc_info and set is_user_message=True."""
     with bind_run_id('run-warn-7'):
         with caplog.at_level(logging.DEBUG, logger='det_spine.tools.errors'):
-            res = domain_refusal_result('sync_orders', err)
+            res = domain_refusal_result('sync_orders', error_obj)
 
     assert res.status is ToolStatus.ERROR
     assert res.error is not None
@@ -294,12 +324,14 @@ def test_domain_refusal_result_logs_warning_for_execution_and_temporary_failures
     assert res.retryable is retryable
 
     assert [r for r in caplog.records if r.levelno == logging.DEBUG] == []
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
     warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warning_records) == 1
     assert warning_records[0].run_id == 'run-warn-7'
     assert warning_records[0].tool == 'sync_orders'
     assert warning_records[0].error_code == error_code.value
     assert warning_records[0].retryable is retryable
+    assert warning_records[0].exc_info is None
 
 
 def test_handle_execution_exception_http_429_extracts_retry_after_and_4xx_fails_permanently():

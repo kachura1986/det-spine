@@ -215,7 +215,7 @@ def test_load_agent_configs_comprehensive_yaml_round_trip(tmp_path: Path):
                 tools=[],
                 tool_defaults=OMIT,
                 retry={'max_retries': 0, 'backoff_seconds': 0.0},
-                context={'max_messages': 15, 'per_tool_msg_limit': 1_500},
+                context={'max_messages': 15, 'per_tool_msg_limit': 1_500, 'chars_per_token': 2.5},
             ),
             'toolless_null_defaults': agent_dict(
                 tools=[],
@@ -286,7 +286,11 @@ def test_load_agent_configs_comprehensive_yaml_round_trip(tmp_path: Path):
     assert toolless_omit.tools == ()
     assert toolless_omit.tool_defaults is None
     assert toolless_omit.retry == RetrySettings(max_retries=0, backoff_seconds=0.0)
-    assert toolless_omit.context == ContextLimits(max_messages=15, per_tool_msg_limit=1_500)
+    assert toolless_omit.context == ContextLimits(
+        max_messages=15,
+        per_tool_msg_limit=1_500,
+        chars_per_token=2.5,
+    )
 
     toolless_null = configs['toolless_null_defaults']
     assert toolless_null.tools == ()
