@@ -1,8 +1,13 @@
-"""Unit tests for response normalization, usage extraction, and retry-observation handoff in det_spine.runtime.output."""
+"""Unit tests for response normalization, usage extraction, retry-observation handoff, and async postcondition timeouts in det_spine.runtime.output."""
+import asyncio
+import gc
+import logging
+import warnings
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from _testing import async_verifier
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import (
     ModelResponse,
@@ -22,8 +27,10 @@ from det_spine import (
     Task,
     TerminationReason,
     Trace,
+    TraceWriter,
 )
-from det_spine.runtime._internal import _TerminationAbort
+from det_spine.domain import PostconditionSpec
+from det_spine.runtime._internal import _PostconditionAbort, _TerminationAbort
 from det_spine.runtime.deps import PydanticRunDeps
 from det_spine.runtime.history import is_discarded_model_response, messages_to_canonical_history
 from det_spine.runtime.instrumentation import InstrumentedModel
@@ -438,7 +445,7 @@ def test_extract_response_usage_rejects_invalid_fallback_cost(bad_cost: Any) -> 
         'empty_reply',
     ],
 )
-def test_handle_no_progress_handoff_via_pending_retry_observation_to_validate_output(
+async def test_handle_no_progress_handoff_via_pending_retry_observation_to_validate_output(
         reply: Reply,
         tool_calls: list[dict[str, Any]],
         expected_observation: str,
@@ -481,7 +488,7 @@ def test_handle_no_progress_handoff_via_pending_retry_observation_to_validate_ou
         assert deps.progress.pending_retry_observation == expected_observation
 
         with pytest.raises(ModelRetry) as exc_info:
-            validate_output(SimpleNamespace(deps=deps), '__det_spine_discarded__')  # type: ignore[arg-type]
+            await validate_output(SimpleNamespace(deps=deps), '__det_spine_discarded__')  # type: ignore[arg-type]
 
         assert exc_info.value.message == expected_observation
         assert deps.progress.pending_retry_observation is None
@@ -558,3 +565,216 @@ def test_handle_no_progress_mixed_empty_and_truncation_series_use_independent_co
 
     assert exc_info.value.reason is expected_reason
     assert budget.steps == expected_steps
+
+
+# ---------------------------------------------------------------------------
+# validate_output: async postcondition, nested timeouts, cancellation, stray coroutine
+# ---------------------------------------------------------------------------
+
+async def test_validate_output_async_preflight_budget_time_skips_verifier(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When budget.remaining_seconds() <= 0 before an async verifier runs, validate_output aborts with BUDGET_TIME without invoking it."""
+    called = False
+
+    async def _never_called(_answer: str) -> tuple[bool, str]:
+        nonlocal called
+        called = True
+        return True, 'ok'
+
+    monkeypatch.setattr(Budget, 'remaining_seconds', lambda self: 0.0)
+    limits = BudgetLimits(max_steps=3, max_seconds=10.0, max_tokens=5000, max_cost=0.5)
+    task = Task(
+        system_prompt='sys',
+        initial_messages=[{'role': 'user', 'content': 'hi'}],
+        postcondition=_never_called,
+        budget_limits=limits,
+    )
+
+    with Trace(None) as trace:
+        deps = PydanticRunDeps.create(
+            task=task,
+            trace=trace,
+            budget=Budget(limits=limits, steps=1),
+            policy=AgentPolicy(empty_limit=2, repeat_limit=2),
+        )
+        with pytest.raises(_TerminationAbort) as exc_info:
+            await validate_output(SimpleNamespace(deps=deps), 'candidate')  # type: ignore[arg-type]
+
+    assert exc_info.value.reason is TerminationReason.BUDGET_TIME
+    assert exc_info.value.answer is None
+    assert called is False
+    assert deps.progress.postcondition_attempts == 0
+
+
+async def test_validate_output_async_three_way_timeout_classification(
+        trace_writer: TraceWriter,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Nested asyncio.timeout scopes separate run budget expiry, spec.timeout_seconds expiry, and internal TimeoutError."""
+    policy = AgentPolicy(empty_limit=2, repeat_limit=2)
+
+    async def _hanging(_answer: str) -> tuple[bool, str]:
+        await asyncio.sleep(5.0)
+        return True, 'unreachable'
+
+    async def _internal_timeout(_answer: str) -> tuple[bool, str]:
+        raise TimeoutError('internal upstream timeout')
+
+    # Path 1: overall run wall-clock budget expires (even with a larger spec.timeout_seconds)
+    limits_short = BudgetLimits(max_steps=3, max_seconds=0.05, max_tokens=5000, max_cost=0.5)
+    task_budget = Task(
+        system_prompt='sys',
+        initial_messages=[{'role': 'user', 'content': 'hi'}],
+        postcondition=PostconditionSpec(fn=_hanging, name='rule_budget', timeout_seconds=5.0),
+        budget_limits=limits_short,
+    )
+    with Trace(trace_writer) as tr_budget:
+        deps_budget = PydanticRunDeps.create(
+            task=task_budget,
+            trace=tr_budget,
+            budget=Budget(limits=limits_short, steps=1),
+            policy=policy,
+        )
+        with pytest.raises(_TerminationAbort) as exc_budget:
+            await validate_output(SimpleNamespace(deps=deps_budget), 'candidate')  # type: ignore[arg-type]
+
+    assert exc_budget.value.reason is TerminationReason.BUDGET_TIME
+    assert exc_budget.value.answer is None
+    assert deps_budget.progress.postcondition_attempts == 0
+    recs_budget = tr_budget.records()
+    assert any(r.get('kind') == 'budget_time' and r.get('message') == 'TimeoutError' for r in recs_budget)
+    assert not any(r.get('kind') == 'postcondition_error' for r in recs_budget)
+
+    # Path 2: individual spec.timeout_seconds expires while run budget remains alive
+    limits_long = BudgetLimits(max_steps=3, max_seconds=30.0, max_tokens=5000, max_cost=0.5)
+    task_spec = Task(
+        system_prompt='sys',
+        initial_messages=[{'role': 'user', 'content': 'hi'}],
+        postcondition=PostconditionSpec(fn=_hanging, name='rule_spec', timeout_seconds=0.04),
+        budget_limits=limits_long,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger='det_spine.runtime.output'):
+        with Trace(trace_writer) as tr_spec:
+            deps_spec = PydanticRunDeps.create(
+                task=task_spec,
+                trace=tr_spec,
+                budget=Budget(limits=limits_long, steps=1),
+                policy=policy,
+            )
+            with pytest.raises(_PostconditionAbort) as exc_spec:
+                await validate_output(
+                    SimpleNamespace(deps=deps_spec),  # type: ignore[arg-type]
+                    '<think>hidden</think>candidate-spec',
+                )
+
+    assert exc_spec.value.answer == 'candidate-spec'
+    assert deps_spec.progress.postcondition_attempts == 1
+    assert any('Postcondition verification timed out.' in r.message for r in caplog.records)
+    recs_spec = tr_spec.records()
+    pc_spec_err = [r for r in recs_spec if r.get('kind') == 'postcondition_error']
+    assert len(pc_spec_err) == 1
+    assert pc_spec_err[0]['rule'] == 'rule_spec'
+    assert pc_spec_err[0]['message'] == 'TimeoutError'
+    assert not any(r.get('kind') == 'budget_time' for r in recs_spec)
+
+    # Path 3: verifier raises its own internal TimeoutError before either timeout expires
+    task_internal = Task(
+        system_prompt='sys',
+        initial_messages=[{'role': 'user', 'content': 'hi'}],
+        postcondition=PostconditionSpec(fn=_internal_timeout, name='rule_internal', timeout_seconds=5.0),
+        budget_limits=limits_long,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger='det_spine.runtime.output'):
+        with Trace(trace_writer) as tr_internal:
+            deps_internal = PydanticRunDeps.create(
+                task=task_internal,
+                trace=tr_internal,
+                budget=Budget(limits=limits_long, steps=1),
+                policy=policy,
+            )
+            with pytest.raises(_PostconditionAbort) as exc_internal:
+                await validate_output(
+                    SimpleNamespace(deps=deps_internal),  # type: ignore[arg-type]
+                    'candidate-internal',
+                )
+
+    assert exc_internal.value.answer == 'candidate-internal'
+    assert deps_internal.progress.postcondition_attempts == 1
+    assert any('Postcondition verification failed.' in r.message for r in caplog.records)
+    recs_internal = tr_internal.records()
+    pc_internal_err = [r for r in recs_internal if r.get('kind') == 'postcondition_error']
+    assert len(pc_internal_err) == 1
+    assert pc_internal_err[0]['rule'] == 'rule_internal'
+    assert pc_internal_err[0]['message'] == 'TimeoutError'
+    assert not any(r.get('kind') == 'budget_time' for r in recs_internal)
+
+
+async def test_validate_output_propagates_cancelled_error_and_closes_unexpected_sync_coroutine(
+        trace_writer: TraceWriter,
+) -> None:
+    """External task cancellation propagates untouched, while a sync verifier returning a coroutine closes it cleanly."""
+    limits = BudgetLimits(max_steps=3, max_seconds=30.0, max_tokens=5000, max_cost=0.5)
+    policy = AgentPolicy(empty_limit=2, repeat_limit=2)
+
+    entered = asyncio.Event()
+
+    async def _blocking(_answer: str) -> tuple[bool, str]:
+        entered.set()
+        await asyncio.Event().wait()
+        return True, 'unreachable'
+
+    task_cancel = Task(
+        system_prompt='sys',
+        initial_messages=[{'role': 'user', 'content': 'hi'}],
+        postcondition=PostconditionSpec(fn=_blocking, name='rule_cancel', timeout_seconds=5.0),
+        budget_limits=limits,
+    )
+    with Trace(None) as tr_cancel:
+        deps_cancel = PydanticRunDeps.create(
+            task=task_cancel,
+            trace=tr_cancel,
+            budget=Budget(limits=limits, steps=1),
+            policy=policy,
+        )
+        run_task = asyncio.create_task(
+            validate_output(SimpleNamespace(deps=deps_cancel), 'candidate')  # type: ignore[arg-type]
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        run_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+
+    def _sneaky_sync(answer: str):
+        return async_verifier(answer)
+
+    task_sneaky = Task(
+        system_prompt='sys',
+        initial_messages=[{'role': 'user', 'content': 'hi'}],
+        postcondition=_sneaky_sync,  # type: ignore[arg-type]
+        postcondition_name='sneaky_rule',
+        budget_limits=limits,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with Trace(trace_writer) as tr_sneaky:
+            deps_sneaky = PydanticRunDeps.create(
+                task=task_sneaky,
+                trace=tr_sneaky,
+                budget=Budget(limits=limits, steps=1),
+                policy=policy,
+            )
+            with pytest.raises(_PostconditionAbort) as exc_sneaky:
+                await validate_output(SimpleNamespace(deps=deps_sneaky), 'candidate-sneaky')  # type: ignore[arg-type]
+        gc.collect()
+        gc.collect()
+
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert exc_sneaky.value.answer == 'candidate-sneaky'
+    recs = tr_sneaky.records()
+    pc_err = [r for r in recs if r.get('kind') == 'postcondition_error']
+    assert len(pc_err) == 1
+    assert pc_err[0]['rule'] == 'sneaky_rule'
+    assert pc_err[0]['message'] == 'TypeError'

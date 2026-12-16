@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -77,7 +78,7 @@ async def execute_with_retry[T](
         request_timeout_seconds: float,
         provider: str | None,
         log_prefix: str,
-        before_attempt: Callable[[], None] | None = None,
+        before_attempt: Callable[[], Awaitable[None] | None] | None = None,
         can_retry_extra: Callable[[], bool] | None = None,
         on_retry: Callable[[Exception, int], None] | None = None,
 ) -> RetrySuccess[T] | RetryFailure:
@@ -87,6 +88,8 @@ async def execute_with_retry[T](
     CONTRACT:
     - Checks ``budget.remaining_seconds() > 0`` before invoking ``before_attempt`` so expiring during backoff sleep
       never consumes an unstarted step and returns ``RetryFailure(kind='budget_exhausted', exc=None, latency_ms=0)``.
+      Supports both synchronous and async ``before_attempt`` hooks (re-checking remaining wall-clock budget after
+      awaiting an async hook).
     - Propagates ``_RunnerAbort`` untouched without logging or retrying.
     - Returns ``RetryFailure(kind='budget_time', ...)`` if overall ``budget.remaining_seconds() <= 0``
       after an operation failure, and ``RetryFailure(kind='llm_timeout', ...)`` without retrying when
@@ -102,7 +105,12 @@ async def execute_with_retry[T](
             return RetryFailure(kind='budget_exhausted', exc=None, latency_ms=0)
 
         if before_attempt is not None:
-            before_attempt()
+            before_res = before_attempt()
+            if inspect.isawaitable(before_res):
+                await before_res
+                remaining = budget.remaining_seconds()
+                if remaining <= 0:
+                    return RetryFailure(kind='budget_time', exc=None, latency_ms=0)
 
         timeout = min(remaining, request_timeout_seconds)
         effective_settings = build_effective_model_settings(

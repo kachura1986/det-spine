@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 from pydantic_ai import ModelRetry, RunContext, ToolFailed
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
@@ -14,7 +14,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, 
 
 from .._context import get_current_run_id
 from .._utils import validate_positive_int
-from ..domain import TerminationReason, ToolCall
+from ..domain import TerminationReason, ToolCall, ToolFinishedEvent, ToolStartedEvent, emit_agent_event
 from ..tools import (
     Tool,
     ToolContext,
@@ -155,12 +155,14 @@ async def _preflight_tool_call(
         deps: PydanticRunDeps,
         *,
         call: ToolCall,
+        call_id: str,
         tool_name: str,
         fp: str,
 ) -> None:
     """Phase 1: enforce pre-flight budget, anti-loop ``repeat_limit``, and ``failed_actions`` cache under ``tools.lock``."""
     tools = deps.tools
     progress = deps.progress
+    cached_failure: tuple[int, ToolResult] | None = None
 
     async with tools.lock:
         if deps.budget.remaining_seconds() <= 0:
@@ -186,10 +188,41 @@ async def _preflight_tool_call(
             raise _TerminationAbort(progress.termination_reason)
 
         if fp in tools.failed_actions:
+            step = deps.budget.steps
             res = already_failed_result(tool_name)
-            deps.trace.tool(deps.budget.steps, call, res, 0)
+            deps.trace.tool(step, call, res, 0)
             tools.has_tool_results = True
-            raise ToolFailed(res.to_model())
+            cached_failure = (step, res)
+
+    if cached_failure is not None:
+        step, res = cached_failure
+        if deps.event_sink is not None:
+            await emit_agent_event(
+                deps.event_sink,
+                ToolStartedEvent(
+                    run_id=deps.trace.run_id,
+                    agent_name=deps.trace.agent_name,
+                    step=step,
+                    tool_call_id=call_id,
+                    tool_name=tool_name,
+                ),
+            )
+            await emit_agent_event(
+                deps.event_sink,
+                ToolFinishedEvent(
+                    run_id=deps.trace.run_id,
+                    agent_name=deps.trace.agent_name,
+                    step=step,
+                    tool_call_id=call_id,
+                    tool_name=tool_name,
+                    status='error',
+                    duration_ms=0,
+                    error_code=res.error.error_code.value if res.error is not None else None,
+                    retryable=res.error.retryable if res.error is not None else None,
+                    truncated=res.truncated,
+                ),
+            )
+        raise ToolFailed(res.to_model())
 
 
 async def _invoke_under_gate(
@@ -197,6 +230,8 @@ async def _invoke_under_gate(
         *,
         registry: ToolRegistry,
         call: ToolCall,
+        call_id: str,
+        tool_name: str,
         concurrency_safe: bool,
 ) -> tuple[int, ToolResult, int]:
     """Phase 2: execute the tool under the RW concurrency gate outside ``tools.lock``."""
@@ -215,6 +250,24 @@ async def _invoke_under_gate(
                 raise _TerminationAbort(progress.termination_reason)
             step = deps.budget.steps
 
+        if deps.event_sink is not None:
+            await emit_agent_event(
+                deps.event_sink,
+                ToolStartedEvent(
+                    run_id=deps.trace.run_id,
+                    agent_name=deps.trace.agent_name,
+                    step=step,
+                    tool_call_id=call_id,
+                    tool_name=tool_name,
+                ),
+            )
+            remaining = deps.budget.remaining_seconds()
+            t0 = time.monotonic()
+            async with tools.lock:
+                tools.active_tool_calls[id(call)] = (step, call_id, tool_name, t0)
+        else:
+            t0 = time.monotonic()
+
         tool_ctx = ToolContext(
             run_id=deps.trace.run_id,
             agent_name=deps.trace.agent_name,
@@ -223,7 +276,6 @@ async def _invoke_under_gate(
             metadata=MappingProxyType(deps.task.metadata),
         )
 
-        t0 = time.monotonic()
         res = await registry.invoke(call, timeout=remaining, context=tool_ctx)
         return step, res, elapsed_ms(t0)
 
@@ -239,12 +291,13 @@ async def _commit_tool_outcome(
         res: ToolResult,
         latency_ms: int,
 ) -> str:
-    """Phase 3: unconditionally trace and update run state before checking abort/budget under ``tools.lock``."""
+    """Phase 3: unconditionally trace and update run state before emitting finish event and checking abort/budget."""
     tools = deps.tools
     progress = deps.progress
 
     async with tools.lock:
         deps.trace.tool(step, call, res, latency_ms)
+        tools.active_tool_calls.pop(id(call), None)
         tools.has_tool_results = True
 
         if res.status is ToolStatus.OK:
@@ -280,16 +333,36 @@ async def _commit_tool_outcome(
                 exceeded,
             )
 
-        if progress.termination_reason is not None:
-            raise _TerminationAbort(progress.termination_reason)
+        abort_reason = progress.termination_reason
 
-        if res.status is ToolStatus.OK:
-            return res.to_model()
+    if deps.event_sink is not None:
+        status: Literal['ok', 'error'] = 'ok' if res.status is ToolStatus.OK else 'error'
+        await emit_agent_event(
+            deps.event_sink,
+            ToolFinishedEvent(
+                run_id=deps.trace.run_id,
+                agent_name=deps.trace.agent_name,
+                step=step,
+                tool_call_id=call_id,
+                tool_name=tool_name,
+                status=status,
+                duration_ms=latency_ms,
+                error_code=res.error.error_code.value if res.error is not None else None,
+                retryable=res.error.retryable if res.error is not None else None,
+                truncated=res.truncated,
+            ),
+        )
 
-        if res.retryable:
-            raise ModelRetry(res.to_model())
+    if abort_reason is not None:
+        raise _TerminationAbort(abort_reason)
 
-        raise ToolFailed(res.to_model())
+    if res.status is ToolStatus.OK:
+        return res.to_model()
+
+    if res.retryable:
+        raise ModelRetry(res.to_model())
+
+    raise ToolFailed(res.to_model())
 
 
 def _make_tool_handler(spine_tool: Tool, registry: ToolRegistry) -> Callable[..., Awaitable[str]]:
@@ -309,11 +382,19 @@ def _make_tool_handler(spine_tool: Tool, registry: ToolRegistry) -> Callable[...
 
         fp_lock = await _get_fingerprint_lock(deps, fp)
         async with fp_lock:
-            await _preflight_tool_call(deps, call=call, tool_name=tool_name, fp=fp)
+            await _preflight_tool_call(
+                deps,
+                call=call,
+                call_id=call_id,
+                tool_name=tool_name,
+                fp=fp,
+            )
             step, res, latency_ms = await _invoke_under_gate(
                 deps,
                 registry=registry,
                 call=call,
+                call_id=call_id,
+                tool_name=tool_name,
                 concurrency_safe=concurrency_safe,
             )
             return await _commit_tool_outcome(
@@ -441,7 +522,7 @@ def build_registry_toolset(
       validation, timeouts, truncation, ``ToolContext`` injection, and ``args_keys`` redaction to
       ``ToolRegistry.invoke``, and enforces ``policy.repeat_limit``, per-fingerprint dedup (``fp_locks``), RW gating
       (``gate``), ``failed_actions`` caching, ``last_tool_ok`` tracking, scoped ``activated_tools`` updates,
-      Phase 3 tracing, and post-call ``Budget`` checks via ``PydanticRunDeps``.
+      Phase 3 tracing, paired lifecycle tool events, and post-call ``Budget`` checks via ``PydanticRunDeps``.
     - When ``toolsets`` is non-empty, the result is wrapped in :class:`_SpineDynamicToolset`,
       which filters the visible tool set per step (push resolvers, pull activation via
       ``deps.tools.activated_tools``); otherwise the bare ``FunctionToolset`` is returned.

@@ -1,5 +1,7 @@
-"""Contract tests for postcondition lifecycle, retry limits, error handling, and concurrent service isolation."""
+"""Contract tests for postcondition lifecycle, async PostconditionSpec timeouts, retry limits, error handling, and concurrent service isolation."""
 import asyncio
+import gc
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -7,6 +9,7 @@ import pytest
 from _testing import (
     EchoArgs,
     assert_no_resource_warnings,
+    async_verifier,
     make_agent_config,
     user_msg,
 )
@@ -32,6 +35,7 @@ from det_spine import (
     TraceWriter,
     build_agent_services,
 )
+from det_spine.domain import PostconditionSpec
 
 # ---------------------------------------------------------------------------
 # Postcondition lifecycle (retry, tool interleave, override, disable, invalid shape, exception)
@@ -274,6 +278,169 @@ async def test_postcondition_error_preserves_answer_and_traces_zero_pii(
     assert errors[0]['status'] == 'error'
     assert errors[0]['attempt'] == 1
     assert errors[0]['retries'] == 0
+
+
+# ---------------------------------------------------------------------------
+# Async postcondition & PostconditionSpec (nested timeouts & stray coroutine)
+# ---------------------------------------------------------------------------
+
+async def test_async_postcondition_and_spec_retry_and_name_resolution_e2e(
+        tmp_path: Path,
+) -> None:
+    """Bare async verifiers and PostconditionSpec support retries, trace spec.name, and stay zero-PII."""
+    cfg = make_agent_config(
+        budget={'max_steps': 4, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
+        tools=[],
+    )
+
+    async def _async_prefix_check(answer: str) -> tuple[bool, str]:
+        await asyncio.sleep(0.01)
+        if answer.startswith('OK:'):
+            return True, 'SECRET-ASYNC-PASS'
+        return False, 'SECRET-ASYNC-FAIL'
+
+    spec = PostconditionSpec(fn=_async_prefix_check, name='async_prefix_spec', timeout_seconds=2.0)
+
+    res_spec, rec_spec, raw_spec, _ = await run_contract_scenario(
+        tmp_path=tmp_path / 'spec',
+        steps=[
+            ScriptStep(text='SECRET-DRAFT'),
+            ScriptStep(text='OK:SECRET-FINAL'),
+        ],
+        config=cfg,
+        tools=[],
+        run_postcondition=spec,
+    )
+
+    assert res_spec.reason is TerminationReason.DONE
+    assert res_spec.verified is True
+    assert res_spec.answer == 'OK:SECRET-FINAL'
+    assert res_spec.steps == 2
+    assert_zero_pii(raw_spec, ['SECRET-ASYNC-PASS', 'SECRET-ASYNC-FAIL', 'SECRET-DRAFT', 'OK:SECRET-FINAL'])
+    pc_spec = [r for r in rec_spec if r['t'] == 'postcondition']
+    assert [(r['kind'], r['rule'], r['attempt'], r['retries']) for r in pc_spec] == [
+        ('postcondition_failed', 'async_prefix_spec', 1, 0),
+        ('postcondition_passed', 'async_prefix_spec', 2, 1),
+    ]
+
+    res_bare, rec_bare, _, _ = await run_contract_scenario(
+        tmp_path=tmp_path / 'bare_async',
+        steps=[ScriptStep(text='OK:bare')],
+        config=cfg,
+        tools=[],
+        run_postcondition=_async_prefix_check,
+    )
+    assert res_bare.reason is TerminationReason.DONE
+    assert res_bare.verified is True
+    pc_bare = [r for r in rec_bare if r['t'] == 'postcondition']
+    assert [(r['kind'], r['rule']) for r in pc_bare] == [('postcondition_passed', '_async_prefix_check')]
+
+
+async def test_async_postcondition_three_way_timeout_classification_e2e(
+        tmp_path: Path,
+) -> None:
+    """E2E three-way TimeoutError classification distinguishes BUDGET_TIME, spec.timeout_seconds, and internal TimeoutError."""
+
+    async def _slow_verifier(_answer: str) -> tuple[bool, str]:
+        await asyncio.sleep(2.0)
+        return True, 'unreachable'
+
+    async def _internal_timeout_verifier(_answer: str) -> tuple[bool, str]:
+        raise TimeoutError('SECRET-INTERNAL-TIMEOUT')
+
+    # (1) Overall run wall-clock budget expires during async postcondition -> BUDGET_TIME with answer=None
+    cfg_short = make_agent_config(
+        budget={'max_steps': 3, 'max_seconds': 0.08, 'max_tokens': 10_000, 'max_cost': 0.5},
+        tools=[],
+    )
+    res_budget, rec_budget, _, _ = await run_contract_scenario(
+        tmp_path=tmp_path / 'budget_timeout',
+        steps=[ScriptStep(text='SECRET-DROPPED-CANDIDATE')],
+        config=cfg_short,
+        tools=[],
+        run_postcondition=PostconditionSpec(fn=_slow_verifier, name='rule_budget', timeout_seconds=5.0),
+    )
+    assert res_budget.reason is TerminationReason.BUDGET_TIME
+    assert res_budget.verified is False
+    assert res_budget.answer is None
+    assert any(r.get('kind') == 'budget_time' for r in rec_budget)
+    assert not any(r.get('kind') == 'postcondition_error' for r in rec_budget)
+
+    # (2) Individual spec.timeout_seconds expires while run budget remains -> POSTCONDITION_ERROR preserving candidate
+    cfg_long = make_agent_config(
+        budget={'max_steps': 3, 'max_seconds': 30.0, 'max_tokens': 10_000, 'max_cost': 0.5},
+        tools=[],
+    )
+    res_spec, rec_spec, raw_spec, _ = await run_contract_scenario(
+        tmp_path=tmp_path / 'spec_timeout',
+        steps=[ScriptStep(text='SECRET-SPEC-CANDIDATE')],
+        config=cfg_long,
+        tools=[],
+        run_postcondition=PostconditionSpec(fn=_slow_verifier, name='rule_spec_timeout', timeout_seconds=0.05),
+    )
+    assert res_spec.reason is TerminationReason.POSTCONDITION_ERROR
+    assert res_spec.verified is False
+    assert res_spec.answer == 'SECRET-SPEC-CANDIDATE'
+    assert_zero_pii(raw_spec, ['SECRET-SPEC-CANDIDATE'])
+    spec_errors = [r for r in rec_spec if r.get('kind') == 'postcondition_error']
+    assert len(spec_errors) == 1
+    assert spec_errors[0]['rule'] == 'rule_spec_timeout'
+    assert spec_errors[0]['message'] == 'TimeoutError'
+    assert not any(r.get('kind') == 'budget_time' for r in rec_spec)
+
+    # (3) Verifier raises its own internal TimeoutError before either limit -> POSTCONDITION_ERROR preserving candidate
+    res_int, rec_int, raw_int, _ = await run_contract_scenario(
+        tmp_path=tmp_path / 'internal_timeout',
+        steps=[ScriptStep(text='SECRET-INTERNAL-CANDIDATE')],
+        config=cfg_long,
+        tools=[],
+        run_postcondition=PostconditionSpec(
+            fn=_internal_timeout_verifier,
+            name='rule_internal_timeout',
+            timeout_seconds=5.0,
+        ),
+    )
+    assert res_int.reason is TerminationReason.POSTCONDITION_ERROR
+    assert res_int.verified is False
+    assert res_int.answer == 'SECRET-INTERNAL-CANDIDATE'
+    assert_zero_pii(raw_int, ['SECRET-INTERNAL-TIMEOUT', 'SECRET-INTERNAL-CANDIDATE'])
+    int_errors = [r for r in rec_int if r.get('kind') == 'postcondition_error']
+    assert len(int_errors) == 1
+    assert int_errors[0]['rule'] == 'rule_internal_timeout'
+    assert int_errors[0]['message'] == 'TimeoutError'
+    assert not any(r.get('kind') == 'budget_time' for r in rec_int)
+
+
+async def test_sync_postcondition_returning_coroutine_closes_cleanly_e2e(
+        tmp_path: Path,
+) -> None:
+    """A sync verifier dynamically returning a coroutine closes it without RuntimeWarning and maps to POSTCONDITION_ERROR."""
+
+    def _sneaky_sync(answer: str):
+        return async_verifier(answer)
+
+    cfg = make_agent_config(tools=[])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        res, records, _, _ = await run_contract_scenario(
+            tmp_path=tmp_path,
+            steps=[ScriptStep(text='candidate-answer')],
+            config=cfg,
+            tools=[],
+            run_postcondition=_sneaky_sync,  # type: ignore[arg-type]
+            run_postcondition_name='sneaky_rule',
+        )
+        gc.collect()
+        gc.collect()
+
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert res.reason is TerminationReason.POSTCONDITION_ERROR
+    assert res.verified is False
+    assert res.answer == 'candidate-answer'
+    errors = [r for r in records if r.get('kind') == 'postcondition_error']
+    assert len(errors) == 1
+    assert errors[0]['rule'] == 'sneaky_rule'
+    assert errors[0]['message'] == 'TypeError'
 
 
 # ---------------------------------------------------------------------------

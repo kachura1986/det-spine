@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Protocol, overload
 
 from ._utils import is_non_empty_str
 from .config import AgentConfig, ModelSettings, load_agent_configs
-from .domain import Postcondition, validate_postcondition
+from .domain import PostconditionInput, validate_postcondition_input
 from .runner import AgentRunner
 from .service import AgentService
 from .tools import Tool, ToolRegistry, Toolset, create_base_tools
@@ -137,9 +137,9 @@ def select_postcondition(
         *,
         agent_name: str,
         requested_postcondition: str | None,
-        available: Mapping[str, Postcondition],
+        available: Mapping[str, PostconditionInput],
         source: str | Path | None = None,
-) -> Postcondition | None:
+) -> PostconditionInput | None:
     """Resolve an agent's postcondition selection against the available catalog.
 
     CONTRACT: ``None`` returns ``None`` (unverified runs). A configured name must reference an entry in
@@ -148,11 +148,11 @@ def select_postcondition(
     Args:
         agent_name: Agent name, used in the error message.
         requested_postcondition: Agent's postcondition rule name, or ``None`` when unverified.
-        available: Name → Postcondition lookup catalog.
+        available: Name → PostconditionInput lookup catalog.
         source: Optional source of the config for better error messages.
 
     Returns:
-        The selected postcondition callable, or ``None``.
+        The selected postcondition callable or :class:`~det_spine.domain.PostconditionSpec`, or ``None``.
 
     Raises:
         ValueError: If ``requested_postcondition`` is not present in ``available``.
@@ -180,7 +180,7 @@ def _build_agent_services(
         trace_writer: TraceWriter | None,
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
-        postconditions: Mapping[str, Postcondition] | None = None,
+        postconditions: Mapping[str, PostconditionInput] | None = None,
         max_concurrent_runs: int | None = None,
         semaphore: asyncio.Semaphore | None = None,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,
@@ -250,13 +250,13 @@ def _build_agent_services(
     available = _index_catalog(catalog, kind='tool')
     available_toolsets = _index_catalog(toolsets, kind='toolset') if toolsets is not None else {}
 
-    available_postconditions: dict[str, Postcondition] = {}
+    available_postconditions: dict[str, PostconditionInput] = {}
 
     if postconditions is not None:
         for rule_name, verifier in postconditions.items():
             if not is_non_empty_str(rule_name):
                 raise ValueError("postconditions keys must be non-empty strings.")
-            available_postconditions[rule_name] = validate_postcondition(verifier, name=rule_name)
+            available_postconditions[rule_name] = validate_postcondition_input(verifier, name=rule_name)
 
     if trace_writer is None:
         logger.warning(
@@ -318,6 +318,11 @@ def _build_agent_services(
             max_output_chars=(
                 cfg.tool_defaults.max_output_chars if cfg.tool_defaults is not None else None
             ),
+            temporary_failure_log_level=(
+                cfg.tool_defaults.temporary_failure_log_level
+                if cfg.tool_defaults is not None
+                else 'warning'
+            ),
         )
 
         assert build_pydantic_runner_fn is not None
@@ -367,6 +372,7 @@ def _build_agent_services(
             postcondition=selected_postcondition,
             postcondition_name=cfg.postcondition,
             agent_semaphore=agent_semaphore,
+            max_attachment_bytes=cfg.context.max_attachment_bytes,
         )
 
     return services
@@ -381,7 +387,7 @@ def build_agent_services(
         trace_writer: TraceWriter | None,
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
-        postconditions: Mapping[str, Postcondition] | None = None,
+        postconditions: Mapping[str, PostconditionInput] | None = None,
         max_concurrent_runs: int,
         semaphore: None = None,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,
@@ -399,7 +405,7 @@ def build_agent_services(
         trace_writer: TraceWriter | None,
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
-        postconditions: Mapping[str, Postcondition] | None = None,
+        postconditions: Mapping[str, PostconditionInput] | None = None,
         max_concurrent_runs: None = None,
         semaphore: asyncio.Semaphore,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,
@@ -416,7 +422,7 @@ def build_agent_services(
         trace_writer: TraceWriter | None,
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
-        postconditions: Mapping[str, Postcondition] | None = None,
+        postconditions: Mapping[str, PostconditionInput] | None = None,
         max_concurrent_runs: int | None = None,
         semaphore: asyncio.Semaphore | None = None,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,
@@ -444,7 +450,8 @@ def build_agent_services(
             tracing (logs a startup ``WARNING``).
         tools: Optional sequence of available native tools. Defaults to base tools.
         toolsets: Optional catalog of named :class:`Toolset` instances selectable via ``AgentConfig.toolsets``.
-        postconditions: Optional catalog of named postcondition verifiers.
+        postconditions: Optional catalog of named postcondition verifiers (sync/async callables or
+            :class:`~det_spine.domain.PostconditionSpec` instances).
         max_concurrent_runs: Global limit on concurrent runs across all built services. Creates a shared
             ``Semaphore`` if specified.
         semaphore: Explicit global semaphore to limit concurrency across all built services.
@@ -458,18 +465,19 @@ def build_agent_services(
         Built agent services, keyed by agent name.
 
     Raises:
-        ValueError: If concurrency, timeout, ``trace_writer`` (closed), ``agent_semaphores`` (unknown agent,
-            same instance as global ``semaphore``, or conflicting with ``AgentConfig.max_concurrent_runs``),
-            or factory arguments are invalid, tool or toolset names are duplicated, an agent's native tools
-            collide with toolset tools, ``postconditions`` contains a blank key, or an agent references an
-            unknown tool, toolset, or postcondition.
+        ValueError: If concurrency, timeout, ``trace_writer`` (closed), ``agent_semaphores`` (unknown agent, same
+            instance as global ``semaphore``, or conflicting with ``AgentConfig.max_concurrent_runs``), or factory
+            arguments are invalid, tool or toolset names are duplicated, an agent's native tools collide with toolset
+            tools, ``postconditions`` contains a blank key or a :class:`~det_spine.domain.PostconditionSpec` whose
+            ``name`` conflicts with its catalog key, or an agent references an unknown tool, toolset, or postcondition.
         TypeError: If ``trace_writer`` is not a :class:`TraceWriter` or ``None``, ``agent_semaphores`` is not a
             mapping of ``asyncio.Semaphore`` values, any selected tool is not a :class:`Tool` instance or its
-            ``fn`` is not an async callable, or any postcondition is not a synchronous callable. The
-            ``isinstance(..., Tool)`` and ``is_async_callable(tool.fn)`` checks run in ``ToolRegistry`` only for
-            tools and toolsets actually selected by at least one configured agent; unselected entries in ``tools``
-            and unselected ``Toolset`` objects in ``toolsets`` are checked only for catalog ``name`` uniqueness
-            (tool name uniqueness within each ``Toolset`` is enforced by ``Toolset.__post_init__``).
+            ``fn`` is not an async callable, or any postcondition is neither callable nor a
+            :class:`~det_spine.domain.PostconditionSpec`. The ``isinstance(..., Tool)`` and
+            ``is_async_callable(tool.fn)`` checks run in ``ToolRegistry`` only for tools and toolsets actually
+            selected by at least one configured agent; unselected entries in ``tools`` and unselected
+            ``Toolset`` objects in ``toolsets`` are checked only for catalog ``name`` uniqueness (tool name
+            uniqueness within each ``Toolset`` is enforced by ``Toolset.__post_init__``).
     """
     return _build_agent_services(
         configs,
@@ -496,7 +504,7 @@ def build_agent_services_from_yaml(
         trace_writer: TraceWriter | None,
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
-        postconditions: Mapping[str, Postcondition] | None = None,
+        postconditions: Mapping[str, PostconditionInput] | None = None,
         max_concurrent_runs: int,
         semaphore: None = None,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,
@@ -513,7 +521,7 @@ def build_agent_services_from_yaml(
         trace_writer: TraceWriter | None,
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
-        postconditions: Mapping[str, Postcondition] | None = None,
+        postconditions: Mapping[str, PostconditionInput] | None = None,
         max_concurrent_runs: None = None,
         semaphore: asyncio.Semaphore,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,
@@ -529,7 +537,7 @@ def build_agent_services_from_yaml(
         trace_writer: TraceWriter | None,
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
-        postconditions: Mapping[str, Postcondition] | None = None,
+        postconditions: Mapping[str, PostconditionInput] | None = None,
         max_concurrent_runs: int | None = None,
         semaphore: asyncio.Semaphore | None = None,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,

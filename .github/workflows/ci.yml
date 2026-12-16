@@ -6,8 +6,15 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    # Ночной прогон против свежих релизов pydantic-ai-slim и openai
+    # Nightly run against the latest releases of pydantic-ai-slim and openai
     - cron: "0 4 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint-and-typecheck:
@@ -16,9 +23,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - run: uv sync --frozen --group dev
-      - run: uv run ruff check .
-      - run: uv run mypy src
+      - run: uv run --frozen ruff check .
+      - run: uv run --frozen mypy src tests
+      - run: uv run --frozen --group dev --group examples mypy examples
 
   test:
     if: github.event_name != 'schedule'
@@ -30,8 +40,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - run: uv sync --frozen --group dev
-      - run: uv run pytest
+      - run: uv run --frozen pytest
+      - run: uv run --frozen --group dev --group examples pytest tests/contract/test_streaming.py -k fastapi
 
   package-smoke:
     if: github.event_name != 'schedule'
@@ -39,6 +52,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - run: uv build
       - run: uvx twine check --strict dist/*
       - run: |
@@ -54,6 +69,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - run: uv sync --frozen --group dev
       - run: uv pip install --upgrade "pydantic-ai-slim[openai]>=2.73.0,<3.0.0" "openai>=3.60.0,<4.0.0" "httpx2>=2.16.2,<3.0.0"
-      - run: uv run pytest tests/runtime/ tests/contract/
+      - run: uv run --no-sync pytest

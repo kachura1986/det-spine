@@ -124,12 +124,49 @@ def test_package_version_matches_pyproject_and_metadata() -> None:
     """det_spine.__version__ is exported in __all__ and matches pyproject.toml and installed package metadata."""
     assert '__version__' in det_spine.__all__
     assert isinstance(det_spine.__version__, str)
-    assert det_spine.__version__ == '0.9.2'
+    assert det_spine.__version__ == '0.10.0'
 
     pyproject_path = Path(__file__).resolve().parent.parent / 'pyproject.toml'
     pyproject = tomllib.loads(pyproject_path.read_text(encoding='utf-8'))
     assert det_spine.__version__ == pyproject['project']['version']
     assert det_spine.__version__ == importlib.metadata.version('det-spine')
+
+
+def test_public_exports_include_0_10_0_symbols_without_duplicates() -> None:
+    """det_spine.__all__ has no duplicates and exposes all 0.10.0 public symbols."""
+    assert len(det_spine.__all__) == len(set(det_spine.__all__))
+
+    expected_0_10_0_exports = {
+        # Streaming & events
+        'AgentEvent',
+        'AgentEventStream',
+        'DEFAULT_EVENT_QUEUE_SIZE',
+        'EventSink',
+        'FinalizingEvent',
+        'FinishedEvent',
+        'PostconditionCheckedEvent',
+        'RunStartedEvent',
+        'StepStartedEvent',
+        'StreamingAgentRunner',
+        'ToolFinishedEvent',
+        'ToolStartedEvent',
+        # Postconditions
+        'AsyncPostcondition',
+        'PostconditionFn',
+        'PostconditionInput',
+        'PostconditionSpec',
+        'evaluate_postcondition_async',
+        'validate_postcondition_input',
+        # Context limits & tool logging
+        'DEFAULT_MAX_ATTACHMENT_BYTES',
+        'TemporaryFailureLogLevel',
+        'snapshot_initial_messages_async',
+    }
+    missing = expected_0_10_0_exports - set(det_spine.__all__)
+    assert not missing, f'Missing 0.10.0 exports in det_spine.__all__: {sorted(missing)}'
+
+    for name in expected_0_10_0_exports:
+        assert hasattr(det_spine, name), f'det_spine.{name} could not be resolved'
 
 
 # ---------------------------------------------------------------------------

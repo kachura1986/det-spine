@@ -18,13 +18,19 @@ from ..domain import (
     AgentPolicy,
     AgentResult,
     Budget,
+    EventSink,
     Finalization,
+    FinishedEvent,
     RetrySettings,
+    RunStartedEvent,
     TariffRates,
     Task,
     TerminationReason,
+    ToolFinishedEvent,
+    emit_agent_event,
+    validate_initial_messages,
 )
-from ..tools import Tool, ToolRegistry, Toolset, ToolsetMode
+from ..tools import Tool, ToolErrorCode, ToolRegistry, Toolset, ToolsetMode
 from ..tracing import Trace
 from ._internal import (
     _TERMINATION_REASON_PRIORITY,
@@ -36,7 +42,7 @@ from .finalizer import finalize_after_max_steps
 from .history import adapt_initial_messages, messages_to_canonical_history, prepare_model_history
 from .instrumentation import InstrumentedModel, ensure_agent_configured, mark_agent_configured, task_instructions
 from .models import infer_provider
-from .output import log_internal_exception, validate_output
+from .output import elapsed_ms, log_internal_exception, validate_output
 from .toolset import build_registry_toolset
 
 logger = logging.getLogger(__name__)
@@ -158,7 +164,7 @@ def build_pydantic_runner(
 
 
 class PydanticAgentRunner:
-    """AgentRunner adapter over the PydanticAI execution runtime."""
+    """StreamingAgentRunner adapter over the PydanticAI execution runtime."""
 
     def __init__(
             self,
@@ -199,6 +205,11 @@ class PydanticAgentRunner:
         self._policy = policy
         self._llm_config = llm_config
         self._activatable_tools = frozenset(activatable_tools)
+
+    @property
+    def max_attachment_bytes(self) -> int | None:
+        """Cumulative attachment byte ceiling configured via ``context_limits``, or ``None`` if uncapped."""
+        return self._llm_config.context_limits.max_attachment_bytes
 
     def _resolve_base_model(self) -> Model:
         if self._agent.model is None:
@@ -252,6 +263,38 @@ class PydanticAgentRunner:
 
         return None
 
+    @staticmethod
+    async def _close_active_tool_calls(
+            deps: PydanticRunDeps,
+            *,
+            error_code: str,
+            retryable: bool,
+    ) -> None:
+        """Emit synthetic ``ToolFinishedEvent`` for any in-flight tool calls interrupted by a handled abort."""
+        if deps.event_sink is None:
+            return
+
+        async with deps.tools.lock:
+            pending = list(deps.tools.active_tool_calls.values())
+            deps.tools.active_tool_calls.clear()
+
+        for step, call_id, tool_name, t0 in pending:
+            await emit_agent_event(
+                deps.event_sink,
+                ToolFinishedEvent(
+                    run_id=deps.trace.run_id,
+                    agent_name=deps.trace.agent_name,
+                    step=step,
+                    tool_call_id=call_id,
+                    tool_name=tool_name,
+                    status='error',
+                    duration_ms=elapsed_ms(t0),
+                    error_code=error_code,
+                    retryable=retryable,
+                    truncated=False,
+                ),
+            )
+
     async def _maybe_finalize(
             self,
             *,
@@ -260,6 +303,11 @@ class PydanticAgentRunner:
             captured: Sequence[ModelMessage],
     ) -> tuple[str | None, Finalization]:
         """Run ``finalize_after_max_steps`` when enabled by policy, not fail-closed, and tool results exist."""
+        await self._close_active_tool_calls(
+            deps,
+            error_code=ToolErrorCode.TEMPORARY_FAILURE.value,
+            retryable=True,
+        )
         if self._policy.fail_closed_on_budget or not (
                 self._policy.finalize_on_max_steps and deps.tools.has_tool_results
         ):
@@ -272,142 +320,206 @@ class PydanticAgentRunner:
 
     async def run(self, task: Task, *, trace: Trace) -> AgentResult:
         """Execute ``task`` via PydanticAI while leaving ``trace`` closure to ``AgentService``."""
+        return await self._run_impl(task, trace=trace, event_sink=None)
+
+    async def run_streaming(
+            self,
+            task: Task,
+            *,
+            trace: Trace,
+            event_sink: EventSink,
+    ) -> AgentResult:
+        """Execute ``task`` via PydanticAI while pushing lifecycle events to ``event_sink``."""
+        if not callable(getattr(event_sink, 'on_event', None)):
+            raise TypeError(
+                f'event_sink must implement async on_event(event); got {type(event_sink).__name__}.'
+            )
+        return await self._run_impl(task, trace=trace, event_sink=event_sink)
+
+    async def _run_impl(
+            self,
+            task: Task,
+            *,
+            trace: Trace,
+            event_sink: EventSink | None,
+    ) -> AgentResult:
+        """Shared execution core for :meth:`run` and :meth:`run_streaming`."""
         budget = Budget(limits=task.budget_limits)
+        validate_initial_messages(
+            task.initial_messages,
+            snapshot=False,
+            max_attachment_bytes=self._llm_config.context_limits.max_attachment_bytes,
+        )
         user_prompt, message_history = adapt_initial_messages(task.initial_messages)
 
-        overflow_result = self._preflight_context(
-            task,
-            user_prompt,
-            message_history,
-            trace=trace,
-            budget=budget,
-        )
-        if overflow_result is not None:
-            return overflow_result
+        deps: PydanticRunDeps | None = None
+        if event_sink is not None:
+            await emit_agent_event(
+                event_sink,
+                RunStartedEvent(
+                    run_id=trace.run_id,
+                    agent_name=trace.agent_name,
+                ),
+            )
 
-        base_model = self._resolve_base_model()
-        llm_config = self._llm_config
-        if llm_config.provider is None:
-            inferred = infer_provider(base_model)
-            if inferred is not None:
-                llm_config = replace(llm_config, provider=inferred)
+        finished_emitted = False
+        try:
+            overflow_result = self._preflight_context(
+                task,
+                user_prompt,
+                message_history,
+                trace=trace,
+                budget=budget,
+            )
+            if overflow_result is not None:
+                if event_sink is not None:
+                    finished_emitted = True
+                    await emit_agent_event(
+                        event_sink,
+                        FinishedEvent(
+                            run_id=trace.run_id,
+                            agent_name=trace.agent_name,
+                            status='completed',
+                            result=overflow_result,
+                        ),
+                    )
+                return overflow_result
 
-        deps = PydanticRunDeps.create(
-            task=task,
-            trace=trace,
-            budget=budget,
-            policy=self._policy,
-            llm=llm_config,
-            activatable_tools=self._activatable_tools,
-        )
-        instrumented_model = InstrumentedModel(base_model, deps)
+            base_model = self._resolve_base_model()
+            llm_config = self._llm_config
+            if llm_config.provider is None:
+                inferred = infer_provider(base_model)
+                if inferred is not None:
+                    llm_config = replace(llm_config, provider=inferred)
 
-        # Defense-in-depth ceiling against Budget regressions: scaling by (max_retries + 1) leaves headroom
-        # if future pydantic-ai versions count internal wrapper retries separately, while total_tokens_limit=None
-        # preserves finalization_overrun and last-step answer preservation on token overrun
-        usage_limits = UsageLimits(
-            request_limit=task.budget_limits.max_steps * (llm_config.retry_settings.max_retries + 1) + 3,
-            total_tokens_limit=None,
-        )
-        tool_retries, output_retries = _compute_retry_limits(
-            task.budget_limits.max_steps,
-            self._policy.repeat_limit,
-        )
+            deps = PydanticRunDeps.create(
+                task=task,
+                trace=trace,
+                budget=budget,
+                policy=self._policy,
+                llm=llm_config,
+                activatable_tools=self._activatable_tools,
+                event_sink=event_sink,
+            )
+            instrumented_model = InstrumentedModel(base_model, deps)
 
-        reason: TerminationReason
-        answer: str | None = None
-        finalization = Finalization.NONE
-        answer_outside_captured = False
+            # Defense-in-depth ceiling against Budget regressions: scaling by (max_retries + 1) leaves headroom
+            # if future pydantic-ai versions count internal wrapper retries separately, while total_tokens_limit=None
+            # preserves finalization_overrun and last-step answer preservation on token overrun
+            usage_limits = UsageLimits(
+                request_limit=task.budget_limits.max_steps * (llm_config.retry_settings.max_retries + 1) + 3,
+                total_tokens_limit=None,
+            )
+            tool_retries, output_retries = _compute_retry_limits(
+                task.budget_limits.max_steps,
+                self._policy.repeat_limit,
+            )
 
-        with capture_run_messages() as captured:
-            try:
+            reason: TerminationReason
+            answer: str | None = None
+            finalization = Finalization.NONE
+            answer_outside_captured = False
+
+            with capture_run_messages() as captured:
                 try:
-                    async with asyncio.timeout(task.budget_limits.max_seconds):
-                        run_result = await self._agent.run(
-                            user_prompt,
-                            message_history=message_history,
+                    try:
+                        async with asyncio.timeout(task.budget_limits.max_seconds):
+                            run_result = await self._agent.run(
+                                user_prompt,
+                                message_history=message_history,
+                                deps=deps,
+                                model=instrumented_model,
+                                usage_limits=usage_limits,
+                                retries={'tools': tool_retries, 'output': output_retries},
+                            )
+                    except BaseExceptionGroup as group_exc:
+                        unwrapped = _extract_expected_from_group(group_exc)
+                        if unwrapped is not None:
+                            raise unwrapped from group_exc
+                        raise
+
+                    cleaned_output = strip_reasoning_tags(run_result.output)
+                    if task.postcondition is not None:
+                        answer = cleaned_output
+                        reason = TerminationReason.DONE
+                    else:
+                        answer = cleaned_output
+                        reason = TerminationReason.DONE_UNVERIFIED
+
+                except _PostconditionAbort as exc:
+                    reason = TerminationReason.POSTCONDITION_ERROR
+                    answer = exc.answer
+
+                except _TerminationAbort as exc:
+                    reason = exc.reason
+                    answer = exc.answer
+                    if reason is TerminationReason.BUDGET_STEPS:
+                        answer, finalization = await self._maybe_finalize(
+                            base_model=base_model,
                             deps=deps,
-                            model=instrumented_model,
-                            usage_limits=usage_limits,
-                            retries={'tools': tool_retries, 'output': output_retries},
+                            captured=captured,
                         )
-                except BaseExceptionGroup as group_exc:
-                    unwrapped = _extract_expected_from_group(group_exc)
-                    if unwrapped is not None:
-                        raise unwrapped from group_exc
-                    raise
-
-                cleaned_output = strip_reasoning_tags(run_result.output)
-                if task.postcondition is not None:
-                    answer = cleaned_output
-                    reason = TerminationReason.DONE
-                else:
-                    answer = cleaned_output
-                    reason = TerminationReason.DONE_UNVERIFIED
-
-            except _PostconditionAbort as exc:
-                reason = TerminationReason.POSTCONDITION_ERROR
-                answer = exc.answer
-
-            except _TerminationAbort as exc:
-                reason = exc.reason
-                answer = exc.answer
-                if reason is TerminationReason.BUDGET_STEPS:
-                    answer, finalization = await self._maybe_finalize(
-                        base_model=base_model,
-                        deps=deps,
-                        captured=captured,
+                    answer_outside_captured = (
+                            answer is not None and reason is not TerminationReason.POSTCONDITION_FAILED
                     )
-                answer_outside_captured = (
-                        answer is not None and reason is not TerminationReason.POSTCONDITION_FAILED
-                )
 
-            except UsageLimitExceeded:
-                exceeded = budget.exceeded_without_steps()
-                if exceeded is not None:
-                    reason = exceeded
-                    answer = None if self._policy.fail_closed_on_budget else deps.progress.last_text_candidate
-                else:
-                    reason = TerminationReason.BUDGET_STEPS
-                    answer, finalization = await self._maybe_finalize(
-                        base_model=base_model,
-                        deps=deps,
-                        captured=captured,
-                    )
-                    answer_outside_captured = answer is not None
+                except UsageLimitExceeded:
+                    exceeded = budget.exceeded_without_steps()
+                    if exceeded is not None:
+                        reason = exceeded
+                        answer = None if self._policy.fail_closed_on_budget else deps.progress.last_text_candidate
+                    else:
+                        reason = TerminationReason.BUDGET_STEPS
+                        answer, finalization = await self._maybe_finalize(
+                            base_model=base_model,
+                            deps=deps,
+                            captured=captured,
+                        )
+                        answer_outside_captured = answer is not None
 
-            except TimeoutError as exc:
-                log_internal_exception('PydanticAI run timed out.', exc, step=budget.steps)
-                if budget.remaining_seconds() <= 0:
-                    trace.error(
-                        step=budget.steps,
-                        kind='budget_time',
-                        message=type(exc).__name__,
-                        latency_ms=0,
-                        budget=budget,
-                    )
-                    reason = TerminationReason.BUDGET_TIME
-                else:
-                    trace.error(
-                        step=budget.steps,
-                        kind='llm_timeout',
-                        message=type(exc).__name__,
-                        latency_ms=0,
-                        budget=budget,
-                    )
-                    reason = TerminationReason.LLM_TIMEOUT
+                except TimeoutError as exc:
+                    log_internal_exception('PydanticAI run timed out.', exc, step=budget.steps)
+                    if budget.remaining_seconds() <= 0:
+                        trace.error(
+                            step=budget.steps,
+                            kind='budget_time',
+                            message=type(exc).__name__,
+                            latency_ms=0,
+                            budget=budget,
+                        )
+                        reason = TerminationReason.BUDGET_TIME
+                    else:
+                        trace.error(
+                            step=budget.steps,
+                            kind='llm_timeout',
+                            message=type(exc).__name__,
+                            latency_ms=0,
+                            budget=budget,
+                        )
+                        reason = TerminationReason.LLM_TIMEOUT
 
-            except UnexpectedModelBehavior as exc:
-                log_internal_exception('Unexpected model behavior.', exc, step=budget.steps)
-                if not budget.can_start_step():
-                    reason = TerminationReason.BUDGET_STEPS
-                    answer, finalization = await self._maybe_finalize(
-                        base_model=base_model,
-                        deps=deps,
-                        captured=captured,
-                    )
-                    answer_outside_captured = answer is not None
-                else:
+                except UnexpectedModelBehavior as exc:
+                    log_internal_exception('Unexpected model behavior.', exc, step=budget.steps)
+                    if not budget.can_start_step():
+                        reason = TerminationReason.BUDGET_STEPS
+                        answer, finalization = await self._maybe_finalize(
+                            base_model=base_model,
+                            deps=deps,
+                            captured=captured,
+                        )
+                        answer_outside_captured = answer is not None
+                    else:
+                        trace.error(
+                            step=budget.steps,
+                            kind='llm_error',
+                            message=type(exc).__name__,
+                            latency_ms=0,
+                            budget=budget,
+                        )
+                        reason = TerminationReason.NO_PROGRESS
+
+                except (ModelHTTPError, AgentRunError) as exc:
+                    log_internal_exception('PydanticAI execution error.', exc, step=budget.steps)
                     trace.error(
                         step=budget.steps,
                         kind='llm_error',
@@ -415,32 +527,69 @@ class PydanticAgentRunner:
                         latency_ms=0,
                         budget=budget,
                     )
-                    reason = TerminationReason.NO_PROGRESS
+                    reason = TerminationReason.LLM_ERROR
 
-            except (ModelHTTPError, AgentRunError) as exc:
-                log_internal_exception('PydanticAI execution error.', exc, step=budget.steps)
-                trace.error(
-                    step=budget.steps,
-                    kind='llm_error',
-                    message=type(exc).__name__,
-                    latency_ms=0,
-                    budget=budget,
+            await self._close_active_tool_calls(
+                deps,
+                error_code=ToolErrorCode.TEMPORARY_FAILURE.value,
+                retryable=True,
+            )
+
+            canonical_final = messages_to_canonical_history(captured)
+            history_len = len(canonical_final) if canonical_final else len(task.initial_messages)
+            if answer_outside_captured:
+                history_len += 1
+
+            result = self._finish(
+                trace=trace,
+                budget=budget,
+                reason=reason,
+                answer=answer,
+                history_len=history_len,
+                finalization=finalization,
+            )
+            if event_sink is not None:
+                finished_emitted = True
+                await emit_agent_event(
+                    event_sink,
+                    FinishedEvent(
+                        run_id=trace.run_id,
+                        agent_name=trace.agent_name,
+                        status='completed',
+                        result=result,
+                    ),
                 )
-                reason = TerminationReason.LLM_ERROR
-
-        canonical_final = messages_to_canonical_history(captured)
-        history_len = len(canonical_final) if canonical_final else len(task.initial_messages)
-        if answer_outside_captured:
-            history_len += 1
-
-        return self._finish(
-            trace=trace,
-            budget=budget,
-            reason=reason,
-            answer=answer,
-            history_len=history_len,
-            finalization=finalization,
-        )
+            return result
+        except asyncio.CancelledError:
+            if event_sink is not None and not finished_emitted:
+                await emit_agent_event(
+                    event_sink,
+                    FinishedEvent(
+                        run_id=trace.run_id,
+                        agent_name=trace.agent_name,
+                        status='cancelled',
+                    ),
+                )
+            raise
+        except Exception as exc:
+            if deps is not None:
+                await self._close_active_tool_calls(
+                    deps,
+                    error_code=ToolErrorCode.EXECUTION_FAILED.value,
+                    retryable=False,
+                )
+            if event_sink is not None and not finished_emitted:
+                await emit_agent_event(
+                    event_sink,
+                    FinishedEvent(
+                        run_id=trace.run_id,
+                        agent_name=trace.agent_name,
+                        status='failed',
+                        result=None,
+                        error_code=type(exc).__name__,
+                    ),
+                )
+            raise
 
     @staticmethod
     def _finish(

@@ -3,7 +3,7 @@ import math
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel
 
@@ -11,6 +11,8 @@ from .._utils import is_non_empty_str, truncate_text, validate_positive_finite_n
 
 _MAX_ERROR_MESSAGE_CHARS: Final[int] = 2_000
 _MAX_ERROR_HINT_CHARS: Final[int] = 200
+
+type TemporaryFailureLogLevel = Literal['warning', 'info', 'debug']
 
 
 class ToolErrorCode(StrEnum):
@@ -31,9 +33,11 @@ class ToolError:
     and records only ``error_hash`` / ``error_chars`` (computed after the 2,000-character truncation in
     ``__post_init__``) to preserve PII-minimized tracing (no raw PII). Returning ``ToolErrorCode.UNKNOWN_TOOL`` from
     a tool is forbidden (converted to an internal ``EXECUTION_FAILED`` error). Returning
-    ``ToolErrorCode.TEMPORARY_FAILURE`` or ``ToolErrorCode.EXECUTION_FAILED`` logs a ``WARNING`` on every call
-    without ``exc_info`` — a deliberate operational trade-off to keep flapping upstreams visible in standard logs
-    without ``ERROR`` tracebacks — while other codes (``DOMAIN_REFUSED``, ``VALIDATION``) log at ``DEBUG``.
+    ``ToolErrorCode.EXECUTION_FAILED`` logs a ``WARNING`` on every call without ``exc_info``, while
+    ``ToolErrorCode.TEMPORARY_FAILURE`` logs at ``temporary_failure_log_level`` (default ``'warning'``,
+    configurable via :class:`~det_spine.config.ToolSettings` / :class:`ToolRegistry`) without ``exc_info`` — a
+    deliberate operational trade-off to keep flapping upstreams visible in standard logs without ``ERROR``
+    tracebacks — and other codes (``DOMAIN_REFUSED``, ``VALIDATION``) log at ``DEBUG``.
     """
 
     error_code: ToolErrorCode
@@ -104,7 +108,8 @@ class ToolDomainError(Exception):
     CONTRACT: handled by :meth:`ToolRegistry.invoke` via ``domain_refusal_result()`` as a structured
     ``ToolResult(status=ToolStatus.ERROR)`` with ``ToolError.is_user_message=True`` — logged at ``DEBUG`` by
     default (``DOMAIN_REFUSED``, as well as ``VALIDATION``), at ``WARNING`` on every call when ``error_code`` is
-    overridden to ``EXECUTION_FAILED`` or ``TEMPORARY_FAILURE``, and never via ``logger.error`` with a traceback.
+    overridden to ``EXECUTION_FAILED``, at ``temporary_failure_log_level`` (default ``'warning'``) when
+    overridden to ``TEMPORARY_FAILURE``, and never via ``logger.error`` with a traceback.
     Hashed as ``error_hash`` / ``error_chars`` in JSONL ``Trace.tool()`` records to preserve PII-minimized tracing
     (no raw PII), cached in ``failed_actions`` when ``retryable=False`` (``ToolFailed``), and surfaced via
     ``ModelRetry`` when ``retryable=True``. ``ToolErrorCode.UNKNOWN_TOOL`` is forbidden because it triggers

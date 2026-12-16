@@ -16,6 +16,7 @@ from .._utils import (
 )
 from .context import ToolContext
 from .errors import (
+    _resolve_temporary_failure_log_level,
     domain_refusal_result,
     handle_execution_exception,
     unknown_tool_result,
@@ -23,6 +24,7 @@ from .errors import (
     validation_hint,
 )
 from .tool import (
+    TemporaryFailureLogLevel,
     Tool,
     ToolDomainError,
     ToolError,
@@ -57,6 +59,8 @@ class ToolRegistry:
             tools: Iterable[Tool],
             default_timeout_seconds: float | None = None,
             max_output_chars: int | None = None,
+            *,
+            temporary_failure_log_level: TemporaryFailureLogLevel = 'warning',
     ) -> None:
         """
         Initialize the registry with the given tools.
@@ -74,10 +78,13 @@ class ToolRegistry:
                 Required when ``tools`` is non-empty.
             max_output_chars: Fallback output character budget applied to tools that do not define
                 ``max_output_chars``. Required when ``tools`` is non-empty.
+            temporary_failure_log_level: Standard logging level applied when a tool returns :class:`ToolError`
+                or raises/returns :class:`ToolDomainError` with :attr:`ToolErrorCode.TEMPORARY_FAILURE`.
 
         Raises:
             ValueError: If ``default_timeout_seconds`` is not a positive finite number, ``max_output_chars`` is not
-                a positive int, a required fallback limit is ``None`` for a non-empty registry, or tool names repeat.
+                a positive int, ``temporary_failure_log_level`` is not ``'warning'``, ``'info'``, or ``'debug'``,
+                a required fallback limit is ``None`` for a non-empty registry, or tool names repeat.
             TypeError: If any item in ``tools`` is not a :class:`Tool` instance or any tool's ``fn``
                 is not an async callable.
         """
@@ -85,9 +92,11 @@ class ToolRegistry:
             validate_positive_finite_number(default_timeout_seconds, label="default_timeout_seconds")
         if max_output_chars is not None:
             validate_positive_int(max_output_chars, label="max_output_chars")
+        _resolve_temporary_failure_log_level(temporary_failure_log_level)
 
         self._default_timeout_seconds = default_timeout_seconds
         self._max_output_chars = max_output_chars
+        self._temporary_failure_log_level: TemporaryFailureLogLevel = temporary_failure_log_level
         self._tools: dict[str, Tool] = {}
 
         for tool in tools:
@@ -231,7 +240,14 @@ class ToolRegistry:
         try:
             out = tool.fn(context, **args) if tool.takes_context else tool.fn(**args)
         except Exception as exc:  # noqa: BLE001
-            return _with_keys(handle_execution_exception(name, exc), safe_keys)
+            return _with_keys(
+                handle_execution_exception(
+                    name,
+                    exc,
+                    temporary_failure_log_level=self._temporary_failure_log_level,
+                ),
+                safe_keys,
+            )
 
         # Registry guarantees fn is async (see __init__). This is an invariant check, not a fallback
         if not inspect.isawaitable(out):
@@ -248,10 +264,24 @@ class ToolRegistry:
         try:
             out = await asyncio.wait_for(out, timeout=effective)
         except Exception as exc:  # noqa: BLE001
-            return _with_keys(handle_execution_exception(name, exc), safe_keys)
+            return _with_keys(
+                handle_execution_exception(
+                    name,
+                    exc,
+                    temporary_failure_log_level=self._temporary_failure_log_level,
+                ),
+                safe_keys,
+            )
 
         if isinstance(out, ToolDomainError):
-            return _with_keys(domain_refusal_result(name, out), safe_keys)
+            return _with_keys(
+                domain_refusal_result(
+                    name,
+                    out,
+                    temporary_failure_log_level=self._temporary_failure_log_level,
+                ),
+                safe_keys,
+            )
 
         if isinstance(out, ToolError):
             if out.error_code is ToolErrorCode.UNKNOWN_TOOL:
@@ -259,10 +289,18 @@ class ToolRegistry:
                     handle_execution_exception(
                         name,
                         ValueError('Tool cannot return ToolErrorCode.UNKNOWN_TOOL.'),
+                        temporary_failure_log_level=self._temporary_failure_log_level,
                     ),
                     safe_keys,
                 )
-            return _with_keys(domain_refusal_result(name, out), safe_keys)
+            return _with_keys(
+                domain_refusal_result(
+                    name,
+                    out,
+                    temporary_failure_log_level=self._temporary_failure_log_level,
+                ),
+                safe_keys,
+            )
 
         activated_tools: tuple[str, ...] = ()
         if isinstance(out, ToolOutput):

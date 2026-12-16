@@ -1,6 +1,7 @@
 """Unit tests for tools/errors.py and ToolError / ToolDomainError / ToolResult invariants in tools/tool.py."""
 import logging
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -17,6 +18,7 @@ from det_spine.tools.errors import (
 )
 from det_spine.tools.tool import (
     _MAX_ERROR_MESSAGE_CHARS,
+    TemporaryFailureLogLevel,
     ToolDomainError,
     ToolError,
     ToolErrorCode,
@@ -332,6 +334,138 @@ def test_domain_refusal_result_logs_warning_for_execution_and_temporary_failures
     assert warning_records[0].error_code == error_code.value
     assert warning_records[0].retryable is retryable
     assert warning_records[0].exc_info is None
+
+
+@pytest.mark.parametrize(
+    ('level_name', 'expected_levelno'),
+    [
+        ('warning', logging.WARNING),
+        ('info', logging.INFO),
+        ('debug', logging.DEBUG),
+    ],
+    ids=['warning', 'info', 'debug'],
+)
+@pytest.mark.parametrize(
+    'path',
+    ['domain_refusal_tool_error', 'domain_refusal_domain_error', 'handle_exception_domain_error'],
+)
+def test_temporary_failure_log_level_controls_controlled_temporary_failure_logging(
+        caplog,
+        level_name: TemporaryFailureLogLevel,
+        expected_levelno: int,
+        path: str,
+):
+    """temporary_failure_log_level sets the logging level for controlled TEMPORARY_FAILURE without exc_info."""
+    with bind_run_id('run-temp-lvl-1'):
+        with caplog.at_level(logging.DEBUG, logger='det_spine.tools.errors'):
+            if path == 'domain_refusal_tool_error':
+                res = domain_refusal_result(
+                    'sync_orders',
+                    ToolError(ToolErrorCode.TEMPORARY_FAILURE, 'upstream flap', retryable=True),
+                    temporary_failure_log_level=level_name,
+                )
+            elif path == 'domain_refusal_domain_error':
+                res = domain_refusal_result(
+                    'sync_orders',
+                    ToolDomainError(
+                        'upstream flap',
+                        error_code=ToolErrorCode.TEMPORARY_FAILURE,
+                        retryable=True,
+                    ),
+                    temporary_failure_log_level=level_name,
+                )
+            else:
+                res = handle_execution_exception(
+                    'sync_orders',
+                    ToolDomainError(
+                        'upstream flap',
+                        error_code=ToolErrorCode.TEMPORARY_FAILURE,
+                        retryable=True,
+                    ),
+                    temporary_failure_log_level=level_name,
+                )
+
+    assert res.status is ToolStatus.ERROR
+    assert res.error is not None
+    assert res.error.error_code is ToolErrorCode.TEMPORARY_FAILURE
+    assert res.error.is_user_message is True
+    assert res.retryable is True
+
+    assert len(caplog.records) == 1
+    rec = caplog.records[0]
+    assert rec.levelno == expected_levelno
+    assert rec.exc_info is None
+    assert rec.run_id == 'run-temp-lvl-1'
+    assert rec.tool == 'sync_orders'
+    assert rec.error_code == ToolErrorCode.TEMPORARY_FAILURE.value
+    assert rec.retryable is True
+
+
+def test_temporary_failure_log_level_does_not_affect_other_codes_or_uncaught_exceptions(caplog):
+    """Configuring temporary_failure_log_level='debug' keeps EXECUTION_FAILED at WARNING, DOMAIN_REFUSED/VALIDATION at DEBUG, and uncaught temporary exceptions at ERROR with exc_info."""
+    uncaught_exceptions = [
+        TimeoutError('socket timeout'),
+        ConnectionError('connection reset'),
+        _StatusError(status_code=429),
+        _StatusError(status_code=503),
+    ]
+
+    with bind_run_id('run-scope-1'):
+        with caplog.at_level(logging.DEBUG, logger='det_spine.tools.errors'):
+            domain_refusal_result(
+                'sync_orders',
+                ToolError(ToolErrorCode.EXECUTION_FAILED, 'hard fail', retryable=False),
+                temporary_failure_log_level='debug',
+            )
+            domain_refusal_result(
+                'sync_orders',
+                ToolDomainError('domain refused'),
+                temporary_failure_log_level='debug',
+            )
+            domain_refusal_result(
+                'sync_orders',
+                ToolError(ToolErrorCode.VALIDATION, 'bad input', retryable=True),
+                temporary_failure_log_level='debug',
+            )
+            for exc in uncaught_exceptions:
+                res = handle_execution_exception(
+                    'sync_orders',
+                    exc,
+                    temporary_failure_log_level='debug',
+                )
+                assert res.error is not None
+                assert res.error.error_code is ToolErrorCode.TEMPORARY_FAILURE
+
+    assert len(caplog.records) == 3 + len(uncaught_exceptions)
+    assert caplog.records[0].levelno == logging.WARNING
+    assert caplog.records[0].exc_info is None
+    assert caplog.records[1].levelno == logging.DEBUG
+    assert caplog.records[1].exc_info is None
+    assert caplog.records[2].levelno == logging.DEBUG
+    assert caplog.records[2].exc_info is None
+
+    for rec in caplog.records[3:]:
+        assert rec.levelno == logging.ERROR
+        assert rec.exc_info is not None
+        assert rec.error_code == ToolErrorCode.TEMPORARY_FAILURE.value
+
+
+@pytest.mark.parametrize('bad_level', ['error', 'WARNING', '', None, 10])
+def test_invalid_temporary_failure_log_level_fails_fast(bad_level: Any):
+    """domain_refusal_result and handle_execution_exception reject invalid temporary_failure_log_level values."""
+    with pytest.raises(ValueError, match='temporary_failure_log_level'):
+        domain_refusal_result(
+            'sync_orders',
+            ToolError(ToolErrorCode.TEMPORARY_FAILURE, 'flap', retryable=True),
+            temporary_failure_log_level=bad_level,
+        )
+
+    with pytest.raises(ValueError, match='temporary_failure_log_level'):
+        handle_execution_exception(
+            'sync_orders',
+            TimeoutError('timeout'),
+            temporary_failure_log_level=bad_level,
+        )
 
 
 def test_handle_execution_exception_http_429_extracts_retry_after_and_4xx_fails_permanently():

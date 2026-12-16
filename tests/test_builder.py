@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from _testing import (
+    EchoArgs,
     agent_dict,
     assert_free_slots,
     async_verifier,
@@ -21,7 +22,18 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
-from det_spine import AgentQueueTimeoutError, Finalization, ModelSettings, TerminationReason, Toolset, TraceWriter
+import det_spine.builder as builder_mod
+from det_spine import (
+    AgentQueueTimeoutError,
+    Finalization,
+    ModelSettings,
+    TerminationReason,
+    Tool,
+    ToolError,
+    ToolErrorCode,
+    Toolset,
+    TraceWriter,
+)
 from det_spine.builder import (
     build_agent_services,
     build_agent_services_from_yaml,
@@ -29,6 +41,7 @@ from det_spine.builder import (
     select_tools,
     select_toolsets,
 )
+from det_spine.domain import PostconditionSpec
 from det_spine.tools import create_base_tools
 
 
@@ -457,9 +470,14 @@ async def test_builder_select_toolsets_duplicates_collisions_and_yaml_e2e(tmp_pa
 # ---------------------------------------------------------------------------
 
 def test_select_postcondition_none_and_resolution() -> None:
-    """requested_postcondition=None returns None; a known rule name resolves by identity."""
+    """requested_postcondition=None returns None; sync, async, and PostconditionSpec rules resolve by identity."""
     rule = lambda answer: (bool(answer), 'ok')  # noqa: E731
-    available = {'valid_json': rule}
+    spec = PostconditionSpec(fn=async_verifier, name='async_spec', timeout_seconds=1.0)
+    available = {
+        'valid_json': rule,
+        'async_raw': async_verifier,
+        'async_spec': spec,
+    }
 
     assert select_postcondition(
         agent_name='default_agent',
@@ -472,6 +490,18 @@ def test_select_postcondition_none_and_resolution() -> None:
         requested_postcondition='valid_json',
         available=available,
     ) is rule
+
+    assert select_postcondition(
+        agent_name='default_agent',
+        requested_postcondition='async_raw',
+        available=available,
+    ) is async_verifier
+
+    assert select_postcondition(
+        agent_name='default_agent',
+        requested_postcondition='async_spec',
+        available=available,
+    ) is spec
 
 
 def test_select_postcondition_unknown_error_details_and_source() -> None:
@@ -510,12 +540,14 @@ def test_select_postcondition_unknown_error_details_and_source() -> None:
 async def test_build_agent_services_from_yaml_wires_and_traces_postconditions(
         tmp_path: Path, trace_writer,
 ) -> None:
-    """YAML postcondition names wire against the catalog (allowing rule reuse and ignoring unused rules) and reach JSONL trace records."""
+    """YAML postcondition names wire sync, async, and PostconditionSpec rules against the catalog and reach JSONL trace records."""
     yaml_path = write_agents_yaml(
         tmp_path,
         agents={
             'verified_agent': agent_dict(postcondition='must_be_ok'),
             'verified_reuse_agent': agent_dict(postcondition='must_be_ok'),
+            'async_agent': agent_dict(postcondition='async_rule'),
+            'spec_agent': agent_dict(postcondition='spec_rule'),
             'exploding_agent': agent_dict(postcondition='broken_rule'),
             'plain_agent': agent_dict(),
         },
@@ -524,10 +556,17 @@ async def test_build_agent_services_from_yaml_wires_and_traces_postconditions(
     models = {
         'verified': make_text_model('bad', 'ok'),
         'verified_reuse': make_text_model('ok'),
+        'async': make_text_model('ok'),
+        'spec': make_text_model('ok'),
         'exploding': make_text_model('candidate'),
         'plain': make_text_model('ok'),
     }
-    order = iter(['verified', 'verified_reuse', 'exploding', 'plain'])
+    order = iter(['verified', 'verified_reuse', 'async', 'spec', 'exploding', 'plain'])
+
+    async def _async_ok(answer: str) -> tuple[bool, str]:
+        return answer == 'ok', 'ok'
+
+    spec_rule = PostconditionSpec(fn=_async_ok, name='spec_rule', timeout_seconds=2.0)
 
     services = build_agent_services_from_yaml(
         yaml_path,
@@ -536,21 +575,30 @@ async def test_build_agent_services_from_yaml_wires_and_traces_postconditions(
         tools=[],
         postconditions={
             'must_be_ok': lambda answer: (answer == 'ok', 'SECRET-RULE-NOTE'),
+            'async_rule': _async_ok,
+            'spec_rule': spec_rule,
             'broken_rule': lambda _answer: (_ for _ in ()).throw(RuntimeError('SECRET-RULE-EXC')),
             'unused_rule': lambda _answer: (True, 'unused'),
         },
         max_concurrent_runs=1,
     )
 
+    assert services['async_agent']._postcondition is _async_ok
+    assert services['spec_agent']._postcondition is spec_rule
+
     msg = [user_msg('hi')]
     r_verified = await services['verified_agent'].run(msg)
     r_verified_reuse = await services['verified_reuse_agent'].run(msg)
+    r_async = await services['async_agent'].run(msg)
+    r_spec = await services['spec_agent'].run(msg)
     r_exploding = await services['exploding_agent'].run(msg)
     r_plain = await services['plain_agent'].run(msg)
     assert trace_writer.flush()
 
     assert r_verified.reason == TerminationReason.DONE
     assert r_verified_reuse.reason == TerminationReason.DONE
+    assert r_async.reason == TerminationReason.DONE
+    assert r_spec.reason == TerminationReason.DONE
     assert r_exploding.reason == TerminationReason.POSTCONDITION_ERROR
     assert r_plain.reason == TerminationReason.DONE_UNVERIFIED
 
@@ -561,6 +609,20 @@ async def test_build_agent_services_from_yaml_wires_and_traces_postconditions(
         ('postcondition_failed', 'must_be_ok', 1, 0),
         ('postcondition_passed', 'must_be_ok', 2, 1),
     ]
+
+    async_pc = [
+        json.loads(line)
+        for line in Path(r_async.trace_path).read_text(encoding='utf-8').splitlines()
+        if '"t": "postcondition"' in line
+    ]
+    assert [(r['kind'], r['rule']) for r in async_pc] == [('postcondition_passed', 'async_rule')]
+
+    spec_pc = [
+        json.loads(line)
+        for line in Path(r_spec.trace_path).read_text(encoding='utf-8').splitlines()
+        if '"t": "postcondition"' in line
+    ]
+    assert [(r['kind'], r['rule']) for r in spec_pc] == [('postcondition_passed', 'spec_rule')]
 
     exploding_raw = Path(r_exploding.trace_path).read_text(encoding='utf-8')
     assert 'SECRET-RULE-EXC' not in exploding_raw
@@ -617,16 +679,28 @@ def test_build_agent_services_unknown_postcondition_fails_fast(tmp_path: Path) -
 
 @pytest.mark.parametrize(
     'bad_verifier',
-    ['not-callable', 123, async_verifier],
-    ids=['str', 'int', 'async_fn'],
+    ['not-callable', 123],
+    ids=['str', 'int'],
 )
 def test_build_agent_services_rejects_invalid_postcondition_in_catalog(bad_verifier) -> None:
-    """Invalid or async postconditions in the catalog fail fast with TypeError even when unused by any agent."""
+    """Non-callable postconditions in the catalog fail fast with TypeError even when unused by any agent."""
     with pytest.raises(TypeError, match="postcondition 'unused_bad'"):
         build_agent_services(
             {'default_agent': make_agent_config(postcondition=None)},
             **_base_builder_kwargs(),
             postconditions={'unused_bad': bad_verifier},  # type: ignore[dict-item]
+            max_concurrent_runs=1,
+        )
+
+
+def test_build_agent_services_rejects_postcondition_spec_name_conflict_in_catalog() -> None:
+    """A PostconditionSpec whose name differs from its catalog key fails fast with ValueError even when unused."""
+    conflicting = PostconditionSpec(fn=async_verifier, name='internal_name')
+    with pytest.raises(ValueError, match="conflicts with external name 'catalog_key'"):
+        build_agent_services(
+            {'default_agent': make_agent_config(postcondition=None)},
+            **_base_builder_kwargs(),
+            postconditions={'catalog_key': conflicting},
             max_concurrent_runs=1,
         )
 
@@ -773,6 +847,90 @@ async def test_build_agent_services_without_tools_omits_tool_defaults(tmp_path: 
     assert direct_result.reason == TerminationReason.DONE_UNVERIFIED
     assert direct_result.answer == 'direct-ok'
     assert direct_seen_tools == [[]]
+
+
+async def test_build_agent_services_wires_temporary_failure_log_level_e2e(
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """YAML tool_defaults.temporary_failure_log_level flows into ToolRegistry, defaulting to 'warning' when tool_defaults is None."""
+    seen_levels: list[str] = []
+    real_registry_cls = builder_mod.ToolRegistry
+
+    def _spy_registry(*args, **kwargs):
+        seen_levels.append(kwargs.get('temporary_failure_log_level'))
+        return real_registry_cls(*args, **kwargs)
+
+    monkeypatch.setattr(builder_mod, 'ToolRegistry', _spy_registry)
+
+    async def _flapping_fn(value: str = 'ok'):
+        del value
+        return ToolError(ToolErrorCode.TEMPORARY_FAILURE, 'upstream flap', retryable=True)
+
+    flapping_tool = Tool(name='flapping', description='Returns temporary failure', fn=_flapping_fn, args_model=EchoArgs)
+
+    yaml_path = write_agents_yaml(
+        tmp_path,
+        filename='temp_log_level_wiring.yaml',
+        agents={
+            'debug_agent': agent_dict(
+                tools=['flapping'],
+                tool_defaults={'temporary_failure_log_level': 'debug'},
+            ),
+            'default_agent': agent_dict(tools=['flapping']),
+            'toolless_agent': agent_dict(tools=[]),
+        },
+    )
+
+    def _make_one_tool_call_model() -> FunctionModel:
+        called = False
+
+        def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal called
+            del messages, info
+            if not called:
+                called = True
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name='flapping', args={'value': 'x'}, tool_call_id='c1')],
+                    usage=RequestUsage(input_tokens=10, output_tokens=5),
+                )
+            return ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=RequestUsage(input_tokens=10, output_tokens=5),
+            )
+
+        return FunctionModel(_handler, model_name='fake')
+
+    models = iter([
+        _make_one_tool_call_model(),
+        _make_one_tool_call_model(),
+        make_text_model('toolless-ok'),
+    ])
+    services = build_agent_services_from_yaml(
+        yaml_path,
+        model_factory=lambda _m: next(models),
+        trace_writer=None,
+        tools=[flapping_tool],
+        max_concurrent_runs=1,
+    )
+
+    assert seen_levels == ['debug', 'warning', 'warning']
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger='det_spine.tools.errors'):
+        res_debug = await services['debug_agent'].run([user_msg('hi')])
+    assert res_debug.reason is TerminationReason.DONE_UNVERIFIED
+    assert [r.levelno for r in caplog.records] == [logging.DEBUG]
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger='det_spine.tools.errors'):
+        res_default = await services['default_agent'].run([user_msg('hi')])
+    assert res_default.reason is TerminationReason.DONE_UNVERIFIED
+    assert [r.levelno for r in caplog.records] == [logging.WARNING]
+
+    res_toolless = await services['toolless_agent'].run([user_msg('hi')])
+    assert res_toolless.answer == 'toolless-ok'
 
 
 # ---------------------------------------------------------------------------

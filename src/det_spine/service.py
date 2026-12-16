@@ -2,24 +2,34 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Any, Literal, Protocol
+from dataclasses import dataclass
+from types import TracebackType
+from typing import Any, Final, Literal, Protocol, Self
 
 from ._context import bind_run_id
-from ._utils import is_non_empty_str
+from ._utils import is_non_empty_str, validate_positive_int
 from .domain import (
+    AgentEvent,
     AgentResult,
     BudgetLimits,
-    Postcondition,
+    EventSink,
+    FinishedEvent,
+    PostconditionInput,
+    RunStartedEvent,
     Task,
+    emit_agent_event,
     resolve_postcondition_name,
-    validate_initial_messages,
-    validate_postcondition,
+    snapshot_initial_messages_async,
+    validate_postcondition_input,
 )
+from .domain.task import StagedMessagesSnapshot, stage_initial_messages
 from .domain.types import UNSET, MessageContent, Unset
-from .runner import AgentRunner
+from .runner import AgentRunner, StreamingAgentRunner
 from .tracing import Trace, TraceWriter
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_EVENT_QUEUE_SIZE: Final[int] = 64
 
 
 class AgentQueueTimeoutError(TimeoutError):
@@ -43,6 +53,165 @@ class Message(Protocol):
     def content(self) -> MessageContent: ...
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedRunInputs:
+    """Validated and snapshotted run inputs prepared before acquiring concurrency slots."""
+
+    history: list[dict[str, Any]] | None
+    staged_history: StagedMessagesSnapshot | None
+    postcondition: PostconditionInput | None
+    postcondition_name: str | None
+    postcondition_disabled_for_run: bool
+    metadata: dict[str, Any]
+
+
+class _StreamEnd:
+    """Internal queue sentinel signaling completion of the background stream producer."""
+
+
+_STREAM_END: Final[_StreamEnd] = _StreamEnd()
+
+
+class _QueueEventSink:
+    """Internal :class:`EventSink` pushing lifecycle events onto a bounded queue until closed."""
+
+    __slots__ = ('_queue', '_closed')
+
+    def __init__(self, queue: asyncio.Queue[AgentEvent | _StreamEnd]) -> None:
+        self._queue = queue
+        self._closed = False
+
+    def close(self) -> None:
+        """Stop accepting further events so a cancelling producer never blocks on a full queue."""
+        self._closed = True
+
+    async def on_event(self, event: AgentEvent) -> None:
+        if self._closed:
+            return
+        await self._queue.put(event)
+
+
+class AgentEventStream(AsyncIterator[AgentEvent]):
+    """
+    Bounded async lifecycle event stream for a single agent run.
+
+    CONTRACT:
+    - Starts the background producer ``asyncio.Task`` lazily on the first :meth:`__anext__` call, so
+      closing before iteration never acquires concurrency slots or creates a ``Trace``.
+    - Uses ``asyncio.Queue(maxsize=max_queue_size)`` to apply backpressure to the producer without
+      dropping the terminal :class:`~det_spine.domain.FinishedEvent` on normal completion.
+    - Calling :meth:`aclose` or exiting ``async with`` immediately cancels the producer task and awaits
+      full cleanup (releasing both semaphores, ``Trace``, and ``ContextVar`` without attempting to deliver
+      ``FinishedEvent`` to an already-closed consumer).
+    - Supports both ``async with service.stream(...) as stream:`` and
+      ``async with contextlib.aclosing(service.stream(...)) as stream:``.
+    """
+
+    def __init__(
+            self,
+            *,
+            service: 'AgentService',
+            prepared: _PreparedRunInputs,
+            max_queue_size: int,
+    ) -> None:
+        validate_positive_int(max_queue_size, label='max_queue_size')
+        self._service = service
+        self._prepared = prepared
+        self._queue: asyncio.Queue[AgentEvent | _StreamEnd] = asyncio.Queue(maxsize=max_queue_size)
+        self._sink = _QueueEventSink(self._queue)
+        self._task: asyncio.Task[None] | None = None
+        self._result: AgentResult | None = None
+        self._error: Exception | None = None
+        self._closed: bool = False
+
+    @property
+    def result(self) -> AgentResult | None:
+        """Return the final :class:`AgentResult` once the run completes, or ``None`` otherwise."""
+        return self._result
+
+    @property
+    def closed(self) -> bool:
+        """Return True once the stream has completed or been closed via :meth:`aclose`."""
+        return self._closed
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def _producer(self) -> None:
+        """Run the prepared agent task in isolation and signal stream completion."""
+        try:
+            self._result = await self._service._execute_prepared_run(
+                self._prepared,
+                event_sink=self._sink,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._error = exc
+        finally:
+            if not self._closed:
+                await self._queue.put(_STREAM_END)
+
+    async def __anext__(self) -> AgentEvent:
+        if self._closed:
+            raise StopAsyncIteration
+
+        if self._task is None:
+            self._task = asyncio.create_task(self._producer())
+
+        item = await self._queue.get()
+        if isinstance(item, _StreamEnd):
+            await self.aclose()
+            if self._error is not None:
+                err = self._error
+                self._error = None
+                raise err
+            raise StopAsyncIteration
+
+        if isinstance(item, FinishedEvent) and item.result is not None:
+            self._result = item.result
+        return item
+
+    async def aclose(self) -> None:
+        """Close the stream, cancel any in-flight background run, and await complete resource cleanup."""
+        self._closed = True
+        self._sink.close()
+        task = self._task
+        if task is None:
+            return
+
+        if not task.done():
+            task.cancel()
+
+        caller_cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.done():
+                    caller_cancelled = True
+                    continue
+                break
+            except BaseException:  # noqa: BLE001
+                break
+
+        if task.done() and not task.cancelled():
+            task.exception()
+
+        if caller_cancelled:
+            raise asyncio.CancelledError
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc: BaseException | None,
+            tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
+        await self.aclose()
+
+
 class AgentService:
     """High-level concurrency-bounded interface for executing agent workflow runs."""
 
@@ -55,9 +224,11 @@ class AgentService:
             semaphore: asyncio.Semaphore,
             agent_name: str | None = None,
             queue_timeout_seconds: float | None = None,
-            postcondition: Postcondition | None = None,
+            postcondition: PostconditionInput | None = None,
             postcondition_name: str | None = None,
             agent_semaphore: asyncio.Semaphore | None = None,
+            *,
+            max_attachment_bytes: int | None = None,
     ) -> None:
         """
         Initialize the service.
@@ -66,32 +237,57 @@ class AgentService:
         composition root so execution runtime wiring, two-level concurrency limits, and background trace I/O are
         configured in one place and shared across services. ``agent_semaphore`` must be a distinct instance from
         ``semaphore`` (passing the same instance fails fast to prevent double permit consumption or self-deadlock).
-        ``AgentService`` owns the per-run ``Trace`` lifecycle.
+        ``AgentService`` owns the per-run ``Trace`` lifecycle. Direct construction defaults ``max_attachment_bytes`` to
+        ``None`` for custom runners without a cap; if ``runner`` exposes a non-``None`` ``max_attachment_bytes``
+        attribute (such as :class:`~det_spine.runtime.PydanticAgentRunner`), the effective pre-slot ceiling is the
+        stricter (minimum) of the service and runner caps so oversized attachments are always rejected before
+        semaphore acquisition and trace creation.
 
         Args:
             runner: Execution backend implementing :class:`AgentRunner` for a single task run.
             system_prompt: System instructions used to build the context window.
             trace_writer: Shared background writer for trace JSONL files. None disables tracing.
             budget_limits: Per-run resource limits.
-            semaphore: Shared global concurrency guard for ``run()``.
+            semaphore: Shared global concurrency guard for ``run()`` and ``stream()``.
             agent_name: Agent identifier written to every trace record and copied into
                 :class:`AgentResult` (``None`` for ad-hoc runs).
             queue_timeout_seconds: Max seconds to wait for free concurrency slots before raising
                 :class:`AgentQueueTimeoutError` (``None`` = infinite).
-            postcondition: Default synchronous final-answer verifier applied when
-                ``run()`` does not specify an override (``None`` = unverified).
+            postcondition: Default final-answer verifier (sync/async callable or
+                :class:`~det_spine.domain.PostconditionSpec`) applied when ``run()`` / ``stream()`` does not
+                specify an override (``None`` = unverified).
             postcondition_name: Optional rule identifier recorded in postcondition trace events
-                for the default ``postcondition``; must be ``None`` when ``postcondition`` is ``None``.
+                for the default ``postcondition``; must be ``None`` when ``postcondition`` is ``None``
+                and must not conflict with ``PostconditionSpec.name``.
             agent_semaphore: Optional per-agent (or agent-group) concurrency guard acquired before
                 ``semaphore`` so queued runs for one agent do not starve the global pool.
+            max_attachment_bytes: Optional cumulative byte ceiling across binary attachments and
+                decoded inline ``data:`` URIs in ``messages`` for a single run (combined via ``min``
+                with ``runner.max_attachment_bytes`` when present; ``None`` inherits the runner cap).
 
         Raises:
-            ValueError: If ``agent_semaphore is semaphore``, or ``postcondition_name`` is blank or
-                provided without ``postcondition``.
-            TypeError: If ``postcondition`` is provided and is not a synchronous callable.
+            ValueError: If ``agent_semaphore is semaphore``, ``max_attachment_bytes`` (or
+                ``runner.max_attachment_bytes``) is not a positive ``int``, or ``postcondition_name``
+                is blank, provided without ``postcondition``, or conflicts with ``PostconditionSpec.name``.
+            TypeError: If ``postcondition`` is provided and is neither callable nor a
+                :class:`~det_spine.domain.PostconditionSpec`.
         """
         if agent_semaphore is semaphore:
             raise ValueError('agent_semaphore must not be the same Semaphore instance as semaphore.')
+
+        if max_attachment_bytes is not None:
+            validate_positive_int(max_attachment_bytes, label='max_attachment_bytes')
+
+        runner_max_attachment_bytes = getattr(runner, 'max_attachment_bytes', None)
+        if runner_max_attachment_bytes is not None:
+            validate_positive_int(runner_max_attachment_bytes, label='runner.max_attachment_bytes')
+
+        if max_attachment_bytes is None:
+            effective_max_attachment_bytes: int | None = runner_max_attachment_bytes
+        elif runner_max_attachment_bytes is None:
+            effective_max_attachment_bytes = max_attachment_bytes
+        else:
+            effective_max_attachment_bytes = min(max_attachment_bytes, runner_max_attachment_bytes)
 
         self._validate_postcondition_args(
             postcondition,
@@ -109,11 +305,12 @@ class AgentService:
         self._queue_timeout_seconds = queue_timeout_seconds
         self._postcondition = postcondition
         self._postcondition_name = postcondition_name
+        self._max_attachment_bytes = effective_max_attachment_bytes
         self._postcondition_disabled_warned: bool = False
 
     @staticmethod
     def _validate_postcondition_args(
-            postcondition: Postcondition | None,
+            postcondition: PostconditionInput | None,
             postcondition_name: str | None,
             *,
             missing_postcondition_message: str = "postcondition_name requires an explicit postcondition.",
@@ -125,7 +322,140 @@ class AgentService:
                 raise ValueError(missing_postcondition_message)
 
         if postcondition is not None:
-            validate_postcondition(postcondition, name=postcondition_name)
+            validate_postcondition_input(postcondition, name=postcondition_name)
+
+    def _validate_and_resolve_run_args(
+            self,
+            messages: Sequence[Message],
+            *,
+            postcondition: PostconditionInput | None | Unset,
+            postcondition_name: str | None,
+            metadata: Mapping[str, Any] | None,
+    ) -> tuple[list[dict[str, Any]], PostconditionInput | None, str | None, bool, dict[str, Any]]:
+        """Validate messages envelope, postcondition override, and metadata synchronously."""
+        if not messages:
+            raise ValueError('Messages cannot be empty.')
+
+        for message in messages:
+            if message.role not in ('user', 'assistant'):
+                raise ValueError(f"unsupported role {message.role!r}; only 'user' and 'assistant' are allowed.")
+
+        postcondition_disabled_for_run = False
+        if postcondition is UNSET:
+            if postcondition_name is not None:
+                if not is_non_empty_str(postcondition_name):
+                    raise ValueError("postcondition_name must be a non-empty string.")
+                raise ValueError('postcondition_name requires an explicit postcondition override.')
+            effective_postcondition: PostconditionInput | None = self._postcondition
+            effective_postcondition_name: str | None = self._postcondition_name
+        elif postcondition is None:
+            if postcondition_name is not None:
+                if not is_non_empty_str(postcondition_name):
+                    raise ValueError("postcondition_name must be a non-empty string.")
+                raise ValueError('postcondition_name cannot be set when postcondition is None.')
+            effective_postcondition = None
+            effective_postcondition_name = None
+            postcondition_disabled_for_run = self._postcondition is not None
+        else:
+            self._validate_postcondition_args(
+                postcondition,
+                postcondition_name,
+                missing_postcondition_message='postcondition_name requires an explicit postcondition override.',
+            )
+            effective_postcondition = postcondition
+            effective_postcondition_name = postcondition_name
+
+        if metadata is not None and not isinstance(metadata, Mapping):
+            raise TypeError(f'metadata must be a Mapping or None; got {type(metadata).__name__}.')
+
+        metadata_snapshot = dict(metadata) if metadata is not None else {}
+        raw_messages = [
+            {
+                'role': message.role,
+                'content': message.content,
+            }
+            for message in messages
+        ]
+
+        return (
+            raw_messages,
+            effective_postcondition,
+            effective_postcondition_name,
+            postcondition_disabled_for_run,
+            metadata_snapshot,
+        )
+
+    async def _prepare_run_inputs(
+            self,
+            messages: Sequence[Message],
+            *,
+            postcondition: PostconditionInput | None | Unset,
+            postcondition_name: str | None,
+            metadata: Mapping[str, Any] | None,
+    ) -> _PreparedRunInputs:
+        """Validate and snapshot run arguments asynchronously before acquiring concurrency slots."""
+        (
+            raw_messages,
+            effective_postcondition,
+            effective_postcondition_name,
+            postcondition_disabled_for_run,
+            metadata_snapshot,
+        ) = self._validate_and_resolve_run_args(
+            messages,
+            postcondition=postcondition,
+            postcondition_name=postcondition_name,
+            metadata=metadata,
+        )
+
+        history = await snapshot_initial_messages_async(
+            raw_messages,
+            max_attachment_bytes=self._max_attachment_bytes,
+        )
+
+        return _PreparedRunInputs(
+            history=history,
+            staged_history=None,
+            postcondition=effective_postcondition,
+            postcondition_name=effective_postcondition_name,
+            postcondition_disabled_for_run=postcondition_disabled_for_run,
+            metadata=metadata_snapshot,
+        )
+
+    def _prepare_stream_inputs(
+            self,
+            messages: Sequence[Message],
+            *,
+            postcondition: PostconditionInput | None | Unset,
+            postcondition_name: str | None,
+            metadata: Mapping[str, Any] | None,
+    ) -> _PreparedRunInputs:
+        """Validate arguments and synchronously stage non-binary structures for :meth:`stream`."""
+        (
+            raw_messages,
+            effective_postcondition,
+            effective_postcondition_name,
+            postcondition_disabled_for_run,
+            metadata_snapshot,
+        ) = self._validate_and_resolve_run_args(
+            messages,
+            postcondition=postcondition,
+            postcondition_name=postcondition_name,
+            metadata=metadata,
+        )
+
+        staged_history = stage_initial_messages(
+            raw_messages,
+            max_attachment_bytes=self._max_attachment_bytes,
+        )
+
+        return _PreparedRunInputs(
+            history=None,
+            staged_history=staged_history,
+            postcondition=effective_postcondition,
+            postcondition_name=effective_postcondition_name,
+            postcondition_disabled_for_run=postcondition_disabled_for_run,
+            metadata=metadata_snapshot,
+        )
 
     @asynccontextmanager
     async def _acquire_slot(self) -> AsyncIterator[None]:
@@ -165,112 +495,89 @@ class AgentService:
             if self._agent_semaphore is not None:
                 self._agent_semaphore.release()
 
-    async def run(
+    async def _run_non_streaming_with_events(
             self,
-            messages: Sequence[Message],
+            task: Task,
             *,
-            postcondition: Postcondition | None | Unset = UNSET,
-            postcondition_name: str | None = None,
-            metadata: Mapping[str, Any] | None = None,
+            trace: Trace,
+            event_sink: EventSink,
+    ) -> AgentResult:
+        """Execute a plain :class:`AgentRunner` with service-level ``RunStartedEvent`` / ``FinishedEvent`` emission."""
+        await emit_agent_event(
+            event_sink,
+            RunStartedEvent(
+                run_id=trace.run_id,
+                agent_name=trace.agent_name,
+            ),
+        )
+        finished_emitted = False
+        try:
+            result = await self._runner.run(task, trace=trace)
+            finished_emitted = True
+            await emit_agent_event(
+                event_sink,
+                FinishedEvent(
+                    run_id=trace.run_id,
+                    agent_name=trace.agent_name,
+                    status='completed',
+                    result=result,
+                ),
+            )
+            return result
+        except asyncio.CancelledError:
+            if not finished_emitted:
+                await emit_agent_event(
+                    event_sink,
+                    FinishedEvent(
+                        run_id=trace.run_id,
+                        agent_name=trace.agent_name,
+                        status='cancelled',
+                    ),
+                )
+            raise
+        except Exception as exc:
+            if not finished_emitted:
+                await emit_agent_event(
+                    event_sink,
+                    FinishedEvent(
+                        run_id=trace.run_id,
+                        agent_name=trace.agent_name,
+                        status='failed',
+                        result=None,
+                        error_code=type(exc).__name__,
+                    ),
+                )
+            raise
+
+    async def _execute_prepared_run(
+            self,
+            prepared: _PreparedRunInputs,
+            *,
+            event_sink: EventSink | None = None,
     ) -> AgentResult:
         """
-        Execute the configured runner for the conversation history.
+        Shared resource-management execution core for :meth:`run` and :class:`AgentEventStream`.
 
-        CONTRACT:
-        - Validates ``messages`` (including multimodal ``content``), ``postcondition``, ``postcondition_name``, and
-          ``metadata``; deep-snapshots ``messages`` (including nested multimodal mappings, lists, ``vendor_metadata``,
-          and mutable binary buffers) and shallow-snapshots ``metadata`` before acquiring concurrency slots, so a
-          queue wait never wastes a slot and caller mutation while queued cannot affect the run. ``metadata`` is
-          never serialized into JSONL ``Trace`` files.
-        - Omitting ``postcondition`` (``UNSET``) inherits the service default; passing ``postcondition=None``
-          explicitly disables verification for this run (producing ``TerminationReason.DONE_UNVERIFIED`` on normal
-          completion, and emitting a one-shot ``WARNING`` per service instance with
-          ``error_code='postcondition_disabled_for_run'`` when a service default ``postcondition`` is configured).
-          A per-run ``postcondition`` override without ``postcondition_name`` resets the rule identifier to ``None``
-          rather than inheriting the service default. Execution mechanics — when the verifier runs, retry limits, and
-          terminal statuses such as ``BUDGET_*`` / ``POSTCONDITION_FAILED`` / ``POSTCONDITION_ERROR`` — are governed
-          by :class:`~det_spine.domain.AgentPolicy` and reported via :class:`~det_spine.domain.AgentResult`.
-        - ``BudgetLimits.max_seconds`` starts inside the acquired slot(s), so queue wait is
-          excluded; a queue timeout raises :class:`AgentQueueTimeoutError` without leaking any slot.
-        - Falls back to a no-op ``Trace(None)`` if ``trace_writer`` is already closed. Owns the ``Trace`` lifecycle via
-          ``with trace:`` inside a stdlib ``contextvars.ContextVar`` scope (``run_id`` readable via
-          :func:`~det_spine.get_current_run_id`, restored on exit); unhandled runner exceptions are recorded as
-          ``unexpected_error`` (hashed, PII-minimized) and propagate to the caller.
-
-        Args:
-            messages: Complete conversation history.
-            postcondition: Optional per-run final-answer verifier: ``UNSET`` (default) inherits the service default,
-                ``None`` explicitly disables verification for this run, and a synchronous callable overrides the
-                service default.
-            postcondition_name: Optional rule identifier for the per-run ``postcondition`` override;
-                requires an explicit callable ``postcondition`` override.
-            metadata: Optional host-supplied run metadata passed read-only to context-aware tools
-                and toolset resolvers (never written to JSONL traces).
-
-        Returns:
-            Stable result of the agent run.
-
-        Raises:
-            ValueError: If ``messages`` is empty or fails validation per ``Task`` /
-                :func:`~det_spine.domain.validate_initial_messages`, or ``postcondition_name`` is blank or
-                passed without an explicit callable ``postcondition`` override.
-            TypeError: If ``postcondition`` is provided (not ``UNSET``/``None``) and is not a synchronous callable,
-                or ``metadata`` is provided and is not a ``Mapping``.
-            AgentQueueTimeoutError: If waiting for free semaphore slots exceeds ``queue_timeout_seconds``.
+        CONTRACT: completes any deferred worker-thread buffer freezing before slot acquisition, acquires
+        concurrency slots, creates ``Trace``, binds ``run_id`` strictly inside the executing task's
+        ``ContextVar`` scope, opens ``with trace:``, and delegates to ``run_streaming()`` for
+        :class:`StreamingAgentRunner` implementations (or ``run()`` with service-level lifecycle events
+        for plain :class:`AgentRunner` implementations).
         """
-        if not messages:
-            raise ValueError('Messages cannot be empty.')
-
-        for message in messages:
-            if message.role not in ('user', 'assistant'):
-                raise ValueError(f"unsupported role {message.role!r}; only 'user' and 'assistant' are allowed.")
-
-        postcondition_disabled_for_run = False
-        if postcondition is UNSET:
-            if postcondition_name is not None:
-                if not is_non_empty_str(postcondition_name):
-                    raise ValueError("postcondition_name must be a non-empty string.")
-                raise ValueError('postcondition_name requires an explicit postcondition override.')
-            effective_postcondition: Postcondition | None = self._postcondition
-            effective_postcondition_name: str | None = self._postcondition_name
-        elif postcondition is None:
-            if postcondition_name is not None:
-                if not is_non_empty_str(postcondition_name):
-                    raise ValueError("postcondition_name must be a non-empty string.")
-                raise ValueError('postcondition_name cannot be set when postcondition is None.')
-            effective_postcondition = None
-            effective_postcondition_name = None
-            postcondition_disabled_for_run = self._postcondition is not None
+        if prepared.history is not None:
+            history = prepared.history
         else:
-            self._validate_postcondition_args(
-                postcondition,
-                postcondition_name,
-                missing_postcondition_message='postcondition_name requires an explicit postcondition override.',
-            )
-            effective_postcondition = postcondition
-            effective_postcondition_name = postcondition_name
-
-        if metadata is not None and not isinstance(metadata, Mapping):
-            raise TypeError(f'metadata must be a Mapping or None; got {type(metadata).__name__}.')
-
-        metadata_snapshot = dict(metadata) if metadata is not None else {}
-
-        history = validate_initial_messages([
-            {
-                'role': message.role,
-                'content': message.content,
-            }
-            for message in messages
-        ])
+            assert prepared.staged_history is not None
+            history = await prepared.staged_history.finalize_async()
 
         async with self._acquire_slot():
             task = Task._from_validated(
                 system_prompt=self._system_prompt,
                 initial_messages=history,
-                postcondition=effective_postcondition,
-                postcondition_name=effective_postcondition_name,
+                postcondition=prepared.postcondition,
+                postcondition_name=prepared.postcondition_name,
                 budget_limits=self._budget_limits,
-                metadata=metadata_snapshot,
+                metadata=prepared.metadata,
             )
 
             writer_closed = self._trace_writer is not None and self._trace_writer.closed
@@ -286,7 +593,7 @@ class AgentService:
                         extra={'run_id': trace.run_id, 'error_code': 'trace_create_failed'},
                     )
                 if (
-                        postcondition_disabled_for_run
+                        prepared.postcondition_disabled_for_run
                         and self._postcondition is not None
                         and not self._postcondition_disabled_warned
                 ):
@@ -305,4 +612,151 @@ class AgentService:
                         },
                     )
                 with trace:
-                    return await self._runner.run(task, trace=trace)
+                    if event_sink is None:
+                        return await self._runner.run(task, trace=trace)
+
+                    if isinstance(self._runner, StreamingAgentRunner):
+                        return await self._runner.run_streaming(
+                            task,
+                            trace=trace,
+                            event_sink=event_sink,
+                        )
+
+                    return await self._run_non_streaming_with_events(
+                        task,
+                        trace=trace,
+                        event_sink=event_sink,
+                    )
+
+    async def run(
+            self,
+            messages: Sequence[Message],
+            *,
+            postcondition: PostconditionInput | None | Unset = UNSET,
+            postcondition_name: str | None = None,
+            metadata: Mapping[str, Any] | None = None,
+            event_sink: EventSink | None = None,
+    ) -> AgentResult:
+        """
+        Execute the configured runner for the conversation history.
+
+        CONTRACT:
+        - Validates ``event_sink``, ``messages`` (including multimodal ``content`` and optional
+          ``max_attachment_bytes``), ``postcondition``, ``postcondition_name``, and ``metadata``;
+          deep-snapshots ``messages`` (including nested multimodal mappings, lists, ``vendor_metadata``,
+          and mutable binary buffers via :func:`~det_spine.domain.snapshot_initial_messages_async`,
+          offloading large mutable buffer copies to a worker thread) and shallow-snapshots ``metadata``
+          before acquiring concurrency slots, so a queue wait never wastes a slot and caller mutation
+          while queued cannot affect the run. Callers must not mutate source ``bytearray`` /
+          ``memoryview`` buffers concurrently while snapshotting is in progress. ``metadata`` is never
+          serialized into JSONL ``Trace`` files.
+        - When ``event_sink`` is provided, pushes lifecycle :data:`~det_spine.domain.AgentEvent`
+          notifications via ``runner.run_streaming()`` if ``runner`` implements
+          :class:`~det_spine.runner.StreamingAgentRunner`, or emits service-level ``RunStartedEvent`` /
+          ``FinishedEvent`` around ``runner.run()`` otherwise.
+        - Omitting ``postcondition`` (``UNSET``) inherits the service default; passing ``postcondition=None``
+          explicitly disables verification for this run (producing ``TerminationReason.DONE_UNVERIFIED`` on normal
+          completion, and emitting a one-shot ``WARNING`` per service instance with
+          ``error_code='postcondition_disabled_for_run'`` when a service default ``postcondition`` is configured).
+          A per-run ``postcondition`` override without ``postcondition_name`` resets the rule identifier to ``None``
+          rather than inheriting the service default. Execution mechanics — when the verifier runs, retry limits, and
+          terminal statuses such as ``BUDGET_*`` / ``POSTCONDITION_FAILED`` / ``POSTCONDITION_ERROR`` — are governed
+          by :class:`~det_spine.domain.AgentPolicy` and reported via :class:`~det_spine.domain.AgentResult`.
+        - ``BudgetLimits.max_seconds`` starts inside the acquired slot(s), so queue wait is
+          excluded; a queue timeout raises :class:`AgentQueueTimeoutError` without leaking any slot.
+        - Falls back to a no-op ``Trace(None)`` if ``trace_writer`` is already closed. Owns the ``Trace`` lifecycle via
+          ``with trace:`` inside a stdlib ``contextvars.ContextVar`` scope (``run_id`` readable via
+          :func:`~det_spine.get_current_run_id`, restored on exit); unhandled runner exceptions are recorded as
+          ``unexpected_error`` (hashed, PII-minimized) and propagate to the caller.
+
+        Args:
+            messages: Complete conversation history.
+            postcondition: Optional per-run final-answer verifier: ``UNSET`` (default) inherits the service default,
+                ``None`` explicitly disables verification for this run, and a sync/async callable or
+                :class:`~det_spine.domain.PostconditionSpec` overrides the service default.
+            postcondition_name: Optional rule identifier for the per-run ``postcondition`` override;
+                requires an explicit ``postcondition`` override and must not conflict with ``PostconditionSpec.name``.
+            metadata: Optional host-supplied run metadata passed read-only to context-aware tools
+                and toolset resolvers (never written to JSONL traces).
+            event_sink: Optional non-blocking async :class:`~det_spine.domain.EventSink` receiving
+                lifecycle events during the run.
+
+        Returns:
+            Stable result of the agent run.
+
+        Raises:
+            ValueError: If ``messages`` is empty, fails validation or exceeds ``max_attachment_bytes`` per ``Task`` /
+                :func:`~det_spine.domain.validate_initial_messages`, or ``postcondition_name`` is blank,
+                passed without an explicit ``postcondition`` override, or conflicts with ``PostconditionSpec.name``.
+            TypeError: If ``postcondition`` is provided (not ``UNSET``/``None``) and is neither callable nor a
+                :class:`~det_spine.domain.PostconditionSpec`, ``metadata`` is provided and is not a ``Mapping``,
+                or ``event_sink`` does not expose a callable ``on_event`` method.
+            AgentQueueTimeoutError: If waiting for free semaphore slots exceeds ``queue_timeout_seconds``.
+        """
+        if event_sink is not None and not callable(getattr(event_sink, 'on_event', None)):
+            raise TypeError(
+                f'event_sink must implement async on_event(event) or be None; got {type(event_sink).__name__}.'
+            )
+
+        prepared = await self._prepare_run_inputs(
+            messages,
+            postcondition=postcondition,
+            postcondition_name=postcondition_name,
+            metadata=metadata,
+        )
+        return await self._execute_prepared_run(prepared, event_sink=event_sink)
+
+    def stream(
+            self,
+            messages: Sequence[Message],
+            *,
+            postcondition: PostconditionInput | None | Unset = UNSET,
+            postcondition_name: str | None = None,
+            metadata: Mapping[str, Any] | None = None,
+            max_queue_size: int = DEFAULT_EVENT_QUEUE_SIZE,
+    ) -> AgentEventStream:
+        """
+        Create a bounded async lifecycle event stream for a single agent run.
+
+        CONTRACT:
+        - Synchronously validates ``max_queue_size``, ``messages`` (including ``max_attachment_bytes``),
+          ``postcondition``, ``postcondition_name``, and ``metadata``, deep-snapshots all non-binary message
+          structures and small mutable buffers (``< LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``), and shallow-copies
+          ``dict(metadata)`` before returning :class:`AgentEventStream`. Only ``asyncio.to_thread()`` materialization
+          of large mutable ``bytearray`` / ``memoryview`` buffers is deferred until stream iteration starts
+          (callers must not concurrently mutate those source buffers until iteration begins and snapshotting finishes).
+        - Shares :meth:`_execute_prepared_run` with :meth:`run` inside a dedicated background ``asyncio.Task``,
+          binding ``run_id`` strictly in that task's ``ContextVar`` scope. Always consume with
+          ``async with service.stream(...) as stream:`` or ``contextlib.aclosing(...)`` so early exit cancels
+          the producer and releases concurrency slots, ``Trace``, and ``ContextVar`` immediately.
+
+        Args:
+            messages: Complete conversation history.
+            postcondition: Optional per-run final-answer verifier (``UNSET`` inherits service default;
+                ``None`` disables verification for this run).
+            postcondition_name: Optional rule identifier for the per-run ``postcondition`` override.
+            metadata: Optional host-supplied run metadata passed read-only to context-aware tools
+                and toolset resolvers (never written to JSONL traces).
+            max_queue_size: Maximum buffered events in the internal ``asyncio.Queue`` before applying
+                backpressure to the producer. Defaults to :data:`DEFAULT_EVENT_QUEUE_SIZE`.
+
+        Returns:
+            Lazy bounded :class:`AgentEventStream` yielding lifecycle :data:`~det_spine.domain.AgentEvent` items.
+
+        Raises:
+            ValueError: If ``max_queue_size`` is not a positive ``int``, ``messages`` fails validation or
+                exceeds ``max_attachment_bytes``, or ``postcondition_name`` is invalid or conflicting.
+            TypeError: If ``postcondition`` or ``metadata`` has an invalid type.
+        """
+        validate_positive_int(max_queue_size, label='max_queue_size')
+        prepared = self._prepare_stream_inputs(
+            messages,
+            postcondition=postcondition,
+            postcondition_name=postcondition_name,
+            metadata=metadata,
+        )
+        return AgentEventStream(
+            service=self,
+            prepared=prepared,
+            max_queue_size=max_queue_size,
+        )

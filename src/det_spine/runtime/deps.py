@@ -9,6 +9,7 @@ from ..domain import (
     DEFAULT_RETRY_SETTINGS,
     AgentPolicy,
     Budget,
+    EventSink,
     RetrySettings,
     TariffRates,
     Task,
@@ -78,6 +79,7 @@ class ToolRunState:
     has_tool_results: bool = False
     tool_call_order: dict[str, tuple[int, int]] = field(default_factory=dict)
     fallback_tool_order: int = 0
+    active_tool_calls: dict[int, tuple[int, str, str, float]] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     fp_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
 
@@ -104,8 +106,8 @@ class PydanticRunDeps:
     """
     Per-run state bundle injected via ``deps`` into a shared PydanticAI ``Agent``.
 
-    CONTRACT: created fresh inside ``PydanticAgentRunner.run`` so a single ``Agent`` instance
-    built at composition time remains safe for concurrent runs.
+    CONTRACT: created fresh inside ``PydanticAgentRunner.run`` / ``run_streaming`` so a single ``Agent``
+    instance built at composition time remains safe for concurrent runs.
     """
 
     task: Task
@@ -115,6 +117,7 @@ class PydanticRunDeps:
     tools: ToolRunState
     llm: LLMRunConfig = field(default_factory=LLMRunConfig)
     progress: StepProgressState = field(default_factory=StepProgressState)
+    event_sink: EventSink | None = None
 
     @classmethod
     def create(
@@ -128,6 +131,7 @@ class PydanticRunDeps:
             progress: StepProgressState | None = None,
             tools: ToolRunState | None = None,
             activatable_tools: frozenset[str] = frozenset(),
+            event_sink: EventSink | None = None,
     ) -> 'PydanticRunDeps':
         """Build a :class:`PydanticRunDeps` with default ``llm``, ``progress``, and policy-sized ``tools``."""
         resolved_tools = (
@@ -143,4 +147,5 @@ class PydanticRunDeps:
             tools=resolved_tools,
             llm=llm if llm is not None else LLMRunConfig(),
             progress=progress if progress is not None else StepProgressState(),
+            event_sink=event_sink,
         )

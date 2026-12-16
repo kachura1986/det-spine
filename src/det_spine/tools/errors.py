@@ -2,13 +2,19 @@ import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import Any
+from typing import Any, Final
 
 from .._context import get_current_run_id
 from .._utils import get_header_ci
-from .tool import ToolDomainError, ToolError, ToolErrorCode, ToolResult, ToolStatus
+from .tool import TemporaryFailureLogLevel, ToolDomainError, ToolError, ToolErrorCode, ToolResult, ToolStatus
 
 logger = logging.getLogger(__name__)
+
+_TEMPORARY_FAILURE_LOG_LEVELS: Final[dict[TemporaryFailureLogLevel, int]] = {
+    'warning': logging.WARNING,
+    'info': logging.INFO,
+    'debug': logging.DEBUG,
+}
 
 _TEMPORARY_EXCEPTION_NAMES = frozenset({
     'TimeoutException',
@@ -42,6 +48,14 @@ _LIMIT_HINTS: dict[str, tuple[str, str]] = {
     'greater_than': ('gt', 'the value must be greater than {}.'),
     'less_than': ('lt', 'the value must be less than {}.'),
 }
+
+
+def _resolve_temporary_failure_log_level(level: TemporaryFailureLogLevel) -> int:
+    """Validate ``temporary_failure_log_level`` and map it to a stdlib ``logging`` level."""
+    if not isinstance(level, str) or level not in _TEMPORARY_FAILURE_LOG_LEVELS:
+        raise ValueError(f"temporary_failure_log_level must be 'warning', 'info', or 'debug', got {level!r}.")
+
+    return _TEMPORARY_FAILURE_LOG_LEVELS[level]
 
 
 def is_temporary_failure(exc: Exception) -> bool:
@@ -210,19 +224,40 @@ def temporary_failure_result(tool_name: str, retry_after: float | None) -> ToolR
     )
 
 
-def domain_refusal_result(tool_name: str, error: ToolDomainError | ToolError) -> ToolResult:
+def domain_refusal_result(
+        tool_name: str,
+        error: ToolDomainError | ToolError,
+        *,
+        temporary_failure_log_level: TemporaryFailureLogLevel = 'warning',
+) -> ToolResult:
     """
     Log a controlled domain refusal or returned :class:`ToolError` and wrap it as a user-sourced :class:`ToolResult`.
 
-    Logs at ``WARNING`` for ``EXECUTION_FAILED`` and ``TEMPORARY_FAILURE``, and at ``DEBUG`` otherwise, while
-    forcing ``is_user_message=True`` so ``Trace.tool()`` hashes ``message`` (PII-minimized; no raw PII).
+    Logs at ``WARNING`` for ``EXECUTION_FAILED``, at ``temporary_failure_log_level`` (default ``'warning'``) for
+    ``TEMPORARY_FAILURE``, and at ``DEBUG`` otherwise, while forcing ``is_user_message=True`` so ``Trace.tool()``
+    hashes ``message`` (PII-minimized; no raw PII).
     """
+    temp_log_level = _resolve_temporary_failure_log_level(temporary_failure_log_level)
     tool_error = (
         error.to_tool_error()
         if isinstance(error, ToolDomainError)
         else (error if error.is_user_message else replace(error, is_user_message=True))
     )
-    if tool_error.error_code in (ToolErrorCode.EXECUTION_FAILED, ToolErrorCode.TEMPORARY_FAILURE):
+    if tool_error.error_code is ToolErrorCode.TEMPORARY_FAILURE:
+        logger.log(
+            temp_log_level,
+            'Tool returned error | tool=%s | error_code=%s | retryable=%s',
+            tool_name,
+            tool_error.error_code.value,
+            tool_error.retryable,
+            extra={
+                'run_id': get_current_run_id(),
+                'tool': tool_name,
+                'error_code': tool_error.error_code.value,
+                'retryable': tool_error.retryable,
+            },
+        )
+    elif tool_error.error_code is ToolErrorCode.EXECUTION_FAILED:
         logger.warning(
             'Tool returned error | tool=%s | error_code=%s | retryable=%s',
             tool_name,
@@ -254,10 +289,21 @@ def domain_refusal_result(tool_name: str, error: ToolDomainError | ToolError) ->
     )
 
 
-def handle_execution_exception(tool_name: str, exc: Exception) -> ToolResult:
+def handle_execution_exception(
+        tool_name: str,
+        exc: Exception,
+        *,
+        temporary_failure_log_level: TemporaryFailureLogLevel = 'warning',
+) -> ToolResult:
     """Classify an execution exception, log it, and return the appropriate result."""
+    _resolve_temporary_failure_log_level(temporary_failure_log_level)
+
     if isinstance(exc, ToolDomainError):
-        return domain_refusal_result(tool_name, exc)
+        return domain_refusal_result(
+            tool_name,
+            exc,
+            temporary_failure_log_level=temporary_failure_log_level,
+        )
 
     if is_temporary_failure(exc):
         log_exception("Temporary tool failure.", tool_name, exc, ToolErrorCode.TEMPORARY_FAILURE.value)

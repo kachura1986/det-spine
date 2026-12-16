@@ -25,13 +25,13 @@ from det_spine import (
     AgentResult,
     IncompleteReason,
     ModelSettings,
-    Postcondition,
     RetrySettings,
     Tool,
     TraceWriter,
     Unset,
     build_agent_services,
 )
+from det_spine.domain import PostconditionInput, PostconditionSpec
 from det_spine.runtime.finalizer import FINALIZE_ANCHOR
 
 _FAST_RETRY_SETTINGS = RetrySettings(backoff_seconds=0.01, min_timeout_seconds=0.01)
@@ -265,9 +265,9 @@ async def run_contract_scenario(
         retry: RetrySettings | None = None,
         tools: Sequence[Tool] | None = None,
         dialog: Sequence[Any] | None = None,
-        service_postcondition: Postcondition | None = None,
+        service_postcondition: PostconditionInput | None = None,
         service_postcondition_name: str | None = None,
-        run_postcondition: Postcondition | None | Unset = UNSET,
+        run_postcondition: PostconditionInput | None | Unset = UNSET,
         run_postcondition_name: str | None = None,
         semaphore: asyncio.Semaphore | None = None,
         queue_timeout_seconds: float | None = None,
@@ -290,9 +290,14 @@ async def run_contract_scenario(
     def _model_factory(settings: ModelSettings) -> FunctionModel:
         return _make_scripted_pydantic_model(settings, steps, finalize_steps=resolved_finalize, spy=spy)
 
-    postconditions_catalog: dict[str, Postcondition] | None = None
+    postconditions_catalog: dict[str, PostconditionInput] | None = None
     if service_postcondition is not None:
-        rule_key = service_postcondition_name or 'default_rule'
+        if service_postcondition_name is not None:
+            rule_key = service_postcondition_name
+        elif isinstance(service_postcondition, PostconditionSpec) and service_postcondition.name is not None:
+            rule_key = service_postcondition.name
+        else:
+            rule_key = 'default_rule'
         postconditions_catalog = {rule_key: service_postcondition}
         cfg = cfg.model_copy(update={'postcondition': rule_key})
 

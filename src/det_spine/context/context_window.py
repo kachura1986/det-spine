@@ -27,6 +27,9 @@ MULTIMODAL_PART_WEIGHT = 1_000
 # override lower, e.g. 2.5 for mixed RU/EN + JSON or 2 for Cyrillic/CJK workloads)
 CHARS_PER_TOKEN = 4.0
 
+# Default cumulative byte ceiling across all binary attachments in initial_messages for a single run
+DEFAULT_MAX_ATTACHMENT_BYTES: Final[int] = 20 * 1024 * 1024  # 20 MiB
+
 # Machine-readable codes of ContextOverflow are snake_case, lowercase, ASCII
 _CODE_RE = re.compile(r'[a-z0-9_]+')
 
@@ -71,12 +74,31 @@ class ContextLimits(BaseModel):
             "Cyrillic/CJK workloads)."
         ),
     )
+    max_attachment_bytes: int | None = Field(
+        default=DEFAULT_MAX_ATTACHMENT_BYTES,
+        gt=0,
+        description=(
+            "Cumulative byte ceiling across all binary attachments (BinaryContent buffers and "
+            "decoded inline data: URIs in image_url / ImageUrl) in initial_messages for a single run; "
+            "None disables the byte cap."
+        ),
+    )
 
     @field_validator('chars_per_token', mode='before')
     @classmethod
     def _reject_bool_chars_per_token(cls, value: Any) -> Any:
         if isinstance(value, bool):
             raise ValueError('chars_per_token must be a positive finite number, not bool.')
+
+        return value
+
+    @field_validator('max_attachment_bytes', mode='before')
+    @classmethod
+    def _check_max_attachment_bytes(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError('max_attachment_bytes must be a positive int.')
 
         return value
 

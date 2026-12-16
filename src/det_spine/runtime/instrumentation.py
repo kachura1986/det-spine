@@ -14,7 +14,18 @@ from .._context import get_current_run_id
 from .._utils import is_non_empty_str
 from ..context import ContextLimits, ContextOverflow
 from ..context.context_window import AgentContextWindow, estimate_message_size
-from ..domain import MIN_EXPECTED_TOKENS, IncompleteReason, Reply, TariffRates, TerminationReason, ToolCall
+from ..domain import (
+    MIN_EXPECTED_TOKENS,
+    IncompleteReason,
+    Reply,
+    StepStartedEvent,
+    TariffRates,
+    TerminationReason,
+    ToolCall,
+    ToolFinishedEvent,
+    ToolStartedEvent,
+    emit_agent_event,
+)
 from ..tools import ToolRegistry
 from ..tools.errors import unknown_tool_result, validation_error_result
 from ._internal import (
@@ -224,8 +235,17 @@ class InstrumentedModel(WrapperModel):
         budget = deps.budget
         llm = deps.llm
 
-        def _before_attempt() -> None:
+        async def _before_attempt() -> None:
             budget.steps += 1
+            if deps.event_sink is not None:
+                await emit_agent_event(
+                    deps.event_sink,
+                    StepStartedEvent(
+                        run_id=deps.trace.run_id,
+                        agent_name=deps.trace.agent_name,
+                        step=budget.steps,
+                    ),
+                )
 
         def _on_retry(exc: Exception, latency_ms: int) -> None:
             deps.trace.error(
@@ -471,12 +491,12 @@ class InstrumentedModel(WrapperModel):
         progress.pending_retry_observation = None
         return None
 
-    def _audit_unmanaged_tool_calls(
+    async def _audit_unmanaged_tool_calls(
             self,
             tool_calls: list[ToolCall],
             model_request_parameters: ModelRequestParameters,
     ) -> None:
-        """Validate tool call envelopes and enforce ``repeat_limit`` + tracing for unknown or non-dict calls."""
+        """Validate tool call envelopes and enforce ``repeat_limit``, tracing, and lifecycle events for unknown or non-dict calls."""
         deps = self._deps
         budget = deps.budget
         tools = deps.tools
@@ -538,6 +558,42 @@ class InstrumentedModel(WrapperModel):
             )
             tools.has_tool_results = True
 
+            if deps.event_sink is not None:
+                event_tool_name = call['name'] if is_registered else '<unknown>'
+                await emit_agent_event(
+                    deps.event_sink,
+                    ToolStartedEvent(
+                        run_id=deps.trace.run_id,
+                        agent_name=deps.trace.agent_name,
+                        step=budget.steps,
+                        tool_call_id=call['id'],
+                        tool_name=event_tool_name,
+                    ),
+                )
+                await emit_agent_event(
+                    deps.event_sink,
+                    ToolFinishedEvent(
+                        run_id=deps.trace.run_id,
+                        agent_name=deps.trace.agent_name,
+                        step=budget.steps,
+                        tool_call_id=call['id'],
+                        tool_name=event_tool_name,
+                        status='error',
+                        duration_ms=0,
+                        error_code=(
+                            err_result.error.error_code.value
+                            if err_result.error is not None
+                            else None
+                        ),
+                        retryable=(
+                            err_result.error.retryable
+                            if err_result.error is not None
+                            else None
+                        ),
+                        truncated=err_result.truncated,
+                    ),
+                )
+
     async def request(
             self,
             messages: list[ModelMessage],
@@ -563,7 +619,7 @@ class InstrumentedModel(WrapperModel):
 
         if tool_calls:
             self._deps.progress.last_text_candidate = None
-            self._audit_unmanaged_tool_calls(tool_calls, model_request_parameters)
+            await self._audit_unmanaged_tool_calls(tool_calls, model_request_parameters)
             self._deps.tools.tool_call_order = {}
             for idx, call in enumerate(tool_calls):
                 self._deps.tools.tool_call_order.setdefault(call['id'], (self._deps.budget.steps, idx))

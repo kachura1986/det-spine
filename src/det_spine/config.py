@@ -16,6 +16,7 @@ from .domain import (
     RetrySettings,
     TariffRates,
 )
+from .tools import TemporaryFailureLogLevel
 
 
 def _validate_non_empty_str(value: str, *, field_name: str, suffix: str = '') -> str:
@@ -134,6 +135,13 @@ class ToolSettings(BaseModel):
     max_output_chars: int = Field(
         gt=0,
         description="Fallback output length cap in characters for tools that do not declare max_output_chars.",
+    )
+    temporary_failure_log_level: TemporaryFailureLogLevel = Field(
+        default='warning',
+        description=(
+            "Standard logging level applied when a tool returns ToolError or raises/returns "
+            "ToolDomainError with ToolErrorCode.TEMPORARY_FAILURE. Does not affect uncaught exceptions."
+        ),
     )
 
 

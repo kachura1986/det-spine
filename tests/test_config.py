@@ -144,6 +144,45 @@ def test_tool_settings_bounds(field: str, value: float | int):
         ToolSettings.model_validate(bad)
 
 
+def test_tool_settings_temporary_failure_log_level_validation_and_yaml(tmp_path: Path):
+    """ToolSettings defaults temporary_failure_log_level to 'warning', parses YAML values, and rejects invalid levels."""
+    default_ts = ToolSettings(timeout_seconds=10.0, max_output_chars=5000)
+    assert default_ts.temporary_failure_log_level == 'warning'
+
+    for valid_level in ('warning', 'info', 'debug'):
+        ts = ToolSettings.model_validate({
+            'timeout_seconds': 10.0,
+            'max_output_chars': 5000,
+            'temporary_failure_log_level': valid_level,
+        })
+        assert ts.temporary_failure_log_level == valid_level
+
+    for bad_level in ('error', 'WARNING', '', None, 10):
+        with pytest.raises(ValidationError, match='temporary_failure_log_level'):
+            ToolSettings.model_validate({
+                'timeout_seconds': 10.0,
+                'max_output_chars': 5000,
+                'temporary_failure_log_level': bad_level,
+            })
+
+    path = write_agents_yaml(
+        tmp_path,
+        filename='tool_log_levels.yaml',
+        agents={
+            'default_agent': agent_dict(),
+            'info_agent': agent_dict(tool_defaults={'temporary_failure_log_level': 'info'}),
+            'debug_agent': agent_dict(tool_defaults={'temporary_failure_log_level': 'debug'}),
+        },
+    )
+    configs = load_agent_configs(path)
+    assert configs['default_agent'].tool_defaults is not None
+    assert configs['default_agent'].tool_defaults.temporary_failure_log_level == 'warning'
+    assert configs['info_agent'].tool_defaults is not None
+    assert configs['info_agent'].tool_defaults.temporary_failure_log_level == 'info'
+    assert configs['debug_agent'].tool_defaults is not None
+    assert configs['debug_agent'].tool_defaults.temporary_failure_log_level == 'debug'
+
+
 @pytest.mark.parametrize('missing_field', ['temperature', 'reasoning_effort'])
 def test_model_settings_requires_explicit_temperature_and_reasoning_effort(missing_field: str):
     """Omitting temperature or reasoning_effort fails validation so null must be specified explicitly."""

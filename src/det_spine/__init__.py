@@ -8,47 +8,56 @@ from .builder import (
     select_tools,
     select_toolsets,
 )
-from .config import (
-    AgentConfig,
-    ModelSettings,
-    ToolSettings,
-    load_agent_configs,
-)
-from .context import (
-    DEFAULT_CONTEXT_LIMITS,
-    ContextLimits,
-    ContextOverflow,
-)
+from .config import AgentConfig, ModelSettings, ToolSettings, load_agent_configs
+from .context import DEFAULT_CONTEXT_LIMITS, DEFAULT_MAX_ATTACHMENT_BYTES, ContextLimits, ContextOverflow
 from .domain import (
     DEFAULT_MAX_TOOL_CALLS_PER_STEP,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_RETRY_SETTINGS,
     MIN_EXPECTED_TOKENS,
+    AgentEvent,
     AgentPolicy,
     AgentResult,
+    AsyncPostcondition,
     Budget,
     BudgetLimits,
+    EventSink,
     Finalization,
+    FinalizingEvent,
+    FinishedEvent,
     IncompleteReason,
     Postcondition,
+    PostconditionCheckedEvent,
+    PostconditionFn,
+    PostconditionInput,
+    PostconditionSpec,
     ReasoningEffort,
     Reply,
     RetrySettings,
+    RunStartedEvent,
+    StepStartedEvent,
     TariffRates,
     Task,
     TerminationReason,
     ToolCall,
+    ToolFinishedEvent,
+    ToolStartedEvent,
+    evaluate_postcondition_async,
+    snapshot_initial_messages_async,
+    validate_postcondition_input,
 )
-from .domain.types import (
-    UNSET,
-    MessageContent,
-    MultimodalContentItem,
-    Unset,
+from .domain.types import UNSET, MessageContent, MultimodalContentItem, Unset
+from .runner import AgentRunner, StreamingAgentRunner
+from .service import (
+    DEFAULT_EVENT_QUEUE_SIZE,
+    AgentEventStream,
+    AgentQueueTimeoutError,
+    AgentService,
+    Message,
 )
-from .runner import AgentRunner
-from .service import AgentQueueTimeoutError, AgentService, Message
 from .tools import (
     InMemoryBM25SearchBackend,
+    TemporaryFailureLogLevel,
     Tool,
     ToolContext,
     ToolDomainError,
@@ -67,13 +76,7 @@ from .tools import (
     create_base_tools,
     create_tool_search_toolset,
 )
-from .tracing import (
-    RunIdLogFilter,
-    Trace,
-    TraceWriter,
-    get_current_run_id,
-    prune_old_runs,
-)
+from .tracing import RunIdLogFilter, Trace, TraceWriter, get_current_run_id, prune_old_runs
 
 if TYPE_CHECKING:
     from .runtime import (
@@ -85,16 +88,19 @@ if TYPE_CHECKING:
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 
-__version__ = '0.9.2'
+__version__ = '0.10.0'
 
 __all__ = [
     '__version__',
+    'AgentEventStream',
+    'AgentQueueTimeoutError',
     'AgentRunner',
     'AgentService',
-    'AgentQueueTimeoutError',
+    'DEFAULT_EVENT_QUEUE_SIZE',
     'Message',
     'MessageContent',
     'MultimodalContentItem',
+    'StreamingAgentRunner',
     'PydanticAgentRunner',
     'build_pydantic_runner',
     'create_openai_chat_model',
@@ -112,23 +118,41 @@ __all__ = [
     'DEFAULT_REQUEST_TIMEOUT_SECONDS',
     'DEFAULT_RETRY_SETTINGS',
     'MIN_EXPECTED_TOKENS',
+    'AgentEvent',
     'AgentPolicy',
     'AgentResult',
+    'AsyncPostcondition',
     'Budget',
     'BudgetLimits',
+    'EventSink',
     'Finalization',
+    'FinalizingEvent',
+    'FinishedEvent',
     'IncompleteReason',
     'Postcondition',
+    'PostconditionCheckedEvent',
+    'PostconditionFn',
+    'PostconditionInput',
+    'PostconditionSpec',
     'RetrySettings',
+    'RunStartedEvent',
+    'StepStartedEvent',
     'TariffRates',
     'Task',
     'TerminationReason',
+    'ToolFinishedEvent',
+    'ToolStartedEvent',
     'UNSET',
     'Unset',
+    'evaluate_postcondition_async',
+    'snapshot_initial_messages_async',
+    'validate_postcondition_input',
     'DEFAULT_CONTEXT_LIMITS',
+    'DEFAULT_MAX_ATTACHMENT_BYTES',
     'ContextLimits',
     'ContextOverflow',
     'InMemoryBM25SearchBackend',
+    'TemporaryFailureLogLevel',
     'Tool',
     'ToolContext',
     'ToolDomainError',

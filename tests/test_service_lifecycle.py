@@ -1,11 +1,12 @@
-"""Tests for AgentService Trace ownership, ContextVar run_id binding, postcondition overrides, and error cleanup.
+"""Tests for AgentService Trace ownership, ContextVar run_id binding, postcondition overrides, error cleanup, and lifecycle streaming.
 
 CONTRACT: AgentService forwards configuration and multi-turn history to Task/Trace, binds and restores run_id
 via stdlib ContextVar (get_current_run_id), enforces postcondition UNSET/None/override precedence and __init__ validation,
-falls back to Trace(None) on closed TraceWriter, and closes Trace via its context manager while releasing the slot
-on failure.
+falls back to Trace(None) on closed TraceWriter, closes Trace via its context manager while releasing the slot
+on failure, and provides bounded backpressure lifecycle streaming via AgentService.stream() and run(event_sink=...).
 """
 import asyncio
+import contextlib
 import logging
 from typing import Any
 
@@ -14,13 +15,18 @@ from _testing import (
     FakeRunner,
     assert_free_slots,
     assert_no_resource_warnings,
+    async_verifier,
     fake_result,
+    make_text_model,
     read_jsonl,
     user_msg,
 )
+from pydantic_ai.messages import BinaryContent
 
 from det_spine import (
     UNSET,
+    AgentPolicy,
+    AgentQueueTimeoutError,
     AgentResult,
     BudgetLimits,
     Finalization,
@@ -32,7 +38,19 @@ from det_spine import (
 )
 from det_spine._context import bind_run_id
 from det_spine._utils import stable_hash
-from det_spine.service import AgentService
+from det_spine.domain import (
+    AgentEvent,
+    EventSink,
+    FinishedEvent,
+    PostconditionSpec,
+    RunStartedEvent,
+    StepStartedEvent,
+    emit_agent_event,
+)
+from det_spine.runner import StreamingAgentRunner
+from det_spine.runtime import build_pydantic_runner
+from det_spine.service import DEFAULT_EVENT_QUEUE_SIZE, AgentEventStream, AgentService
+from det_spine.tools import ToolRegistry
 
 
 async def test_multi_turn_dialog_with_assistant_role_preserved(service_kwargs):
@@ -198,6 +216,8 @@ async def test_postcondition_name_default_and_override_isolation(service_kwargs)
     def explicit_verifier(_answer: str) -> tuple[bool, str]:
         return True, "ok"
 
+    spec_verifier = PostconditionSpec(fn=async_verifier, name="spec_override_rule", timeout_seconds=1.5)
+
     runner = FakeRunner()
     service = AgentService(
         **{**service_kwargs, "runner": runner},
@@ -215,6 +235,13 @@ async def test_postcondition_name_default_and_override_isolation(service_kwargs)
         postcondition=explicit_verifier,
         postcondition_name="explicit_override_rule",
     )
+    await service.run([user_msg(content="q6")], postcondition=async_verifier)
+    await service.run([user_msg(content="q7")], postcondition=spec_verifier)
+    await service.run(
+        [user_msg(content="q8")],
+        postcondition=spec_verifier,
+        postcondition_name="spec_override_rule",
+    )
 
     assert runner.calls[0]["task"].postcondition is init_verifier
     assert runner.calls[0]["task"].postcondition_name == "service_default_rule"
@@ -226,6 +253,12 @@ async def test_postcondition_name_default_and_override_isolation(service_kwargs)
     assert runner.calls[3]["task"].postcondition_name is None
     assert runner.calls[4]["task"].postcondition is explicit_verifier
     assert runner.calls[4]["task"].postcondition_name == "explicit_override_rule"
+    assert runner.calls[5]["task"].postcondition is async_verifier
+    assert runner.calls[5]["task"].postcondition_name is None
+    assert runner.calls[6]["task"].postcondition is spec_verifier
+    assert runner.calls[6]["task"].postcondition_name is None
+    assert runner.calls[7]["task"].postcondition is spec_verifier
+    assert runner.calls[7]["task"].postcondition_name == "spec_override_rule"
 
 
 async def test_postcondition_none_logs_oneshot_warning_when_service_default_configured(
@@ -262,6 +295,20 @@ async def test_postcondition_none_logs_oneshot_warning_when_service_default_conf
     assert rec.rule == "service_default_rule"
     assert rec.run_id == runner.calls[0]["trace"].run_id
 
+    # PostconditionSpec default uses spec.name in the warning when postcondition_name is None.
+    caplog.clear()
+    spec_service = AgentService(
+        **{**service_kwargs, "runner": FakeRunner()},
+        semaphore=asyncio.Semaphore(1),
+        agent_name="spec_agent",
+        postcondition=PostconditionSpec(fn=async_verifier, name="spec_default_rule"),
+    )
+    with caplog.at_level(logging.WARNING, logger="det_spine.service"):
+        await spec_service.run([user_msg(content="q_spec")], postcondition=None)
+    spec_warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(spec_warnings) == 1
+    assert spec_warnings[0].rule == "spec_default_rule"
+
     # Control: a service without a default postcondition stays silent on postcondition=None.
     caplog.clear()
     unverified_service = AgentService(
@@ -275,7 +322,7 @@ async def test_postcondition_none_logs_oneshot_warning_when_service_default_conf
 
 
 def test_invalid_postcondition_name_in_init_fails_fast(service_kwargs):
-    """Invalid or orphan postcondition_name fails fast in AgentService.__init__."""
+    """Invalid, orphan, or conflicting postcondition_name fails fast in AgentService.__init__."""
     runner = FakeRunner()
 
     with pytest.raises(ValueError, match="postcondition is None"):
@@ -292,6 +339,14 @@ def test_invalid_postcondition_name_in_init_fails_fast(service_kwargs):
             semaphore=asyncio.Semaphore(1),
             postcondition=lambda _a: (True, "ok"),
             postcondition_name="   ",
+        )
+
+    with pytest.raises(ValueError, match="conflicts with external name 'other_rule'"):
+        AgentService(
+            **{**service_kwargs, "runner": runner},
+            semaphore=asyncio.Semaphore(1),
+            postcondition=PostconditionSpec(fn=async_verifier, name="spec_rule"),
+            postcondition_name="other_rule",
         )
 
 
@@ -386,4 +441,396 @@ async def test_unhandled_runner_exception_with_closed_trace_writer_propagates_cl
 
     assert runner.calls[0]["trace"].closed is True
     assert get_current_run_id() is None
+    await assert_free_slots(semaphore, 1)
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle streaming: AgentService.run(event_sink=...) & AgentService.stream()
+# ---------------------------------------------------------------------------
+
+async def test_plain_agent_runner_emits_service_level_events_in_run_and_stream(service_kwargs):
+    """FakeRunner is not a StreamingAgentRunner; AgentService emits RunStartedEvent -> FinishedEvent around run()."""
+    runner = FakeRunner()
+    assert isinstance(runner, StreamingAgentRunner) is False
+
+    semaphore = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=semaphore,
+        agent_name="plain_agent",
+    )
+
+    sink_events: list[AgentEvent] = []
+
+    class _Sink:
+        async def on_event(self, event: AgentEvent) -> None:
+            sink_events.append(event)
+
+    run_res = await service.run([user_msg("via-run")], event_sink=_Sink())
+    assert [ev.kind for ev in sink_events] == ["run_started", "finished"]
+    assert isinstance(sink_events[0], RunStartedEvent)
+    assert sink_events[0].agent_name == "plain_agent"
+    assert isinstance(sink_events[1], FinishedEvent)
+    assert sink_events[1].status == "completed"
+    assert sink_events[1].result == run_res
+
+    assert DEFAULT_EVENT_QUEUE_SIZE == 64
+    streamed: list[AgentEvent] = []
+    async with service.stream([user_msg("via-stream")]) as stream:
+        assert isinstance(stream, AgentEventStream)
+        assert stream.closed is False
+        assert stream.result is None
+        async for ev in stream:
+            streamed.append(ev)
+
+    assert [ev.kind for ev in streamed] == ["run_started", "finished"]
+    assert isinstance(streamed[-1], FinishedEvent)
+    assert stream.closed is True
+    assert stream.result == streamed[-1].result
+    with pytest.raises(StopAsyncIteration):
+        await stream.__anext__()
+    await assert_free_slots(semaphore, 1)
+
+
+@pytest.mark.parametrize("bad_queue_size", [0, -1, True, False, 1.5], ids=["zero", "neg", "true", "false", "float"])
+def test_stream_rejects_invalid_max_queue_size_synchronously(service_kwargs, bad_queue_size: Any):
+    """AgentService.stream() validates max_queue_size strictly and synchronously."""
+    service = AgentService(**service_kwargs, semaphore=asyncio.Semaphore(1))
+    with pytest.raises(ValueError, match="max_queue_size"):
+        service.stream([user_msg()], max_queue_size=bad_queue_size)
+
+
+async def test_stream_and_run_event_sink_validate_before_semaphore_and_trace(service_kwargs, trace_writer):
+    """Invalid stream() arguments and invalid run(event_sink=...) fail before slot acquisition and Trace creation."""
+    runner = FakeRunner()
+    semaphore = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=semaphore,
+        queue_timeout_seconds=0.05,
+        max_attachment_bytes=8,
+    )
+
+    oversized = BinaryContent(data=b"0123456789", media_type="image/png")
+
+    await semaphore.acquire()
+    try:
+        with pytest.raises(ValueError, match="Messages cannot be empty"):
+            service.stream([])
+        with pytest.raises(ValueError, match="max_attachment_bytes"):
+            service.stream([user_msg([oversized])])  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="metadata must be a Mapping"):
+            service.stream([user_msg()], metadata=["bad"])  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="explicit postcondition override"):
+            service.stream([user_msg()], postcondition_name="orphan")
+        with pytest.raises(TypeError, match="event_sink"):
+            await service.run([user_msg()], event_sink="not-a-sink")  # type: ignore[arg-type]
+    finally:
+        semaphore.release()
+
+    assert trace_writer.flush()
+    assert runner.calls == []
+    assert list(trace_writer.runs_dir.glob("*.jsonl")) == []
+    await assert_free_slots(semaphore, 1)
+
+
+async def test_stream_synchronously_snapshots_nested_messages_and_metadata_before_iteration(service_kwargs):
+    """Mutating messages, nested multimodal dicts/lists, small buffers, or metadata between stream() and async for does not affect the run."""
+    runner = FakeRunner()
+    service = AgentService(**{**service_kwargs, "runner": runner}, semaphore=asyncio.Semaphore(1))
+
+    img_part: dict[str, Any] = {"type": "image_url", "image_url": {"url": "https://example.test/orig.png"}}
+    small_ba = bytearray(b"orig-bytes")
+    bin_meta: dict[str, Any] = {"labels": ["l1"]}
+    native_bin = BinaryContent(data=b"x", media_type="image/png", vendor_metadata=bin_meta)
+    object.__setattr__(native_bin, "data", small_ba)
+
+    content_list: list[Any] = [img_part, native_bin]
+    messages = [user_msg(content_list)]  # type: ignore[arg-type]
+    meta = {"tenant": "t-orig"}
+
+    stream = service.stream(messages, metadata=meta)
+
+    # Mutate all caller inputs BEFORE iteration begins
+    messages.append(user_msg("injected", role="system"))
+    content_list.append("mutated-tail")
+    img_part["image_url"]["url"] = "https://evil.test/mutated.png"
+    small_ba[:] = b"0000000000"
+    bin_meta["labels"].append("mutated")
+    meta["tenant"] = "t-mutated"
+
+    async with stream:
+        events = [ev async for ev in stream]
+
+    assert [ev.kind for ev in events] == ["run_started", "finished"]
+    task = runner.calls[0]["task"]
+    assert task.metadata == {"tenant": "t-orig"}
+    assert len(task.initial_messages) == 1
+    parts = task.initial_messages[0]["content"]
+    assert len(parts) == 2
+    assert parts[0] == {"type": "image_url", "image_url": {"url": "https://example.test/orig.png"}}
+    assert isinstance(parts[1], BinaryContent)
+    assert type(parts[1].data) is bytes and parts[1].data == b"orig-bytes"
+    assert parts[1].vendor_metadata == {"labels": ["l1"]}
+
+
+async def test_stream_lazy_start_aclose_before_iteration_skips_semaphore_and_trace(service_kwargs, trace_writer):
+    """Closing an uniterated AgentEventStream never acquires concurrency slots or creates Trace files."""
+    runner = FakeRunner()
+    semaphore = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=semaphore,
+        queue_timeout_seconds=0.05,
+    )
+
+    await semaphore.acquire()
+    try:
+        async with service.stream([user_msg("never-started")]) as stream:
+            assert stream.closed is False
+            assert stream.result is None
+        assert stream.closed is True
+        assert stream.result is None
+
+        s2 = service.stream([user_msg("also-never-started")])
+        await s2.aclose()
+        assert s2.closed is True
+        with pytest.raises(StopAsyncIteration):
+            await s2.__anext__()
+    finally:
+        semaphore.release()
+
+    assert trace_writer.flush()
+    assert runner.calls == []
+    assert list(trace_writer.runs_dir.glob("*.jsonl")) == []
+    await assert_free_slots(semaphore, 1)
+
+
+async def test_failing_event_sink_is_fail_open_without_affecting_budget_or_trace(trace_writer, caplog):
+    """A raising EventSink does not abort the run or alter Budget or JSONL Trace records."""
+    runner = build_pydantic_runner(
+        model=make_text_model("ok-despite-sink"),
+        tools=[],
+        registry=ToolRegistry([]),
+        policy=AgentPolicy(empty_limit=1, repeat_limit=1),
+        max_steps=2,
+    )
+    service = AgentService(
+        runner=runner,
+        system_prompt="sys",
+        trace_writer=trace_writer,
+        budget_limits=BudgetLimits(max_steps=2, max_seconds=10.0, max_tokens=2000, max_cost=0.0),
+        semaphore=asyncio.Semaphore(1),
+        agent_name="resilient_agent",
+    )
+
+    class _ExplodingSink:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def on_event(self, event: AgentEvent) -> None:
+            del event
+            self.calls += 1
+            raise RuntimeError("sink exploded")
+
+    sink = _ExplodingSink()
+    with caplog.at_level(logging.WARNING, logger="det_spine.domain.events"):
+        result = await service.run([user_msg("hi")], event_sink=sink)
+
+    assert trace_writer.flush()
+    assert result.reason is TerminationReason.DONE_UNVERIFIED
+    assert result.answer == "ok-despite-sink"
+    assert result.steps == 1
+    assert result.tokens == 15
+    assert sink.calls == 3  # run_started, step_started, finished
+    assert result.trace_path is not None
+    records = read_jsonl(result.trace_path)
+    assert [r["t"] for r in records] == ["step", "finish"]
+    assert len([r for r in caplog.records if getattr(r, "error_code", None) == "event_sink_error"]) == 3
+
+
+async def test_stream_backpressure_with_max_queue_size_1_preserves_finished_event(service_kwargs):
+    """Bounded queue with max_queue_size=1 applies backpressure to the producer and still delivers FinishedEvent."""
+    emitted_steps: list[int] = []
+
+    class _BurstStreamingRunner:
+        async def run(self, task: Task, *, trace: Trace) -> AgentResult:
+            del task, trace
+            return fake_result()
+
+        async def run_streaming(self, task: Task, *, trace: Trace, event_sink: EventSink) -> AgentResult:
+            del task
+            await emit_agent_event(event_sink, RunStartedEvent(run_id=trace.run_id, agent_name=trace.agent_name))
+            for step in range(1, 6):
+                await emit_agent_event(
+                    event_sink,
+                    StepStartedEvent(run_id=trace.run_id, agent_name=trace.agent_name, step=step),
+                )
+                emitted_steps.append(step)
+            res = fake_result()
+            await emit_agent_event(
+                event_sink,
+                FinishedEvent(run_id=trace.run_id, agent_name=trace.agent_name, status="completed", result=res),
+            )
+            return res
+
+    runner = _BurstStreamingRunner()
+    assert isinstance(runner, StreamingAgentRunner) is True
+
+    service = AgentService(**{**service_kwargs, "runner": runner}, semaphore=asyncio.Semaphore(1))
+
+    received: list[AgentEvent] = []
+    async with service.stream([user_msg("burst")], max_queue_size=1) as stream:
+        first = await stream.__anext__()
+        received.append(first)
+        assert isinstance(first, RunStartedEvent)
+
+        # Let producer run while consumer is paused: max_queue_size=1 must stall it before finishing all 5 steps
+        await asyncio.sleep(0.02)
+        assert len(emitted_steps) <= 2
+
+        async for ev in stream:
+            received.append(ev)
+
+    assert [ev.kind for ev in received] == [
+        "run_started",
+        "step_started",
+        "step_started",
+        "step_started",
+        "step_started",
+        "step_started",
+        "finished",
+    ]
+    assert [ev.step for ev in received if isinstance(ev, StepStartedEvent)] == [1, 2, 3, 4, 5]
+    assert isinstance(received[-1], FinishedEvent)
+    assert received[-1].status == "completed"
+    assert stream.result == received[-1].result
+
+
+@pytest.mark.parametrize("close_mode", ["async_with", "aclosing"])
+async def test_stream_early_exit_cancels_producer_and_frees_resources(service_kwargs, trace_writer, close_mode: str):
+    """Exiting early via async with or contextlib.aclosing cancels producer and frees both semaphores, Trace, and ContextVar."""
+    producer_cancelled = asyncio.Event()
+
+    class _InfiniteStreamingRunner:
+        async def run(self, task: Task, *, trace: Trace) -> AgentResult:
+            del task, trace
+            return fake_result()
+
+        async def run_streaming(self, task: Task, *, trace: Trace, event_sink: EventSink) -> AgentResult:
+            del task
+            assert get_current_run_id() == trace.run_id
+            await emit_agent_event(event_sink, RunStartedEvent(run_id=trace.run_id, agent_name=trace.agent_name))
+            try:
+                for step in range(1, 100):
+                    await emit_agent_event(
+                        event_sink,
+                        StepStartedEvent(run_id=trace.run_id, agent_name=trace.agent_name, step=step),
+                    )
+                    await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                producer_cancelled.set()
+                raise
+            return fake_result()
+
+    global_sem = asyncio.Semaphore(1)
+    agent_sem = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": _InfiniteStreamingRunner()},
+        semaphore=global_sem,
+        agent_semaphore=agent_sem,
+        agent_name="early_exit_agent",
+    )
+
+    with assert_no_resource_warnings():
+        with bind_run_id("outer-stream-id"):
+            raw_stream = service.stream([user_msg("stop-early")], max_queue_size=1)
+            cm = raw_stream if close_mode == "async_with" else contextlib.aclosing(raw_stream)
+            async with cm as stream:
+                seen = 0
+                async for ev in stream:
+                    seen += 1
+                    if seen == 2:
+                        assert isinstance(ev, StepStartedEvent)
+                        break
+
+            assert raw_stream.closed is True
+            assert producer_cancelled.is_set()
+            assert get_current_run_id() == "outer-stream-id"
+
+    assert get_current_run_id() is None
+    await assert_free_slots(agent_sem, 1)
+    await assert_free_slots(global_sem, 1)
+    assert trace_writer.flush()
+    assert not trace_writer._active_runs
+
+
+async def test_stream_unhandled_runner_exception_emits_failed_event_and_reraises(service_kwargs, trace_writer):
+    """Unhandled runner exception emits FinishedEvent(status='failed', error_code=...), then reraises and closes Trace."""
+    secret_msg = "SECRET-STREAM-RUNNER-CRASH"
+
+    async def _boom(*, task: Task, trace: Trace) -> AgentResult:
+        del task, trace
+        raise RuntimeError(secret_msg)
+
+    runner = FakeRunner(_boom)
+    semaphore = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=semaphore,
+        agent_name="failing_stream_agent",
+    )
+
+    received: list[AgentEvent] = []
+    with assert_no_resource_warnings():
+        with pytest.raises(RuntimeError, match=secret_msg):
+            async with service.stream([user_msg("crash")]) as stream:
+                async for ev in stream:
+                    received.append(ev)
+
+    assert stream.closed is True
+    assert stream.result is None
+    assert [ev.kind for ev in received] == ["run_started", "finished"]
+    assert isinstance(received[-1], FinishedEvent)
+    assert received[-1].status == "failed"
+    assert received[-1].result is None
+    assert received[-1].error_code == "RuntimeError"
+    assert secret_msg not in repr(received)
+
+    trace = runner.calls[0]["trace"]
+    assert trace.closed is True
+    assert trace_writer.flush()
+    assert trace.path is not None
+    assert secret_msg not in trace.path.read_text(encoding="utf-8")
+    records = read_jsonl(trace.path)
+    assert len(records) == 1 and records[0]["t"] == "unexpected_error"
+    await assert_free_slots(semaphore, 1)
+
+
+async def test_stream_queue_timeout_raises_without_events_or_slot_leak(service_kwargs, trace_writer):
+    """AgentService.stream() raises AgentQueueTimeoutError on slot timeout without emitting events or leaking slots."""
+    runner = FakeRunner()
+    semaphore = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=semaphore,
+        queue_timeout_seconds=0.05,
+    )
+
+    await semaphore.acquire()
+    received: list[AgentEvent] = []
+    try:
+        with pytest.raises(AgentQueueTimeoutError):
+            async with service.stream([user_msg("timeout")]) as stream:
+                async for ev in stream:
+                    received.append(ev)
+    finally:
+        semaphore.release()
+
+    assert received == []
+    assert stream.closed is True
+    assert stream.result is None
+    assert runner.calls == []
+    assert trace_writer.flush()
+    assert list(trace_writer.runs_dir.glob("*.jsonl")) == []
     await assert_free_slots(semaphore, 1)

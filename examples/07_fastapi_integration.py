@@ -1,5 +1,5 @@
 """
-Example 07: FastAPI integration with lifespan management, run_id correlation, and queue backpressure.
+Example 07: FastAPI integration with lifespan management, SSE streaming, run_id correlation, and queue backpressure.
 
 Demonstrates:
   1. Lifespan resource management: initializes AsyncOpenAI(timeout=None, max_retries=0),
@@ -11,6 +11,9 @@ Demonstrates:
      into a takes_context=True tool without exposing it in the LLM schema or JSONL trace.
   4. Outcome handling & backpressure: exposes result.verified alongside termination_reason and
      maps AgentQueueTimeoutError to HTTP 503 Service Unavailable with Retry-After.
+  5. Lifecycle SSE streaming (/chat/stream): streams structured AgentEvent frames over
+     `async with agent_service.stream(...) as events:` and cancels the in-flight run cleanly
+     (releasing concurrency semaphores and Trace) when the client disconnects.
 
 Additional dependencies (not bundled with det_spine):
   fastapi, uvicorn (loaded on demand via `uv run --with fastapi --with uvicorn ...` or installed in your environment)
@@ -26,33 +29,41 @@ Environment variables:
 Run:
   uv run --with fastapi --with uvicorn python examples/07_fastapi_integration.py
 
-Example request:
+Example requests:
   curl -X POST http://127.0.0.1:8000/chat \
+    -H "Content-Type: application/json" \
+    -H "X-Tenant-ID: acme-corp" \
+    -d '{"messages": [{"role": "user", "content": "Check my API quota and current UTC time."}]}'
+
+  curl -N -X POST http://127.0.0.1:8000/chat/stream \
     -H "Content-Type: application/json" \
     -H "X-Tenant-ID: acme-corp" \
     -d '{"messages": [{"role": "user", "content": "Check my API quota and current UTC time."}]}'
 """
 
+import dataclasses
+import json
 import logging
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-import uvicorn
-from fastapi import Depends, FastAPI, Header, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
 from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field
 
 from det_spine import (
     AgentConfig,
+    AgentEvent,
     AgentPolicy,
     AgentQueueTimeoutError,
     AgentService,
     BudgetLimits,
     Finalization,
+    FinishedEvent,
     ModelSettings,
     RunIdLogFilter,
     TariffRates,
@@ -127,7 +138,7 @@ ASSISTANT_PROMPT = (
 )
 
 
-# --- HTTP schemas ---------------------------------------------------------
+# --- HTTP & SSE schemas ---------------------------------------------------
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1)
@@ -154,6 +165,86 @@ class ChatResponse(BaseModel):
     verified: bool
     finalization: Finalization
     usage: ChatUsage
+
+
+def format_sse_frame(event_name: str, data: dict[str, Any]) -> str:
+    """Encode a single Server-Sent Events (SSE) frame."""
+    return f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def serialize_agent_event(event: AgentEvent) -> dict[str, Any]:
+    """Serialize a lifecycle AgentEvent into a JSON-compatible dictionary without server file paths."""
+    if isinstance(event, FinishedEvent):
+        response_payload: dict[str, Any] | None = None
+        if event.result is not None:
+            res = event.result
+            response_payload = ChatResponse(
+                run_id=res.run_id,
+                content=res.answer,
+                termination_reason=res.reason,
+                verified=res.verified,
+                finalization=res.finalization,
+                usage=ChatUsage(
+                    steps=res.steps,
+                    tokens=res.tokens,
+                    cost=res.cost,
+                    seconds=res.seconds,
+                ),
+            ).model_dump(mode="json")
+        return {
+            "kind": event.kind,
+            "run_id": event.run_id,
+            "agent_name": event.agent_name,
+            "status": event.status,
+            "error_code": event.error_code,
+            "response": response_payload,
+        }
+
+    return {field.name: getattr(event, field.name) for field in dataclasses.fields(event)}
+
+
+async def stream_chat_sse(
+        agent_service: AgentService,
+        messages: Sequence[ChatMessage],
+        *,
+        tenant_id: str = "demo-tenant",
+        request: Request | None = None,
+) -> AsyncGenerator[str]:
+    """Stream lifecycle SSE frames over ``async with agent_service.stream(...) as events:``."""
+    try:
+        async with agent_service.stream(
+                messages,
+                metadata={"tenant_id": tenant_id},
+        ) as events:
+            async for event in events:
+                if request is not None and await request.is_disconnected():
+                    logger.info(
+                        "SSE client disconnected; cancelling run",
+                        extra={"run_id": event.run_id},
+                    )
+                    break
+                yield format_sse_frame(event.kind, serialize_agent_event(event))
+
+            if events.result is not None:
+                res = events.result
+                logger.info(
+                    "Chat stream completed | reason=%s | verified=%s | steps=%s | cost=%.6f",
+                    res.reason.value,
+                    res.verified,
+                    res.steps,
+                    res.cost,
+                    extra={"run_id": res.run_id},
+                )
+    except AgentQueueTimeoutError as exc:
+        logger.warning("Agent queue timeout on /chat/stream: %s", exc)
+        yield format_sse_frame(
+            "error",
+            {
+                "kind": "error",
+                "error_code": "queue_timeout",
+                "detail": "Agent is currently busy; please retry shortly.",
+            },
+        )
 
 
 # --- FastAPI lifecycle & DI -----------------------------------------------
@@ -293,7 +384,36 @@ async def chat(
     )
 
 
-if __name__ == "__main__":
+@app.post("/chat/stream")
+async def chat_stream(
+        payload: ChatRequest,
+        request: Request,
+        background_tasks: BackgroundTasks,
+        tenant_id: str = Header(default="demo-tenant", alias="X-Tenant-ID"),
+        agent_service: AgentService = Depends(get_agent_service),
+) -> StreamingResponse:
+    sse_iterator = stream_chat_sse(
+        agent_service,
+        payload.messages,
+        tenant_id=tenant_id,
+        request=request,
+    )
+    # Guarantee async generator closure even if client disconnect cancels between yields.
+    background_tasks.add_task(sse_iterator.aclose)
+    return StreamingResponse(
+        sse_iterator,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+        background=background_tasks,
+    )
+
+
+def main() -> None:
+    import uvicorn
+
     # Pass log_config=None so uvicorn does not overwrite the RunIdLogFilter handler.
     uvicorn.run(
         app,
@@ -301,3 +421,7 @@ if __name__ == "__main__":
         port=int(os.getenv("PORT", "8000")),
         log_config=None,
     )
+
+
+if __name__ == "__main__":
+    main()

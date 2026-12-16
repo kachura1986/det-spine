@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from det_spine.context.context_window import (
     DEFAULT_CONTEXT_LIMITS,
+    DEFAULT_MAX_ATTACHMENT_BYTES,
     MAX_ESTIMATED_CHARS,
     MULTIMODAL_PART_WEIGHT,
     RESERVED_OUTPUT_CHARS,
@@ -56,6 +57,18 @@ def test_context_limits_chars_per_token_accepts_floats_and_rejects_bool_or_non_f
     for bad_value in (-0.5, math.nan, math.inf, -math.inf, True, False):
         with pytest.raises(ValidationError, match="chars_per_token"):
             ContextLimits(chars_per_token=bad_value)  # type: ignore[arg-type]
+
+
+def test_context_limits_max_attachment_bytes_default_none_and_validation():
+    """max_attachment_bytes defaults to 20 MiB, allows None or positive int, and rejects 0, negatives, bools, floats, and strings."""
+    assert DEFAULT_MAX_ATTACHMENT_BYTES == 20 * 1024 * 1024
+    assert DEFAULT_CONTEXT_LIMITS.max_attachment_bytes == DEFAULT_MAX_ATTACHMENT_BYTES
+    assert ContextLimits(max_attachment_bytes=None).max_attachment_bytes is None
+    assert ContextLimits(max_attachment_bytes=1024).max_attachment_bytes == 1024
+
+    for bad_value in (0, -1, True, False, 1.0, 1.5, "1024"):
+        with pytest.raises(ValidationError, match="max_attachment_bytes"):
+            ContextLimits(max_attachment_bytes=bad_value)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(

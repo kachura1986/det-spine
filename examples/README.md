@@ -1,6 +1,6 @@
 # `det_spine` Examples
 
-Self-contained runnable scenarios covering `det_spine` from basic tool-less classification to NL2SQL with dynamic `postcondition` verification, PII-minimized trace auditing, YAML multi-agent composition, hybrid Push + Pull dynamic tool search, and FastAPI HTTP integration.
+Self-contained runnable scenarios covering `det_spine` from basic tool-less classification to NL2SQL with dynamic `postcondition` verification, PII-minimized trace auditing, YAML multi-agent composition, hybrid Push + Pull dynamic tool search, and FastAPI HTTP & SSE integration.
 
 ## Installation & Environment Variables
 
@@ -37,6 +37,6 @@ Run commands below assume the repository root as the working directory.
 | [`04_nl2sql_and_zero_pii_trace.py`](./04_nl2sql_and_zero_pii_trace.py) | Read-only NL2SQL analyst with grounded-number verification and disk PII-minimized trace audit | Guardrails in `args_model`, per-run `service.run(..., postcondition=...)`, `result.verified`, `TraceWriter`, `args_hash` / `args_keys` | `uv run python examples/04_nl2sql_and_zero_pii_trace.py` |
 | [`05_yaml_multi_agent.py`](./05_yaml_multi_agent.py) (+ [`agents.yaml`](./agents.yaml)) | Multi-agent composition from YAML and multi-turn conversation history (`user` + `assistant`) | `build_agent_services_from_yaml`, shared `postconditions` catalog, multi-turn `messages` | `uv run python examples/05_yaml_multi_agent.py` |
 | [`06_dynamic_tool_search.py`](./06_dynamic_tool_search.py) | Hybrid Push + Pull dynamic tool search across 25 enterprise entity tools with fallback resilience and PII-minimized trace audit | `create_tool_search_toolset`, `InMemoryBM25SearchBackend`, `ToolContext`, `concurrency_safe`, `toolset_resolve_error` | `uv run python examples/06_dynamic_tool_search.py` |
-| [`07_fastapi_integration.py`](./07_fastapi_integration.py) | HTTP API embedding with FastAPI `lifespan`, `run_id` log/header correlation, tenant metadata, and `503` backpressure | `RunIdLogFilter`, `get_current_run_id`, `AgentQueueTimeoutError`, `ToolContext`, `Tool(strict=True)`, `result.verified` | `uv run --with fastapi --with uvicorn python examples/07_fastapi_integration.py` |
+| [`07_fastapi_integration.py`](./07_fastapi_integration.py) | HTTP & `/chat/stream` SSE embedding with FastAPI `lifespan`, client-disconnect cancellation, `run_id` log/header correlation, tenant metadata, and `503` backpressure | `AgentService.stream()`, `AgentEvent`, `RunIdLogFilter`, `get_current_run_id`, `AgentQueueTimeoutError`, `ToolContext`, `Tool(strict=True)` | `uv run --with fastapi --with uvicorn python examples/07_fastapi_integration.py` |
 
 For JSONL trace fields, `TraceWriter` limits, and production `TerminationReason` / exception routing guidelines, see [JSONL Trace Anatomy & `TraceWriter` Limits](../docs/manual.md#jsonl-trace-anatomy--tracewriter-limits) and [Routing Outcomes in Production](../docs/manual.md#routing-outcomes-in-production).

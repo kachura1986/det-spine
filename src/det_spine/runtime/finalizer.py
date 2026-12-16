@@ -16,7 +16,7 @@ from pydantic_ai.models import Model, ModelRequestParameters
 
 from .._context import get_current_run_id
 from ..context import ContextOverflow
-from ..domain import MIN_EXPECTED_TOKENS, Finalization, Reply
+from ..domain import MIN_EXPECTED_TOKENS, Finalization, FinalizingEvent, Reply, emit_agent_event
 from .deps import PydanticRunDeps
 from .history import ensure_system_instructions, messages_to_canonical_history, prepare_model_history
 from .models import resolve_model_settings
@@ -137,16 +137,27 @@ async def finalize_after_max_steps(
     """
     Perform one bounded tool-less synthesis call after ``max_steps``; fall back deterministically on failure.
 
-    CONTRACT: does not increment ``budget.steps``, checks remaining wall-clock and ``MIN_EXPECTED_TOKENS`` pre-flight,
-    closes any unpaired ``ToolCallPart`` before trimming, clamps per-call ``max_tokens`` to
-    ``budget.remaining_tokens()``, retries transient failures according to ``deps.llm.retry_settings``, records
-    ``trace.finalize`` on success (plus ``finalization_overrun`` if cost/tokens/time crossed limits), and emits exactly
-    one ``finalization_fallback`` event on fallback. This is the only call site that may bypass ``Budget.can_start_step()``.
+    CONTRACT: does not increment ``budget.steps``, emits :class:`~det_spine.domain.FinalizingEvent`, checks remaining
+    wall-clock and ``MIN_EXPECTED_TOKENS`` pre-flight, closes any unpaired ``ToolCallPart`` before trimming, clamps
+    per-call ``max_tokens`` to ``budget.remaining_tokens()``, retries transient failures according to
+    ``deps.llm.retry_settings``, records ``trace.finalize`` on success (plus ``finalization_overrun`` if
+    cost/tokens/time crossed limits), and emits exactly one ``finalization_fallback`` event on fallback. This is the
+    only call site that may bypass ``Budget.can_start_step()``.
     """
     budget = deps.budget
     llm = deps.llm
     pending_observation = deps.progress.pending_postcondition_observation
     deps.progress.pending_postcondition_observation = None
+
+    if deps.event_sink is not None:
+        await emit_agent_event(
+            deps.event_sink,
+            FinalizingEvent(
+                run_id=deps.trace.run_id,
+                agent_name=deps.trace.agent_name,
+                step=budget.steps,
+            ),
+        )
 
     if budget.remaining_seconds() <= 0 or budget.remaining_tokens() < MIN_EXPECTED_TOKENS:
         return fallback_only(deps=deps, captured=captured, message='budget_exhausted')

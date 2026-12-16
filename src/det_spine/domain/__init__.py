@@ -1,4 +1,16 @@
 from .budget import MIN_EXPECTED_TOKENS, Budget, BudgetLimits, TariffRates
+from .events import (
+    AgentEvent,
+    EventSink,
+    FinalizingEvent,
+    FinishedEvent,
+    PostconditionCheckedEvent,
+    RunStartedEvent,
+    StepStartedEvent,
+    ToolFinishedEvent,
+    ToolStartedEvent,
+    emit_agent_event,
+)
 from .policy import (
     DEFAULT_MAX_TOOL_CALLS_PER_STEP,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -6,33 +18,67 @@ from .policy import (
     AgentPolicy,
     RetrySettings,
 )
-from .postcondition import Postcondition, evaluate_postcondition, resolve_postcondition_name, validate_postcondition
+from .postcondition import (
+    AsyncPostcondition,
+    Postcondition,
+    PostconditionFn,
+    PostconditionInput,
+    PostconditionSpec,
+    evaluate_postcondition,
+    evaluate_postcondition_async,
+    resolve_postcondition_name,
+    validate_postcondition,
+    validate_postcondition_input,
+)
 from .reason import Finalization, TerminationReason
 from .result import AgentResult
-from .task import Task, validate_initial_messages
+from .task import (
+    LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES,
+    Task,
+    snapshot_initial_messages_async,
+    validate_initial_messages,
+)
 from .types import IncompleteReason, ReasoningEffort, Reply, ToolCall
 
 __all__ = [
     'DEFAULT_MAX_TOOL_CALLS_PER_STEP',
     'DEFAULT_REQUEST_TIMEOUT_SECONDS',
     'DEFAULT_RETRY_SETTINGS',
+    'LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES',
     'MIN_EXPECTED_TOKENS',
+    'AgentEvent',
     'AgentPolicy',
     'AgentResult',
+    'AsyncPostcondition',
     'Budget',
     'BudgetLimits',
+    'EventSink',
     'Finalization',
+    'FinalizingEvent',
+    'FinishedEvent',
     'IncompleteReason',
     'Postcondition',
+    'PostconditionCheckedEvent',
+    'PostconditionFn',
+    'PostconditionInput',
+    'PostconditionSpec',
     'ReasoningEffort',
     'Reply',
     'RetrySettings',
+    'RunStartedEvent',
+    'StepStartedEvent',
     'TariffRates',
     'Task',
     'TerminationReason',
     'ToolCall',
+    'ToolFinishedEvent',
+    'ToolStartedEvent',
+    'emit_agent_event',
     'evaluate_postcondition',
+    'evaluate_postcondition_async',
     'resolve_postcondition_name',
+    'snapshot_initial_messages_async',
     'validate_initial_messages',
     'validate_postcondition',
+    'validate_postcondition_input',
 ]

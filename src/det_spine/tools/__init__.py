@@ -7,13 +7,23 @@ from .search import (
     ToolSearchEntry,
     create_tool_search_toolset,
 )
-from .tool import Tool, ToolDomainError, ToolError, ToolErrorCode, ToolOutput, ToolResult, ToolStatus
+from .tool import (
+    TemporaryFailureLogLevel,
+    Tool,
+    ToolDomainError,
+    ToolError,
+    ToolErrorCode,
+    ToolOutput,
+    ToolResult,
+    ToolStatus,
+)
 from .toolset import ToolResolver, ToolSelectContext, Toolset, ToolsetMode
 
 __all__ = [
     'InMemoryBM25SearchBackend',
     'create_base_tools',
     'create_tool_search_toolset',
+    'TemporaryFailureLogLevel',
     'Tool',
     'ToolContext',
     'ToolDomainError',

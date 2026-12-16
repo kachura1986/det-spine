@@ -1,21 +1,27 @@
+import asyncio
 import logging
 import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal, cast
 
 from pydantic_ai import ModelRetry, RunContext
 from pydantic_ai.messages import ModelResponse, TextPart, ThinkingPart, ToolCallPart
 
 from .._context import get_current_run_id
-from .._utils import strip_reasoning_tags
+from .._utils import is_async_callable, strip_reasoning_tags
 from ..domain import (
     IncompleteReason,
+    Postcondition,
+    PostconditionCheckedEvent,
+    PostconditionSpec,
     TariffRates,
     TerminationReason,
     ToolCall,
+    emit_agent_event,
     evaluate_postcondition,
+    evaluate_postcondition_async,
     resolve_postcondition_name,
 )
 from ._internal import _PostconditionAbort, _TerminationAbort
@@ -233,13 +239,63 @@ def normalize_model_response(
     return cleaned_response, cleaned_text, tool_calls, incomplete_reason
 
 
-def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
+async def _record_postcondition_error(
+        *,
+        deps: PydanticRunDeps,
+        rule: str,
+        attempt: int,
+        retries: int,
+        remaining_retries: int,
+        cleaned_answer: str,
+        exc: Exception,
+        t0: float,
+        log_message: str = 'Postcondition verification failed.',
+) -> _PostconditionAbort:
+    """Log, trace, emit event for a postcondition error, update attempt count, and build ``_PostconditionAbort``."""
+    budget = deps.budget
+    latency_ms = elapsed_ms(t0)
+    log_internal_exception(log_message, exc, step=budget.steps)
+    deps.trace.postcondition_error(
+        step=budget.steps,
+        rule=rule,
+        attempt=attempt,
+        retries=retries,
+        remaining_retries=remaining_retries,
+        exc=exc,
+        latency_ms=latency_ms,
+        budget=budget,
+    )
+    deps.progress.postcondition_attempts = attempt
+    if deps.event_sink is not None:
+        await emit_agent_event(
+            deps.event_sink,
+            PostconditionCheckedEvent(
+                run_id=deps.trace.run_id,
+                agent_name=deps.trace.agent_name,
+                step=budget.steps,
+                rule=rule,
+                status='error',
+                attempt=attempt,
+                retries=retries,
+                remaining_retries=remaining_retries,
+                duration_ms=latency_ms,
+            ),
+        )
+    return _PostconditionAbort(cleaned_answer)
+
+
+async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
     """
     Validate candidate final answers against pending retry observations and ``Task.postcondition``.
 
-    CONTRACT: preserves the candidate answer via ``_PostconditionAbort`` if the postcondition callable raises,
-    and via ``_TerminationAbort(TerminationReason.POSTCONDITION_FAILED, answer=...)`` when retries exceed
-    ``policy.postcondition_limit``.
+    CONTRACT: supports synchronous callables, async callables, and :class:`~det_spine.domain.PostconditionSpec`.
+    Async verifiers run under nested ``asyncio.timeout(budget.remaining_seconds())`` and optional
+    ``asyncio.timeout(spec.timeout_seconds)`` scopes to distinguish run wall-clock exhaustion
+    (``_TerminationAbort(TerminationReason.BUDGET_TIME)`` with ``answer=None``), individual rule timeout
+    (``_PostconditionAbort`` preserving the candidate answer), and internal ``TimeoutError`` raised by the
+    verifier itself (``_PostconditionAbort``). Preserves the candidate answer via ``_PostconditionAbort`` on
+    any verifier exception, and via ``_TerminationAbort(TerminationReason.POSTCONDITION_FAILED, answer=...)``
+    when retries exceed ``policy.postcondition_limit``.
     """
     deps = ctx.deps
     progress = deps.progress
@@ -251,11 +307,12 @@ def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
 
     cleaned_answer = strip_reasoning_tags(answer)
 
-    if deps.task.postcondition is None:
+    postcondition = deps.task.postcondition
+    if postcondition is None:
         return cleaned_answer
 
     budget = deps.budget
-    rule = resolve_postcondition_name(deps.task.postcondition, deps.task.postcondition_name)
+    rule = resolve_postcondition_name(postcondition, deps.task.postcondition_name)
     retries = progress.postcondition_attempts
     attempt = retries + 1
     postcondition_limit = deps.policy.postcondition_limit
@@ -263,32 +320,93 @@ def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
     if postcondition_limit is not None:
         remaining_retries = min(remaining_retries, max(0, postcondition_limit - retries))
 
-    t0 = time.monotonic()
-    try:
-        ok, note = evaluate_postcondition(deps.task.postcondition, cleaned_answer)
-    except Exception as exc:
-        latency_ms = elapsed_ms(t0)
-        log_internal_exception('Postcondition verification failed.', exc, step=budget.steps)
-        deps.trace.postcondition_error(
-            step=budget.steps,
-            rule=rule,
-            attempt=attempt,
-            retries=retries,
-            remaining_retries=remaining_retries,
-            exc=exc,
-            latency_ms=latency_ms,
-            budget=budget,
-        )
-        progress.postcondition_attempts = attempt
-        raise _PostconditionAbort(cleaned_answer) from exc
+    if isinstance(postcondition, PostconditionSpec):
+        verifier_fn = postcondition.fn
+        spec_timeout = postcondition.timeout_seconds
+        is_async = postcondition.is_async
+    else:
+        verifier_fn = postcondition
+        spec_timeout = None
+        is_async = is_async_callable(postcondition)
+
+    if not is_async:
+        t0 = time.monotonic()
+        try:
+            ok, note = evaluate_postcondition(cast(Postcondition, verifier_fn), cleaned_answer)
+        except Exception as exc:
+            raise await _record_postcondition_error(
+                deps=deps,
+                rule=rule,
+                attempt=attempt,
+                retries=retries,
+                remaining_retries=remaining_retries,
+                cleaned_answer=cleaned_answer,
+                exc=exc,
+                t0=t0,
+            ) from exc
+    else:
+        remaining = budget.remaining_seconds()
+        if remaining <= 0:
+            raise _TerminationAbort(TerminationReason.BUDGET_TIME)
+
+        budget_cm: asyncio.Timeout | None = None
+        spec_cm: asyncio.Timeout | None = None
+        t0 = time.monotonic()
+        try:
+            async with asyncio.timeout(remaining) as budget_cm:
+                if spec_timeout is not None:
+                    async with asyncio.timeout(spec_timeout) as spec_cm:
+                        ok, note = await evaluate_postcondition_async(verifier_fn, cleaned_answer)
+                else:
+                    ok, note = await evaluate_postcondition_async(verifier_fn, cleaned_answer)
+        except TimeoutError as exc:
+            latency_ms = elapsed_ms(t0)
+            if (budget_cm is not None and budget_cm.expired()) or budget.remaining_seconds() <= 0:
+                deps.trace.error(
+                    step=budget.steps,
+                    kind='budget_time',
+                    message=type(exc).__name__,
+                    latency_ms=latency_ms,
+                    budget=budget,
+                )
+                raise _TerminationAbort(TerminationReason.BUDGET_TIME) from exc
+
+            log_message = (
+                'Postcondition verification timed out.'
+                if spec_cm is not None and spec_cm.expired()
+                else 'Postcondition verification failed.'
+            )
+            raise await _record_postcondition_error(
+                deps=deps,
+                rule=rule,
+                attempt=attempt,
+                retries=retries,
+                remaining_retries=remaining_retries,
+                cleaned_answer=cleaned_answer,
+                exc=exc,
+                t0=t0,
+                log_message=log_message,
+            ) from exc
+        except Exception as exc:
+            raise await _record_postcondition_error(
+                deps=deps,
+                rule=rule,
+                attempt=attempt,
+                retries=retries,
+                remaining_retries=remaining_retries,
+                cleaned_answer=cleaned_answer,
+                exc=exc,
+                t0=t0,
+            ) from exc
 
     latency_ms = elapsed_ms(t0)
     progress.postcondition_attempts = attempt
 
+    status: Literal['passed', 'failed'] = 'passed' if ok else 'failed'
     deps.trace.postcondition(
         step=budget.steps,
         rule=rule,
-        status='passed' if ok else 'failed',
+        status=status,
         attempt=attempt,
         retries=retries,
         remaining_retries=remaining_retries,
@@ -296,6 +414,21 @@ def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
         latency_ms=latency_ms,
         budget=budget,
     )
+    if deps.event_sink is not None:
+        await emit_agent_event(
+            deps.event_sink,
+            PostconditionCheckedEvent(
+                run_id=deps.trace.run_id,
+                agent_name=deps.trace.agent_name,
+                step=budget.steps,
+                rule=rule,
+                status=status,
+                attempt=attempt,
+                retries=retries,
+                remaining_retries=remaining_retries,
+                duration_ms=latency_ms,
+            ),
+        )
 
     if ok:
         return cleaned_answer

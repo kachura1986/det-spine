@@ -1,9 +1,11 @@
 # Operational Manual
 
-Practical guidelines and runtime caveats for configuring parallel tools, tool contracts, providers, retries, context limits, dynamic tool search, JSONL tracing, logging correlation, reasoning models, and production outcome routing in `det_spine`.
+Practical guidelines and runtime caveats for configuring parallel tools, tool contracts, lifecycle event streaming, async postconditions, providers, retries, context and attachment limits, dynamic tool search, JSONL tracing, logging correlation, reasoning models, and production outcome routing in `det_spine`.
 
 - [Parallel Tools & Two-Level Concurrency](#parallel-tools--two-level-concurrency)
 - [Tool Contracts](#tool-contracts)
+- [Lifecycle Event Streaming](#lifecycle-event-streaming)
+- [Postconditions & Async Verification](#postconditions--async-verification)
 - [Providers, Retries & Fail-Closed Guardrails](#providers-retries--fail-closed-guardrails)
   - [Hardened Profile](#hardened-profile)
 - [Context Limits](#context-limits)
@@ -54,7 +56,7 @@ Enable `concurrency_safe=True` **only** when all of the following hold:
 
 ## Tool Contracts
 
-**Applies to:** `ToolDomainError`, `ToolErrorCode.DOMAIN_REFUSED`, `Tool(..., strict=True)`, and tool output truncation
+**Applies to:** `ToolDomainError`, `ToolErrorCode.DOMAIN_REFUSED`, `ToolSettings.temporary_failure_log_level`, `Tool(..., strict=True)`, and tool output truncation
 
 ### Controlled Business Refusals (`ToolDomainError`)
 
@@ -75,7 +77,11 @@ async def refund_order(order_id: str) -> str:
 ```
 
 - **Model & retry semantics:** `retryable=False` (default) caches the `(tool, args)` fingerprint in `failed_actions` and surfaces `ToolFailed` so identical retries are blocked; `retryable=True` surfaces `ModelRetry` without caching so the model can retry after `retry_after` seconds.
-- **Clean application logs:** Both raised/returned `ToolDomainError` and directly returned `ToolError` pass through `domain_refusal_result()` without `logger.error` tracebacks (preserving `is_user_message=True` for PII-minimized trace hashing): `ToolErrorCode.EXECUTION_FAILED` and `ToolErrorCode.TEMPORARY_FAILURE` log a `WARNING` on every call without `exc_info` — a deliberate operational trade-off so flapping upstreams remain visible at standard `INFO`/`WARNING` log levels without triggering `ERROR` tracebacks — while all other codes (including the default `ToolErrorCode.DOMAIN_REFUSED`, as well as `VALIDATION`) log at `DEBUG`, always with `run_id`, `tool`, `error_code`, and `retryable` in `extra`.
+- **Clean application logs & `temporary_failure_log_level`:** Both raised/returned `ToolDomainError` and directly returned `ToolError` pass through `domain_refusal_result()` without `logger.error` tracebacks (preserving `is_user_message=True` for PII-minimized trace hashing):
+  - `ToolErrorCode.EXECUTION_FAILED` always logs at `WARNING` without `exc_info`.
+  - `ToolErrorCode.TEMPORARY_FAILURE` logs without `exc_info` at `ToolSettings.temporary_failure_log_level` (`'warning' | 'info' | 'debug'`, default `'warning'`; also configurable directly on `ToolRegistry(..., temporary_failure_log_level=...)`). Lower it to `'info'` or `'debug'` in YAML (`tool_defaults: {temporary_failure_log_level: info}`) when transient domain/upstream flaps are expected and handled via retries.
+  - `ToolErrorCode.DOMAIN_REFUSED` (default) and `ToolErrorCode.VALIDATION` always log at `DEBUG`.
+  - **Scope boundary:** `temporary_failure_log_level` applies **only** to controlled `ToolError` returns and raised/returned `ToolDomainError` instances with `ToolErrorCode.TEMPORARY_FAILURE`. Uncaught exceptions classified as temporary (`TimeoutError`, `ConnectionError`, HTTP `429`/`5xx`) in `handle_execution_exception()` always log at `ERROR` with full `exc_info`.
 - **PII-minimized trace protection:** Because domain refusal messages often contain user or entity identifiers, `Trace.tool()` redacts `message` to `None` and stores only `error_hash` and `error_chars` computed from the model-facing `ToolError.message` *after* its 2,000-character truncation (unlike `unexpected_error` and `postcondition_error`, which hash the full `str(exc)`). `ToolErrorCode.UNKNOWN_TOOL` is forbidden on `ToolDomainError` and returned `ToolError` values.
 
 ### Strict Tool Schemas (`Tool.strict`)
@@ -95,6 +101,97 @@ Setting `Tool(..., strict=True)` forwards `strict=True` in the provider `ToolDef
   - **Lists:** drops trailing items and appends `{"_truncated": true, "returned": K, "total": N}` (preserving `total` across repeated history trims).
   - **Dicts:** recurses into the largest nested container first, then truncates long strings (`"...[truncated N chars]"`), then drops whole fields and records their names in `"_truncated_fields"` (or `"_truncated_fields_1"` on key collision).
 - **Rule of thumb:** Return `dict` or `list` from async tools whenever structured data may exceed `max_output_chars` or `ContextLimits.per_tool_msg_limit`.
+
+---
+
+## Lifecycle Event Streaming
+
+**Applies to:** `AgentService.stream()`, `AgentEventStream`, `AgentService.run(..., event_sink=...)`, `EventSink`, `AgentEvent`, and `StreamingAgentRunner`
+
+`det_spine` provides push- and pull-based **lifecycle event streaming** (run, step, tool, postcondition, finalization, and completion milestones) while keeping raw LLM token streaming out of scope so `<think>` stripping and `postcondition` verification finish before final output delivery.
+
+### Consuming `AgentService.stream()` Safely
+
+Always consume `AgentService.stream()` inside an `async with` block — or wrap it in `contextlib.aclosing(...)` when passing the iterator across generator boundaries:
+
+```python
+import contextlib
+from det_spine import FinishedEvent
+
+# Pattern 1: native async context manager
+async with service.stream(messages, metadata={"tenant_id": "acme"}) as events:
+    async for event in events:
+        if isinstance(event, FinishedEvent) and event.result is not None:
+            print(event.result.answer)
+
+# Pattern 2: stdlib contextlib.aclosing()
+async with contextlib.aclosing(service.stream(messages)) as events:
+    async for event in events:
+        if should_stop_early(event):
+            break
+```
+
+- **Guaranteed cleanup on early exit or disconnect:** Exiting `async with` or `contextlib.aclosing()` (via `break`, an exception, or an SSE/WebSocket client disconnect) immediately awaits `events.aclose()`, which cancels the background producer `asyncio.Task` and shields/awaits full resource teardown — releasing both `agent_semaphore` and global `semaphore`, closing `Trace` cleanly without `ResourceWarning`, and resetting the producer task's `run_id` `ContextVar` (without attempting to deliver `FinishedEvent` to an already-closed consumer).
+- **Lazy execution & synchronous input staging:** `service.stream(...)` synchronously validates `max_queue_size` (default `DEFAULT_EVENT_QUEUE_SIZE = 64`), `messages` (including `max_attachment_bytes`), `postcondition`, and `metadata`, deep-snapshots all non-binary message containers and small buffers (`< 1 MiB`), and shallow-copies `dict(metadata)`. Only `asyncio.to_thread()` freezing of large mutable `bytearray` / `memoryview` buffers (`>= 1 MiB`) is deferred to the start of iteration. Closing an uniterated `AgentEventStream` never acquires concurrency slots or opens a `Trace`.
+- **Bounded queue & backpressure:** `AgentEventStream` buffers events in `asyncio.Queue(maxsize=max_queue_size)`, applying backpressure to the producer when the consumer lags without dropping the terminal `FinishedEvent` on normal completion.
+
+### Event Sequence & Tool Pairing Contract
+
+| Event (`event.kind`) | When Emitted | Key Fields & Invariants |
+| :--- | :--- | :--- |
+| `RunStartedEvent` (`'run_started'`) | Once after concurrency slots and `Trace` are acquired | `run_id`, `agent_name` |
+| `StepStartedEvent` (`'step_started'`) | Immediately before each LLM attempt | 1-based `step` matching `Budget.steps` (increments on transient LLM retries) |
+| `ToolStartedEvent` (`'tool_started'`) | Before each tool execution or handled short-circuit path | `step`, `tool_call_id`, `tool_name` (`'<unknown>'` for unregistered/hidden tools) |
+| `ToolFinishedEvent` (`'tool_finished'`) | Paired 1-to-1 with `ToolStartedEvent` by `tool_call_id` | `status` (`'ok'` / `'error'`), required `duration_ms: int` (`0` on short-circuit `failed_actions` / unmanaged validation / unknown-tool paths), `error_code`, `retryable`, `truncated`. Guaranteed for every `ToolStartedEvent` on all handled paths (including `BUDGET_TIME` interrupts), except forced external `asyncio.CancelledError` / consumer `aclose()` mid-tool. |
+| `PostconditionCheckedEvent` (`'postcondition_checked'`) | After each postcondition attempt (Zero-PII: no raw notes or answers) | `step`, `rule`, `status` (`'passed'` / `'failed'` / `'error'`), `attempt`, `retries`, `remaining_retries`, `duration_ms` |
+| `FinalizingEvent` (`'finalizing'`) | When entering `finalize_after_max_steps()` on `BUDGET_STEPS` | `step` (equals `max_steps`; finalization does not increment `step`) |
+| `FinishedEvent` (`'finished'`) | Terminal event emitted once at run end | `status == 'completed'` (`result: AgentResult`, `error_code=None`, covering all handled `TerminationReason` values); `status == 'failed'` (`result=None`, `error_code=type(exc).__name__`, never raw `str(exc)`); `status == 'cancelled'` (`result=None`, `error_code=None`). |
+
+- **Custom runners (`StreamingAgentRunner`):** `@runtime_checkable` `StreamingAgentRunner` defines a dedicated `run_streaming(task, *, trace, event_sink)` method while leaving `AgentRunner.run(task, *, trace)` unchanged (preventing false `isinstance()` matches on plain runners because Python's `@runtime_checkable` checks method names rather than signatures). Plain `AgentRunner` implementations still work with `service.stream()` and `service.run(..., event_sink=...)`, emitting service-level `RunStartedEvent` and `FinishedEvent`.
+
+### Non-Blocking `EventSink` Requirements
+
+When passing a custom `EventSink` to `await service.run(messages, event_sink=my_sink)` or `runner.run_streaming(...)`:
+
+- **Fail-open on `Exception`, transparent on cancellation:** `emit_agent_event()` catches `Exception` and logs a `WARNING` (`error_code='event_sink_error'`) without aborting the run or altering `Budget` or `Trace`, and never catches `asyncio.CancelledError`.
+- **Must be fast and non-blocking:** `emit_agent_event()` deliberately does **not** wrap `sink.on_event(event)` in a per-event `asyncio.timeout()`. In-loop events (`StepStartedEvent`, `ToolStartedEvent`, `ToolFinishedEvent`, `PostconditionCheckedEvent`) execute inside the run's `asyncio.timeout(BudgetLimits.max_seconds)` scope, whereas boundary events (`RunStartedEvent`, `FinalizingEvent`, and terminal `FinishedEvent`, which must still be delivered after `BUDGET_TIME` expires) run **outside** that timeout scope. Perform only fast in-memory work (enqueuing onto a bounded buffer, updating counters, etc.) inside `on_event`; slow network/disk I/O or a deadlocked sink can stall a run beyond `BudgetLimits.max_seconds` until external task cancellation.
+
+---
+
+## Postconditions & Async Verification
+
+**Applies to:** `Postcondition`, `AsyncPostcondition`, `PostconditionSpec`, `PostconditionInput`, `AgentService`, and `build_agent_services(..., postconditions=...)`
+
+Final-answer verifiers passed via the `postconditions` catalog, `AgentService(..., postcondition=...)`, `service.run(..., postcondition=...)`, or `service.stream(..., postcondition=...)` accept three forms (`PostconditionInput`):
+
+1. **Synchronous callable (`def check(answer: str) -> tuple[bool, str]`):** For fast CPU-light checks (JSON Schema / Pydantic validation, regex/grounding checks).
+2. **Bare async callable (`async def check(answer: str) -> tuple[bool, str]`):** Awaited on the event loop under the run's remaining wall-clock budget (`budget.remaining_seconds()`).
+3. **`PostconditionSpec(fn=..., name=..., timeout_seconds=...)`:** Frozen slotted wrapper adding an explicit rule `name` and/or an individual per-attempt `timeout_seconds` ceiling for async verifiers (e.g. external DB/API checks).
+
+```python
+from det_spine import PostconditionSpec
+
+
+async def verify_citations(answer: str) -> tuple[bool, str]:
+    ok = await citation_service.check(answer)
+    return (True, "ok") if ok else (False, "Cite only document IDs present in context.")
+
+
+citations_rule = PostconditionSpec(
+    fn=verify_citations,
+    name="verified_citations",
+    timeout_seconds=2.0,
+)
+```
+
+### Fail-Fast Validation & Nested Timeout Semantics
+
+- **Identity & fail-fast construction guards:** `validate_postcondition_input()` preserves valid inputs by object identity (`is`). Setting `timeout_seconds` on a synchronous callable (`not is_async_callable(fn)`) fails immediately with `ValueError` because synchronous code cannot be cancelled by `asyncio.timeout()`. Providing an external `postcondition_name` (or catalog key) that differs from a non-`None` `PostconditionSpec.name` also fails fast with `ValueError`.
+- **Stray awaitable protection:** If a synchronous function dynamically returns a coroutine/awaitable at runtime, `evaluate_postcondition()` and `evaluate_postcondition_async()` explicitly call `res.close()` on the coroutine before raising `TypeError` (mapped to `TerminationReason.POSTCONDITION_ERROR`), preventing unawaited-coroutine `RuntimeWarning` errors under strict `filterwarnings = ["error"]`.
+- **Three-way `TimeoutError` classification:** Async verifiers execute inside nested `asyncio.timeout(budget.remaining_seconds())` (`budget_cm`) and optional `asyncio.timeout(spec.timeout_seconds)` (`spec_cm`) context managers:
+  1. **Run wall-clock budget expired** (`budget_cm.expired()` or `budget.remaining_seconds() <= 0`): records `t='error', kind='budget_time'` and terminates with `TerminationReason.BUDGET_TIME` (`answer=None`).
+  2. **Individual `spec.timeout_seconds` expired while run budget remains** (`spec_cm.expired()`): logs `'Postcondition verification timed out.'`, records `postcondition_error` + `PostconditionCheckedEvent(status='error')`, and terminates with `TerminationReason.POSTCONDITION_ERROR` (**preserving** the candidate `answer` with `verified=False`).
+  3. **Verifier raised its own internal `TimeoutError` before either deadline expired:** logs `'Postcondition verification failed.'`, records `postcondition_error` + `PostconditionCheckedEvent(status='error')`, and terminates with `TerminationReason.POSTCONDITION_ERROR` (**preserving** the candidate `answer` with `verified=False`).
 
 ---
 
@@ -207,6 +304,7 @@ hardened_policy = AgentPolicy(
 | `per_tool_msg_limit` | `4_000` | Per-message character cap applied in place to `ToolReturnPart` payloads during history trimming |
 | `multimodal_part_weight` | `1_000` | Approximate character weight assigned to each non-text multimodal part (`ImageUrl`, `BinaryContent`, etc.) |
 | `chars_per_token` | `4.0` | Approximate characters per token (`float`, positive finite; integers in YAML remain compatible) used by the pre-flight minimum input cost heuristic (set lower, e.g. `2.5` for mixed RU/EN + JSON prompts or `2` for Cyrillic/CJK workloads) |
+| `max_attachment_bytes` | `20_971_520` *(20 MiB)* | Cumulative byte ceiling across all binary attachments (`BinaryContent` buffers and decoded inline `data:` URIs in `image_url` / `ImageUrl`) in `initial_messages` for a single run; `None` (`null` in YAML) disables the cap |
 
 ### Important Caveats
 
@@ -215,6 +313,17 @@ hardened_policy = AgentPolicy(
 - **Tool JSON schemas are not counted:** `estimate_message_size()` measures message `content` (including multimodal weights) plus tool call names and JSON arguments in `tool_calls`, so `content=None` tool-call turns are budgeted accurately. However, the JSON schemas of visible tools sent in the request parameters are **not** included in `max_estimated_chars`.
 - **Leave headroom in `reserved_output_chars`:** If you expose many tools with large JSON schemas or use languages with higher token-per-character density (e.g. Cyrillic, CJK, or dense JSON), lower `max_estimated_chars` or increase `reserved_output_chars` accordingly.
 - **Truncation behavior:** User and assistant messages are never split mid-text — whole indivisible turns (including `ToolCallPart` ↔ `ToolReturnPart` pairs) are dropped instead. The initial turn (group `0`) is soft-pinned: retained ahead of intermediate turns while budget permits, but dropped cleanly before raising `ContextOverflow` when mandatory active turns need the space. Oversized `ToolReturnPart` payloads are trimmed in place (see [Output Truncation Contract](#output-truncation-contract)).
+
+### Binary Attachment Limits & `asyncio.to_thread()` Buffer Ownership
+
+- **Pre-copy cumulative byte accounting (`max_attachment_bytes`):** Attachment sizes are validated **before** copying buffers, acquiring concurrency slots, or opening a `Trace`:
+  - `BinaryContent.data` uses `data.nbytes` for `memoryview` (accounting for multi-byte item formats rather than element count `len()`) and `len(data)` for `bytes` / `bytearray`.
+  - Inline `data:` URIs in `{"type": "image_url", ...}` and `ImageUrl` are measured by their **decoded** payload byte size in `O(n)` time and `O(1)` extra memory without allocating a decoded buffer (handling `;base64,` padding/whitespace/percent-encoding as well as UTF-8 text `data:` URIs; malformed `data:` URIs missing `','` raise `ValueError`; external `http(s)://` URLs are not counted).
+- **`0.10.0` default contrast (`ContextLimits` vs. `AgentService`):** `ContextLimits.max_attachment_bytes` defaults to `DEFAULT_MAX_ATTACHMENT_BYTES` (`20 * 1024 * 1024`, 20 MiB). For YAML agents handling > 20 MiB of attachments per run, raise the limit or set `context: {max_attachment_bytes: null}` explicitly. Direct `AgentService(..., max_attachment_bytes=None)` construction keeps `None` as its default for backward compatibility with custom runners (while taking `min(...)` with `runner.max_attachment_bytes` when wrapping a `PydanticAgentRunner` configured with a byte cap).
+- **Zero-copy `bytes` & worker-thread freezing (`asyncio.to_thread()`):**
+  - `BinaryContent` items backed by immutable `bytes` (`type(data) is bytes`) with `vendor_metadata is None` skip `copy.deepcopy`.
+  - Mutable `bytearray` and `memoryview` buffers are frozen to immutable `bytes` so queued mutations cannot alter the run. When cumulative mutable buffers reach `1 MiB` (`LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES`), copying is offloaded via `asyncio.to_thread()` so the event loop stays responsive (executed immediately in `AgentService.run()` / `snapshot_initial_messages_async()`, or at the start of stream iteration before slot acquisition in `AgentService.stream()`). If the caller task is cancelled mid-copy, `det_spine` shields and waits for the worker thread to finish reading source buffers before propagating `asyncio.CancelledError`.
+  - **Buffer ownership rule:** Callers **MUST NOT** concurrently mutate source `bytearray` or `memoryview` buffers passed in `messages` until snapshotting finishes (`snapshot_initial_messages_async()` / `service.run()` has completed its pre-slot snapshot, or `service.stream()` has begun iteration and finished buffer finalization) — neither from other OS threads nor from concurrent coroutines running on the same event loop. Similarly, `metadata` follows a shallow-immutability contract (`dict(metadata)` is copied up front; do not mutate nested objects inside `metadata` during an active run).
 
 ---
 
@@ -266,7 +375,7 @@ Every regular JSONL record carries `run_id`, `agent`, `ts` (UTC ISO-8601), and a
 
 **Applies to:** `RunIdLogFilter` and `get_current_run_id()`
 
-During `AgentService.run()`, `det_spine` binds the active `run_id` into a stdlib `contextvars.ContextVar` (inherited automatically by child `asyncio` tasks, including parallel `concurrency_safe=True` tool calls, and restored on exit).
+During `AgentService.run()` and inside the background producer `asyncio.Task` of `AgentService.stream()`, `det_spine` binds the active `run_id` into a stdlib `contextvars.ContextVar` (inherited automatically by child `asyncio` tasks, including parallel `concurrency_safe=True` tool calls, without leaking into the stream consumer's outer context, and restored on exit).
 
 ### Attaching `RunIdLogFilter` to a Handler
 
@@ -316,7 +425,7 @@ root.setLevel(logging.INFO)
 
 ## Routing Outcomes in Production
 
-Every handled `AgentService.run()` call returns a typed `AgentResult` with a deterministic `result.reason` and `result.verified` (`True` iff `result.reason == TerminationReason.DONE`):
+Every handled `AgentService.run()` call (and the terminal `FinishedEvent(status="completed")` from `AgentService.stream()`) returns a typed `AgentResult` with a deterministic `result.reason` and `result.verified` (`True` iff `result.reason == TerminationReason.DONE`):
 
 | `result.reason` | Meaning | Recommended Host Application Action |
 | :--- | :--- | :--- |
@@ -333,12 +442,12 @@ Every handled `AgentService.run()` call returns a typed `AgentResult` with a det
 | `postcondition_error` | Exception raised inside `postcondition` (`result.answer` preserved with `verified=False`) | Alert the verifier owner (bug in verification code, not the model) |
 | `context_overflow` | System prompt or pinned turns exceed the context budget | Shorten the input dialog on the host side and retry |
 
-### Exceptions Raised by `AgentService.run()` (`Returns` vs. `Raises`)
+### Exceptions Raised by `AgentService.run()` & `AgentService.stream()` (`Returns` vs. `Raises`)
 
 Not every failure becomes an `AgentResult`. Host applications and orchestrators should map the following propagated exceptions explicitly:
 
 | Exception | When It Is Raised | Recommended Host Application Action |
 | :--- | :--- | :--- |
 | `AgentQueueTimeoutError` *(subclass of `TimeoutError`)* | Waiting for `agent_semaphore` / global `semaphore` exceeded `queue_timeout_seconds` before the run started (no slot leaked, no LLM steps executed) | Return HTTP `503 Service Unavailable` with `Retry-After` or requeue with backoff |
-| `ValueError` / `TypeError` | Caller violated input contracts **before** slot acquisition: empty `messages`, invalid roles or multimodal content items, cyclic structures, invalid `postcondition` / `postcondition_name`, or non-`Mapping` `metadata` | Treat as a caller/client error (e.g. HTTP `400` / `422`); do not retry |
-| `asyncio.CancelledError` & unhandled internal runtime exceptions | Task cancellation or an unexpected bug outside handled runner paths; `Trace.__exit__` records `t="unexpected_error"` (hashed `message_hash` + `message_chars`) and re-raises | Let cancellation propagate; alert on unexpected exceptions and correlate logs via `run_id` |
+| `ValueError` / `TypeError` | Caller violated input contracts **before** slot acquisition (synchronously on `service.stream(...)` or before queuing in `await service.run(...)`): empty `messages`, invalid roles or multimodal content items, malformed `data:` URIs, attachments exceeding `max_attachment_bytes`, cyclic structures, invalid `max_queue_size`, invalid `postcondition` / `postcondition_name` / conflicting `PostconditionSpec.name`, non-`Mapping` `metadata`, or invalid `event_sink` | Treat as a caller/client error (e.g. HTTP `400` / `422`); do not retry |
+| `asyncio.CancelledError` & unhandled internal runtime exceptions | Task cancellation (including early `aclose()` / `async with` exit on `AgentEventStream`) or an unexpected bug outside handled runner paths; when streaming, an unhandled runtime exception first emits `FinishedEvent(status="failed", result=None, error_code=type(exc).__name__)` and then re-raises while `Trace.__exit__` records `t="unexpected_error"` (hashed `message_hash` + `message_chars`) | Let cancellation propagate; alert on unexpected exceptions and correlate logs via `run_id` |
