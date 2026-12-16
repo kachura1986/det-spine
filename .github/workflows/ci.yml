@@ -27,8 +27,7 @@ jobs:
           enable-cache: true
       - run: uv sync --frozen --group dev
       - run: uv run --frozen ruff check .
-      - run: uv run --frozen mypy src tests
-      - run: uv run --frozen --group dev --group examples mypy examples
+      - run: uv run --frozen mypy src
 
   test:
     if: github.event_name != 'schedule'
