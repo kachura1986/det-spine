@@ -1,4 +1,4 @@
-"""Unit tests for lifecycle AgentEvent models, emit_agent_event, and StreamingAgentRunner protocol."""
+"""Unit tests for lifecycle AgentEvent models, validate_event_sink, emit_agent_event, and StreamingAgentRunner protocol."""
 import asyncio
 import logging
 from dataclasses import FrozenInstanceError
@@ -22,6 +22,7 @@ from det_spine.domain import (
     ToolFinishedEvent,
     ToolStartedEvent,
     emit_agent_event,
+    validate_event_sink,
 )
 from det_spine.runner import StreamingAgentRunner
 
@@ -139,6 +140,81 @@ def test_finished_event_rejects_invalid_status_invariants(kwargs: dict[str, Any]
     """FinishedEvent.__post_init__ rejects inconsistent status/result/error_code combinations fail-fast."""
     with pytest.raises(ValueError, match=expected_match):
         FinishedEvent(run_id='r1', agent_name='ag', **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# validate_event_sink: async callable validation & allow_none contract
+# ---------------------------------------------------------------------------
+
+def test_validate_event_sink_accepts_async_sinks_and_optional_none() -> None:
+    """validate_event_sink returns valid async EventSink objects by identity and handles allow_none."""
+
+    class _AsyncMethodSink:
+        async def on_event(self, event: AgentEvent) -> None:
+            del event
+
+    class _AsyncCallableHandler:
+        async def __call__(self, event: AgentEvent) -> None:
+            del event
+
+    class _AsyncAttrSink:
+        def __init__(self) -> None:
+            self.on_event = _AsyncCallableHandler()
+
+    method_sink = _AsyncMethodSink()
+    attr_sink = _AsyncAttrSink()
+
+    assert validate_event_sink(method_sink) is method_sink
+    assert validate_event_sink(method_sink, allow_none=True) is method_sink
+    assert validate_event_sink(attr_sink) is attr_sink
+    assert validate_event_sink(attr_sink, allow_none=True) is attr_sink
+    assert validate_event_sink(None, allow_none=True) is None
+
+    with pytest.raises(TypeError, match='event_sink must implement async on_event'):
+        validate_event_sink(None)
+
+
+def test_validate_event_sink_rejects_missing_non_callable_and_sync_on_event() -> None:
+    """validate_event_sink rejects missing, non-callable, and synchronous on_event (including sync returning awaitable)."""
+
+    class _NonCallableAttrSink:
+        on_event = 'not-callable'
+
+    class _SyncMethodSink:
+        def on_event(self, event: AgentEvent) -> None:
+            del event
+
+    async def _noop_coro() -> None:
+        return None
+
+    class _SyncReturningCoroSink:
+        def on_event(self, event: AgentEvent):
+            del event
+            return _noop_coro()
+
+    class _SyncCallableHandler:
+        def __call__(self, event: AgentEvent) -> None:
+            del event
+
+    class _SyncCallableAttrSink:
+        def __init__(self) -> None:
+            self.on_event = _SyncCallableHandler()
+
+    bad_sinks: list[Any] = [
+        'not-a-sink',
+        123,
+        object(),
+        _NonCallableAttrSink(),
+        _SyncMethodSink(),
+        _SyncReturningCoroSink(),
+        _SyncCallableAttrSink(),
+    ]
+
+    for bad_sink in bad_sinks:
+        with pytest.raises(TypeError, match=r'event_sink must implement async on_event\(event\);'):
+            validate_event_sink(bad_sink, allow_none=False)
+        with pytest.raises(TypeError, match=r'event_sink must implement async on_event\(event\) or be None;'):
+            validate_event_sink(bad_sink, allow_none=True)
 
 
 # ---------------------------------------------------------------------------

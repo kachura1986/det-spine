@@ -124,7 +124,7 @@ def test_package_version_matches_pyproject_and_metadata() -> None:
     """det_spine.__version__ is exported in __all__ and matches pyproject.toml and installed package metadata."""
     assert '__version__' in det_spine.__all__
     assert isinstance(det_spine.__version__, str)
-    assert det_spine.__version__ == '0.10.0'
+    assert det_spine.__version__ == '0.10.1'
 
     pyproject_path = Path(__file__).resolve().parent.parent / 'pyproject.toml'
     pyproject = tomllib.loads(pyproject_path.read_text(encoding='utf-8'))

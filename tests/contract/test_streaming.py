@@ -1,9 +1,11 @@
 """Contract tests for push-based lifecycle streaming in PydanticAgentRunner, AgentService.stream(), and SSE disconnect cleanup."""
 import asyncio
 import contextlib
+import gc
 import importlib.util
 import json
 import logging
+import warnings
 from collections import Counter
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -439,6 +441,85 @@ async def test_streaming_tool_pairing_on_mid_tool_budget_time() -> None:
     assert sink.events[-1].status == 'completed'
 
 
+async def test_streaming_tool_pairing_on_parallel_batch_repeated_action_abort() -> None:
+    """REPEATED_ACTION abort in a parallel concurrency_safe=True batch closes sleeping siblings with ToolFinishedEvent."""
+    sleeping_entered = 0
+    both_sleeping = asyncio.Event()
+    cancelled_siblings: set[str] = set()
+
+    async def _safe_tool(value: str = 'ok') -> str:
+        nonlocal sleeping_entered
+        if value.startswith('sleep_'):
+            sleeping_entered += 1
+            if sleeping_entered == 2:
+                both_sleeping.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled_siblings.add(value)
+                raise
+        await asyncio.wait_for(both_sleeping.wait(), timeout=2.0)
+        return f'ok:{value}'
+
+    safe_tool = Tool(
+        name='safe_echo',
+        description='Concurrency-safe tool',
+        fn=_safe_tool,
+        args_model=EchoArgs,
+        concurrency_safe=True,
+    )
+    cfg = make_agent_config(
+        budget={'max_steps': 4, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
+        policy={'empty_limit': 2, 'repeat_limit': 1, 'max_concurrent_tools': 4},
+        tools=['safe_echo'],
+    )
+    steps = [
+        ScriptStep(
+            tool_calls=[
+                {'id': 's1', 'name': 'safe_echo', 'arguments': {'value': 'sleep_1'}},
+                {'id': 's2', 'name': 'safe_echo', 'arguments': {'value': 'sleep_2'}},
+                {'id': 'd1', 'name': 'safe_echo', 'arguments': {'value': 'dup'}},
+                {'id': 'd2', 'name': 'safe_echo', 'arguments': {'value': 'dup'}},
+            ],
+        ),
+    ]
+    services = build_agent_services(
+        {'agent': cfg},
+        model_factory=lambda s: _make_scripted_pydantic_model(s, steps, spy=EngineSpy()),
+        trace_writer=None,
+        tools=[safe_tool],
+        max_concurrent_runs=1,
+    )
+
+    sink = _ListSink()
+    res = await services['agent'].run([user_msg('go')], event_sink=sink)
+
+    assert res.reason is TerminationReason.REPEATED_ACTION
+    assert res.answer is None
+    assert both_sleeping.is_set() is True
+    assert cancelled_siblings == {'sleep_1', 'sleep_2'}
+    _assert_tool_pairing(sink.events)
+
+    finished_by_id = {
+        ev.tool_call_id: ev for ev in sink.events if isinstance(ev, ToolFinishedEvent)
+    }
+    assert {'s1', 's2'}.issubset(finished_by_id)
+    for sleep_id in ('s1', 's2'):
+        assert finished_by_id[sleep_id].status == 'error'
+        assert finished_by_id[sleep_id].error_code == 'temporary_failure'
+        assert finished_by_id[sleep_id].retryable is True
+        assert finished_by_id[sleep_id].truncated is False
+        assert finished_by_id[sleep_id].duration_ms >= 0
+
+    dup_finished = [cid for cid in ('d1', 'd2') if cid in finished_by_id]
+    assert len(dup_finished) == 1
+    assert finished_by_id[dup_finished[0]].status == 'ok'
+
+    assert isinstance(sink.events[-1], FinishedEvent)
+    assert sink.events[-1].status == 'completed'
+    assert sink.events[-1].result == res
+
+
 # ---------------------------------------------------------------------------
 # FinalizingEvent, pre-flight CONTEXT_OVERFLOW, and direct runner.run_streaming
 # ---------------------------------------------------------------------------
@@ -547,10 +628,23 @@ async def test_direct_pydantic_runner_run_streaming_validation_failure_and_cance
         budget_limits=BudgetLimits(max_steps=2, max_seconds=10.0, max_tokens=2000, max_cost=0.0),
     )
 
-    # (A) Invalid event_sink raises TypeError fail-fast
+    class _SyncSink:
+        def on_event(self, event: AgentEvent) -> None:
+            del event
+
+    async def _noop_coro() -> None:
+        return None
+
+    class _SyncReturningCoroSink:
+        def on_event(self, event: AgentEvent):
+            del event
+            return _noop_coro()
+
+    # (A) Invalid or synchronous event_sink raises TypeError fail-fast
     with Trace(None) as trace:
-        with pytest.raises(TypeError, match='event_sink'):
-            await runner.run_streaming(task, trace=trace, event_sink='not-a-sink')  # type: ignore[arg-type]
+        for bad_sink in ('not-a-sink', _SyncSink(), _SyncReturningCoroSink()):
+            with pytest.raises(TypeError, match='event_sink'):
+                await runner.run_streaming(task, trace=trace, event_sink=bad_sink)  # type: ignore[arg-type]
 
     # (B) Direct cancellation emits RunStartedEvent -> StepStartedEvent -> FinishedEvent(status='cancelled')
     cancel_sink = _ListSink()
@@ -610,24 +704,39 @@ def _parse_sse_frames(chunks: list[bytes]) -> list[tuple[str, dict[str, Any]]]:
 
 
 def _load_fastapi_example_module() -> Any:
-    """Import examples/07_fastapi_integration.py dynamically while preserving root logger state."""
+    """Import examples/07_fastapi_integration.py dynamically without logging side effects."""
     example_path = Path(__file__).resolve().parents[2] / 'examples' / '07_fastapi_integration.py'
     assert example_path.is_file(), f'Expected example file not found: {example_path}'
 
-    root_logger = logging.getLogger()
-    saved_handlers = list(root_logger.handlers)
-    saved_level = root_logger.level
-    try:
-        spec = importlib.util.spec_from_file_location('_example_07_fastapi_integration', example_path)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        for handler in list(root_logger.handlers):
-            if handler not in saved_handlers:
-                root_logger.removeHandler(handler)
-        root_logger.setLevel(saved_level)
+    spec = importlib.util.spec_from_file_location('_example_07_fastapi_integration', example_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _build_fastapi_stream_scope(body_bytes: bytes) -> dict[str, Any]:
+    """Build a minimal ASGI HTTP POST /chat/stream scope for FastAPI integration tests."""
+    return {
+        'type': 'http',
+        'asgi': {'version': '3.0', 'spec_version': '2.3'},
+        'http_version': '1.1',
+        'method': 'POST',
+        'scheme': 'http',
+        'path': '/chat/stream',
+        'raw_path': b'/chat/stream',
+        'query_string': b'',
+        'root_path': '',
+        'headers': [
+            (b'host', b'testserver'),
+            (b'content-type', b'application/json'),
+            (b'content-length', str(len(body_bytes)).encode('ascii')),
+            (b'x-tenant-id', b'acme-corp'),
+        ],
+        'client': ('127.0.0.1', 50000),
+        'server': ('testserver', 80),
+        'state': {},
+    }
 
 
 async def test_sse_stream_client_disconnect_cancels_runner_and_releases_semaphores_and_trace(
@@ -774,9 +883,15 @@ async def test_fastapi_example_chat_stream_sse_and_disconnect(
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Integration test for examples/07_fastapi_integration.py POST /chat/stream normal SSE flow and client disconnect."""
+    """Integration test for examples/07_fastapi_integration.py POST /chat/stream normal SSE flow, client disconnect, and zero warnings."""
     pytest.importorskip('fastapi')
+
+    root_logger = logging.getLogger()
+    handlers_before = list(root_logger.handlers)
+    level_before = root_logger.level
     mod = _load_fastapi_example_module()
+    assert list(root_logger.handlers) == handlers_before
+    assert root_logger.level == level_before
 
     generation_started = asyncio.Event()
     runner_cancelled = asyncio.Event()
@@ -827,29 +942,8 @@ async def test_fastapi_example_chat_stream_sse_and_disconnect(
         postcondition='non_empty',
     )
 
-    def _build_scope(body_bytes: bytes) -> dict[str, Any]:
-        return {
-            'type': 'http',
-            'asgi': {'version': '3.0', 'spec_version': '2.3'},
-            'http_version': '1.1',
-            'method': 'POST',
-            'scheme': 'http',
-            'path': '/chat/stream',
-            'raw_path': b'/chat/stream',
-            'query_string': b'',
-            'root_path': '',
-            'headers': [
-                (b'host', b'testserver'),
-                (b'content-type', b'application/json'),
-                (b'content-length', str(len(body_bytes)).encode('ascii')),
-                (b'x-tenant-id', b'acme-corp'),
-            ],
-            'client': ('127.0.0.1', 50000),
-            'server': ('testserver', 80),
-            'state': {},
-        }
-
-    with assert_no_resource_warnings():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
         with TraceWriter(tmp_path / 'runs_fastapi_sse') as writer:
             services = build_agent_services(
                 {'assistant': cfg},
@@ -877,7 +971,10 @@ async def test_fastapi_example_chat_stream_sse_and_disconnect(
             async def _ok_send(message: dict[str, Any]) -> None:
                 ok_sent.append(message)
 
-            await asyncio.wait_for(mod.app(_build_scope(ok_body), _ok_receive, _ok_send), timeout=3.0)
+            await asyncio.wait_for(
+                mod.app(_build_fastapi_stream_scope(ok_body), _ok_receive, _ok_send),
+                timeout=3.0,
+            )
             assert ok_sent[0]['type'] == 'http.response.start'
             assert ok_sent[0]['status'] == 200
             ok_frames = _parse_sse_frames([
@@ -901,7 +998,7 @@ async def test_fastapi_example_chat_stream_sse_and_disconnect(
             await disc_reqs.put({'type': 'http.request', 'body': hang_body, 'more_body': False})
 
             app_task = asyncio.create_task(
-                mod.app(_build_scope(hang_body), disc_reqs.get, disc_sent.put)
+                mod.app(_build_fastapi_stream_scope(hang_body), disc_reqs.get, disc_sent.put)
             )
             resp_start = await asyncio.wait_for(disc_sent.get(), timeout=2.0)
             assert resp_start['status'] == 200
@@ -927,3 +1024,130 @@ async def test_fastapi_example_chat_stream_sse_and_disconnect(
             await assert_free_slots(global_sem, 1)
             assert writer.flush()
             assert not writer._active_runs
+
+        gc.collect()
+        gc.collect()
+
+    leaked = [w for w in caught if issubclass(w.category, (ResourceWarning, RuntimeWarning))]
+    assert not leaked, f'Unexpected warnings: {[(w.category.__name__, str(w.message)) for w in leaked]}'
+
+
+async def test_fastapi_example_chat_stream_handles_unhandled_exceptions_after_start(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST /chat/stream catches unhandled errors after response start without ASGI RuntimeError or duplicate error frames."""
+    pytest.importorskip('fastapi')
+    mod = _load_fastapi_example_module()
+
+    def _model_factory(settings: ModelSettings) -> FunctionModel:
+        return FunctionModel(
+            lambda _msgs, _info: ModelResponse(
+                parts=[TextPart(content='unused')],
+                usage=RequestUsage(input_tokens=5, output_tokens=2),
+            ),
+            model_name=settings.model_name,
+        )
+
+    global_sem = asyncio.Semaphore(1)
+    agent_sem = asyncio.Semaphore(1)
+    cfg = make_agent_config(
+        budget={'max_steps': 2, 'max_seconds': 30.0, 'max_tokens': 10_000, 'max_cost': 0.5},
+        tools=[],
+    )
+
+    async def _run_post(body_bytes: bytes) -> list[dict[str, Any]]:
+        reqs: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        await reqs.put({'type': 'http.request', 'body': body_bytes, 'more_body': False})
+        sent: list[dict[str, Any]] = []
+
+        async def _receive() -> dict[str, Any]:
+            if not reqs.empty():
+                return await reqs.get()
+            await asyncio.Event().wait()
+            return {'type': 'http.disconnect'}
+
+        async def _send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        await asyncio.wait_for(
+            mod.app(_build_fastapi_stream_scope(body_bytes), _receive, _send),
+            timeout=3.0,
+        )
+        return sent
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with TraceWriter(tmp_path / 'runs_fastapi_sse_errors') as writer:
+            services = build_agent_services(
+                {'assistant': cfg},
+                model_factory=_model_factory,
+                trace_writer=writer,
+                tools=[],
+                semaphore=global_sem,
+                agent_semaphores={'assistant': agent_sem},
+            )
+            agent_service = services['assistant']
+            mod.app.state.agent_service = agent_service
+            req_body = json.dumps({'messages': [{'role': 'user', 'content': 'trigger-error'}]}).encode('utf-8')
+
+            # (A) Unhandled exception re-raised after FinishedEvent(status='failed') closes cleanly without extra error frame
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    PydanticAgentRunner,
+                    '_resolve_base_model',
+                    lambda _self: (_ for _ in ()).throw(RuntimeError('SECRET-SSE-CRASH')),
+                )
+                sent_after_finished = await _run_post(req_body)
+
+            assert sent_after_finished[0]['type'] == 'http.response.start'
+            assert sent_after_finished[0]['status'] == 200
+            assert sent_after_finished[-1]['type'] == 'http.response.body'
+            assert sent_after_finished[-1].get('more_body', False) is False
+            frames_after = _parse_sse_frames([
+                m['body'] for m in sent_after_finished if m['type'] == 'http.response.body' and m.get('body')
+            ])
+            assert [name for name, _ in frames_after] == ['run_started', 'finished']
+            assert frames_after[-1][1]['status'] == 'failed'
+            assert frames_after[-1][1]['error_code'] == 'RuntimeError'
+            assert frames_after[-1][1]['response'] is None
+            assert 'SECRET-SSE-CRASH' not in repr(frames_after)
+
+            await assert_free_slots(agent_sem, 1)
+            await assert_free_slots(global_sem, 1)
+            assert writer.flush()
+            assert not writer._active_runs
+
+            # (B) Unhandled exception before FinishedEvent emits a single sanitized internal_error SSE frame
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    agent_service,
+                    'stream',
+                    lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError('SECRET-PRE-FINISHED-CRASH')),
+                )
+                sent_before_finished = await _run_post(req_body)
+
+            assert sent_before_finished[0]['type'] == 'http.response.start'
+            assert sent_before_finished[0]['status'] == 200
+            assert sent_before_finished[-1]['type'] == 'http.response.body'
+            assert sent_before_finished[-1].get('more_body', False) is False
+            frames_before = _parse_sse_frames([
+                m['body'] for m in sent_before_finished if m['type'] == 'http.response.body' and m.get('body')
+            ])
+            assert frames_before == [
+                (
+                    'error',
+                    {
+                        'kind': 'error',
+                        'error_code': 'internal_error',
+                        'detail': 'Internal server error.',
+                    },
+                ),
+            ]
+            assert 'SECRET-PRE-FINISHED-CRASH' not in repr(frames_before)
+
+        gc.collect()
+        gc.collect()
+
+    leaked = [w for w in caught if issubclass(w.category, (ResourceWarning, RuntimeWarning))]
+    assert not leaked, f'Unexpected warnings: {[(w.category.__name__, str(w.message)) for w in leaked]}'

@@ -236,16 +236,28 @@ def test_trace_writer_write_after_close_is_noop(tmp_path):
 # Fail-fast validation
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize('bad_size', [0, -1])
+@pytest.mark.parametrize(
+    'bad_size',
+    [0, -1, True, False, float('nan'), float('inf')],
+    ids=['zero', 'neg', 'bool_true', 'bool_false', 'nan', 'inf'],
+)
 def test_trace_writer_rejects_non_positive_max_queue_size(tmp_path, bad_size):
-    """TraceWriter fails fast on non-positive max_queue_size."""
+    """TraceWriter fails fast on invalid max_queue_size."""
     with pytest.raises(ValueError, match='max_queue_size'):
         TraceWriter(tmp_path, max_queue_size=bad_size)
 
 
-@pytest.mark.parametrize('bad_timeout', [0, -0.5])
+@pytest.mark.parametrize(
+    'bad_timeout',
+    [0, -0.5, True, False, float('nan'), float('inf')],
+    ids=['zero', 'neg', 'bool_true', 'bool_false', 'nan', 'inf'],
+)
 def test_trace_writer_rejects_non_positive_timeouts(trace_writer, bad_timeout):
-    """flush() and close() fail fast on non-positive timeouts."""
+    """flush(), close(), and Trace.records() fail fast on invalid timeouts."""
+    with Trace(trace_writer) as t:
+        with pytest.raises(ValueError, match='flush_timeout'):
+            t.records(flush_timeout=bad_timeout)
+
     with pytest.raises(ValueError, match='timeout'):
         trace_writer.flush(timeout=bad_timeout)
 

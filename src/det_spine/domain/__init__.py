@@ -10,6 +10,7 @@ from .events import (
     ToolFinishedEvent,
     ToolStartedEvent,
     emit_agent_event,
+    validate_event_sink,
 )
 from .policy import (
     DEFAULT_MAX_TOOL_CALLS_PER_STEP,
@@ -27,6 +28,7 @@ from .postcondition import (
     evaluate_postcondition,
     evaluate_postcondition_async,
     resolve_postcondition_name,
+    unpack_postcondition,
     validate_postcondition,
     validate_postcondition_input,
 )
@@ -34,8 +36,11 @@ from .reason import Finalization, TerminationReason
 from .result import AgentResult
 from .task import (
     LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES,
+    StagedMessagesSnapshot,
     Task,
+    parse_user_content_mapping,
     snapshot_initial_messages_async,
+    stage_initial_messages,
     validate_initial_messages,
 )
 from .types import IncompleteReason, ReasoningEffort, Reply, ToolCall
@@ -66,6 +71,7 @@ __all__ = [
     'Reply',
     'RetrySettings',
     'RunStartedEvent',
+    'StagedMessagesSnapshot',
     'StepStartedEvent',
     'TariffRates',
     'Task',
@@ -76,8 +82,12 @@ __all__ = [
     'emit_agent_event',
     'evaluate_postcondition',
     'evaluate_postcondition_async',
+    'parse_user_content_mapping',
     'resolve_postcondition_name',
     'snapshot_initial_messages_async',
+    'stage_initial_messages',
+    'unpack_postcondition',
+    'validate_event_sink',
     'validate_initial_messages',
     'validate_postcondition',
     'validate_postcondition_input',

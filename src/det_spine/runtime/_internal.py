@@ -1,6 +1,10 @@
-from typing import Final
+from typing import TYPE_CHECKING, Final, Literal
 
-from ..domain import TerminationReason
+from ..domain import TerminationReason, ToolFinishedEvent, ToolStartedEvent, emit_agent_event
+from ..tools import ToolResult, ToolStatus
+
+if TYPE_CHECKING:
+    from .deps import PydanticRunDeps
 
 _DISCARDED_RESPONSE_FLAG: Final[str] = '__det_spine_discarded__'
 _DET_SPINE_TOOLSET_ATTR: Final[str] = '_det_spine_toolset'
@@ -37,6 +41,83 @@ def _merge_termination_reason(current: TerminationReason | None, candidate: Term
     current_rank = _TERMINATION_REASON_PRIORITY.get(current, len(_TERMINATION_REASON_PRIORITY))
     candidate_rank = _TERMINATION_REASON_PRIORITY.get(candidate, len(_TERMINATION_REASON_PRIORITY))
     return candidate if candidate_rank < current_rank else current
+
+
+async def _emit_tool_started(deps: 'PydanticRunDeps', *, step: int, tool_call_id: str, tool_name: str) -> None:
+    """Emit ``ToolStartedEvent`` to ``deps.event_sink`` when streaming is enabled."""
+    if deps.event_sink is None:
+        return
+
+    await emit_agent_event(
+        deps.event_sink,
+        ToolStartedEvent(
+            run_id=deps.trace.run_id,
+            agent_name=deps.trace.agent_name,
+            step=step,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+        ),
+    )
+
+
+async def _emit_tool_finished(
+        deps: 'PydanticRunDeps',
+        *,
+        step: int,
+        tool_call_id: str,
+        tool_name: str,
+        result: ToolResult,
+        duration_ms: int,
+) -> None:
+    """Emit ``ToolFinishedEvent`` derived from ``result`` to ``deps.event_sink`` when streaming is enabled."""
+    if deps.event_sink is None:
+        return
+
+    status: Literal['ok', 'error'] = 'ok' if result.status is ToolStatus.OK else 'error'
+    await emit_agent_event(
+        deps.event_sink,
+        ToolFinishedEvent(
+            run_id=deps.trace.run_id,
+            agent_name=deps.trace.agent_name,
+            step=step,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            status=status,
+            duration_ms=duration_ms,
+            error_code=result.error.error_code.value if result.error is not None else None,
+            retryable=result.error.retryable if result.error is not None else None,
+            truncated=result.truncated,
+        ),
+    )
+
+
+async def _emit_paired_tool_events(
+        deps: 'PydanticRunDeps',
+        *,
+        step: int,
+        tool_call_id: str,
+        tool_name: str,
+        result: ToolResult,
+        duration_ms: int = 0,
+) -> None:
+    """Emit a paired ``ToolStartedEvent`` and ``ToolFinishedEvent`` for short-circuited or unmanaged tool calls."""
+    if deps.event_sink is None:
+        return
+
+    await _emit_tool_started(
+        deps,
+        step=step,
+        tool_call_id=tool_call_id,
+        tool_name=tool_name,
+    )
+    await _emit_tool_finished(
+        deps,
+        step=step,
+        tool_call_id=tool_call_id,
+        tool_name=tool_name,
+        result=result,
+        duration_ms=duration_ms,
+    )
 
 
 class _RunnerAbort(Exception):

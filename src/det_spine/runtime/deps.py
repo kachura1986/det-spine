@@ -118,6 +118,7 @@ class PydanticRunDeps:
     llm: LLMRunConfig = field(default_factory=LLMRunConfig)
     progress: StepProgressState = field(default_factory=StepProgressState)
     event_sink: EventSink | None = None
+    binary_hash_cache: dict[int, tuple[bytes, str]] = field(default_factory=dict)
 
     @classmethod
     def create(
@@ -132,6 +133,7 @@ class PydanticRunDeps:
             tools: ToolRunState | None = None,
             activatable_tools: frozenset[str] = frozenset(),
             event_sink: EventSink | None = None,
+            binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
     ) -> 'PydanticRunDeps':
         """Build a :class:`PydanticRunDeps` with default ``llm``, ``progress``, and policy-sized ``tools``."""
         resolved_tools = (
@@ -148,4 +150,5 @@ class PydanticRunDeps:
             llm=llm if llm is not None else LLMRunConfig(),
             progress=progress if progress is not None else StepProgressState(),
             event_sink=event_sink,
+            binary_hash_cache=binary_hash_cache if binary_hash_cache is not None else {},
         )

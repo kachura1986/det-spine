@@ -48,6 +48,19 @@ class PostconditionSpec:
 type PostconditionInput = Postcondition | AsyncPostcondition | PostconditionSpec
 
 
+def unpack_postcondition(postcondition: PostconditionInput) -> tuple[PostconditionFn, float | None, bool]:
+    """
+    Extract ``(fn, timeout_seconds, is_async)`` from a bare callable or :class:`PostconditionSpec`.
+
+    CONTRACT: single source of truth shared between :func:`evaluate_postcondition_async` and runtime output
+    validation so sync/async classification and optional per-rule timeout extraction stay consistent.
+    """
+    if isinstance(postcondition, PostconditionSpec):
+        return postcondition.fn, postcondition.timeout_seconds, postcondition.is_async
+
+    return postcondition, None, is_async_callable(postcondition)
+
+
 def validate_postcondition(fn: Any, *, name: str | None = None) -> Postcondition:
     """
     Validate that ``fn`` is a synchronous callable suitable for synchronous postcondition evaluation.
@@ -220,14 +233,7 @@ async def evaluate_postcondition_async(postcondition: PostconditionInput, answer
             or the resolved value is not a ``(bool, str)`` tuple.
         TimeoutError: If ``PostconditionSpec.timeout_seconds`` expires while awaiting an async verifier.
     """
-    if isinstance(postcondition, PostconditionSpec):
-        fn: PostconditionFn = postcondition.fn
-        timeout_seconds = postcondition.timeout_seconds
-        is_async = postcondition.is_async
-    else:
-        fn = postcondition
-        timeout_seconds = None
-        is_async = is_async_callable(fn)
+    fn, timeout_seconds, is_async = unpack_postcondition(postcondition)
 
     if not is_async:
         return evaluate_postcondition(cast(Postcondition, fn), answer)

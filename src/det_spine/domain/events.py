@@ -1,9 +1,9 @@
 import logging
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol, cast, overload
 
 from .._context import get_current_run_id
-from .._utils import is_non_empty_str
+from .._utils import is_async_callable, is_non_empty_str
 from .result import AgentResult
 
 logger = logging.getLogger(__name__)
@@ -150,6 +150,53 @@ class EventSink(Protocol):
     async def on_event(self, event: AgentEvent) -> None: ...
 
 
+@overload
+def validate_event_sink(event_sink: Any, *, allow_none: Literal[False] = False) -> EventSink: ...
+
+
+@overload
+def validate_event_sink(event_sink: Any, *, allow_none: Literal[True]) -> EventSink | None: ...
+
+
+@overload
+def validate_event_sink(event_sink: Any, *, allow_none: bool) -> EventSink | None: ...
+
+
+def validate_event_sink(event_sink: Any, *, allow_none: bool = False) -> EventSink | None:
+    """
+    Validate that ``event_sink`` implements an async ``on_event(event)`` callable fail-fast.
+
+    CONTRACT: uses :func:`~det_spine._utils.is_async_callable` so synchronous ``def on_event`` methods
+    (including sync methods returning awaitables) are rejected immediately with ``TypeError`` rather than
+    failing mid-run inside :func:`emit_agent_event`. Returns valid sinks unchanged by identity.
+
+    Args:
+        event_sink: Candidate :class:`EventSink` object, or ``None`` when ``allow_none=True``.
+        allow_none: When True, ``None`` is accepted and returned as ``None``. Defaults to False.
+
+    Returns:
+        The validated :class:`EventSink` by identity, or ``None`` when ``allow_none=True`` and
+        ``event_sink is None``.
+
+    Raises:
+        TypeError: If ``event_sink`` is ``None`` (with ``allow_none=False``) or does not expose an
+            async callable ``on_event`` attribute.
+    """
+    if event_sink is None:
+        if allow_none:
+            return None
+        raise TypeError('event_sink must implement async on_event(event); got NoneType.')
+
+    on_event = getattr(event_sink, 'on_event', None)
+    if not is_async_callable(on_event):
+        suffix = ' or be None' if allow_none else ''
+        raise TypeError(
+            f'event_sink must implement async on_event(event){suffix}; got {type(event_sink).__name__}.'
+        )
+
+    return cast(EventSink, event_sink)
+
+
 async def emit_agent_event(sink: EventSink | None, event: AgentEvent) -> None:
     """
     Deliver a lifecycle ``event`` to ``sink`` fail-open without affecting ``Budget`` or ``Trace``.
@@ -157,10 +204,8 @@ async def emit_agent_event(sink: EventSink | None, event: AgentEvent) -> None:
     CONTRACT: no-op when ``sink`` is ``None``. Catches ``Exception`` (logging at ``WARNING`` with
     ``error_code='event_sink_error'``) so a failing sink never aborts the run, alters ``Budget``, or interferes
     with ``Trace``. Never catches ``asyncio.CancelledError`` (or other ``BaseException`` subclasses) so task
-    cancellation and outer timeouts propagate immediately. ``sink.on_event`` is not wrapped in a per-event
-    timeout and must remain fast and non-blocking: in-loop events share ``BudgetLimits.max_seconds``, while
-    boundary events (``RunStartedEvent``, ``FinalizingEvent``, and terminal ``FinishedEvent``) run outside
-    that timeout scope so a stalled sink can block run completion until external task cancellation.
+    cancellation and outer timeouts propagate immediately. Does not wrap ``sink.on_event`` in a per-event
+    timeout; see :class:`EventSink` for non-blocking requirements and timeout scope semantics.
     """
     if sink is None:
         return

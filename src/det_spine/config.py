@@ -147,7 +147,8 @@ class ToolSettings(BaseModel):
 
 class AgentConfig(BaseModel):
     """
-    Per-agent configuration loaded from YAML.
+    Immutable per-agent configuration for :func:`~det_spine.builder.build_agent_services` (constructed directly in
+    Python or loaded from YAML via :func:`load_agent_configs` / :func:`~det_spine.builder.build_agent_services_from_yaml`).
 
     Name existence for ``tools``, ``toolsets``, and ``postcondition`` is validated by the composition root, which owns
     the catalogs. YAML trap for ``tools``: ``tools:`` with an empty value or ``tools: null`` yields the full catalog

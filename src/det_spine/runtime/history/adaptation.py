@@ -95,7 +95,7 @@ def _adapt_user_content(raw_content: Any) -> str | Sequence[UserContent]:
     if isinstance(raw_content, str):
         return raw_content
 
-    if isinstance(raw_content, Sequence) and not isinstance(raw_content, (bytes, bytearray)):
+    if isinstance(raw_content, Sequence) and not isinstance(raw_content, (bytes, bytearray, memoryview)):
         return [_adapt_user_content_item(item) for item in raw_content]
 
     return str(raw_content)
@@ -103,29 +103,36 @@ def _adapt_user_content(raw_content: Any) -> str | Sequence[UserContent]:
 
 def adapt_initial_messages(
         initial_messages: Sequence[Mapping[str, Any]],
+        *,
+        validate: bool = True,
 ) -> tuple[str | Sequence[UserContent] | None, list[ModelMessage]]:
     """
     Convert ``Task.initial_messages`` into ``(user_prompt, message_history)`` for PydanticAI.
 
-    CONTRACT: validates message structure fail-fast via
+    CONTRACT: when ``validate=True`` (default), validates message structure fail-fast via
     :func:`~det_spine.domain.validate_initial_messages` with ``snapshot=False`` (non-empty history,
     ``'user'`` / ``'assistant'`` roles, valid multimodal user content) without deep-snapshotting, because this
-    function allocates new PydanticAI message objects and never mutates input containers. Multimodal list payloads
-    in user messages are converted into valid PydanticAI ``UserContent`` items. When the final message has
-    ``role == 'user'``, it is detached as ``user_prompt`` so ``Agent.run`` appends it once without duplicating the
-    trailing turn; when the history ends with ``'assistant'``, ``user_prompt`` is ``None`` and the entire sequence
-    is passed via ``message_history``.
+    function allocates new PydanticAI message objects and never mutates input containers. Internal callers that
+    have already validated ``initial_messages`` (such as ``PydanticAgentRunner._run_impl``) may pass
+    ``validate=False`` to avoid a redundant O(n) pass. Multimodal list payloads in user messages are converted
+    into valid PydanticAI ``UserContent`` items. When the final message has ``role == 'user'``, it is detached
+    as ``user_prompt`` so ``Agent.run`` appends it once without duplicating the trailing turn; when the history
+    ends with ``'assistant'``, ``user_prompt`` is ``None`` and the entire sequence is passed via ``message_history``.
 
     Args:
         initial_messages: Starting conversation history from ``Task.initial_messages``.
+        validate: When True (default), validate ``initial_messages`` via
+            :func:`~det_spine.domain.validate_initial_messages` before adapting.
 
     Returns:
         Pair ``(user_prompt, message_history)`` ready for ``Agent.run``.
 
     Raises:
-        ValueError: If ``initial_messages`` fails structural validation per ``validate_initial_messages``.
+        ValueError: If ``validate=True`` and ``initial_messages`` fails structural validation per
+            ``validate_initial_messages``.
     """
-    validate_initial_messages(initial_messages, snapshot=False)
+    if validate:
+        validate_initial_messages(initial_messages, snapshot=False)
 
     if initial_messages[-1].get('role') == 'user':
         raw_history = initial_messages[:-1]
@@ -176,12 +183,16 @@ def tool_call_from_part(part: ToolCallPart) -> ToolCall:
     }
 
 
-def _normalize_user_content(content: Any) -> str | list[dict[str, Any]]:
+def _normalize_user_content(
+        content: Any,
+        *,
+        binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
+) -> str | list[dict[str, Any]]:
     """Normalize ``UserPromptPart.content`` while preserving multimodal identity and size estimation."""
     if isinstance(content, str):
         return content
 
-    if isinstance(content, Sequence) and not isinstance(content, (bytes, bytearray)):
+    if isinstance(content, Sequence) and not isinstance(content, (bytes, bytearray, memoryview)):
         normalized: list[dict[str, Any]] = []
         for item in content:
             if isinstance(item, str):
@@ -198,11 +209,22 @@ def _normalize_user_content(content: Any) -> str | list[dict[str, Any]]:
                     if isinstance(item.data, (bytes, bytearray, memoryview))
                     else bytes(item.data)
                 )
+                byte_len = raw_bytes.nbytes if isinstance(raw_bytes, memoryview) else len(raw_bytes)
+                if binary_hash_cache is not None and type(raw_bytes) is bytes:
+                    buf_id = id(raw_bytes)
+                    cached = binary_hash_cache.get(buf_id)
+                    if cached is not None and cached[0] is raw_bytes:
+                        data_hash = cached[1]
+                    else:
+                        data_hash = hashlib.sha256(raw_bytes).hexdigest()[:12]
+                        binary_hash_cache[buf_id] = (raw_bytes, data_hash)
+                else:
+                    data_hash = hashlib.sha256(raw_bytes).hexdigest()[:12]
                 normalized.append({
                     'type': 'BinaryContent',
                     'media_type': item.media_type,
-                    'data_hash': hashlib.sha256(raw_bytes).hexdigest()[:12],
-                    'bytes': len(raw_bytes),
+                    'data_hash': data_hash,
+                    'bytes': byte_len,
                 })
             elif isinstance(item, Mapping):
                 normalized.append(dict(item))
@@ -217,13 +239,19 @@ def _normalize_user_content(content: Any) -> str | list[dict[str, Any]]:
     return str(content)
 
 
-def messages_to_canonical_history(messages: Sequence[ModelMessage]) -> list[dict[str, Any]]:
+def messages_to_canonical_history(
+        messages: Sequence[ModelMessage],
+        *,
+        binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
+) -> list[dict[str, Any]]:
     """
     Convert PydanticAI ``ModelMessage`` records into canonical ``det_spine`` message dicts.
 
     CONTRACT: used for context-budget size estimation, PII-minimized ``Trace.step`` / ``Trace.finalize`` window hashing,
     and ``deterministic_fallback`` inspection. System prompts, discarded placeholder responses, and text responses
-    rejected by output validation are excluded from the canonical history.
+    rejected by output validation are excluded from the canonical history. When ``binary_hash_cache`` is supplied,
+    SHA-256 digests of immutable ``bytes`` payloads inside ``BinaryContent`` are memoized by object identity for the
+    lifetime of the cache to avoid re-hashing large attachments on every step.
     """
     canonical: list[dict[str, Any]] = []
 
@@ -234,7 +262,13 @@ def messages_to_canonical_history(messages: Sequence[ModelMessage]) -> list[dict
         if isinstance(message, ModelRequest):
             for part in message.parts:
                 if isinstance(part, UserPromptPart):
-                    canonical.append({'role': 'user', 'content': _normalize_user_content(part.content)})
+                    canonical.append({
+                        'role': 'user',
+                        'content': _normalize_user_content(
+                            part.content,
+                            binary_hash_cache=binary_hash_cache,
+                        ),
+                    })
                 elif isinstance(part, ToolReturnPart):
                     canonical.append({
                         'role': 'tool',

@@ -28,6 +28,7 @@ from ..domain import (
     TerminationReason,
     ToolFinishedEvent,
     emit_agent_event,
+    validate_event_sink,
     validate_initial_messages,
 )
 from ..tools import Tool, ToolErrorCode, ToolRegistry, Toolset, ToolsetMode
@@ -187,6 +188,21 @@ class PydanticAgentRunner:
         ``task_instructions`` and ``validate_output`` hooks are attached, and agents carrying their own
         ``output_validators`` or unmanaged toolsets are rejected.
 
+        Args:
+            agent: PydanticAI ``Agent`` instance configured with a ``Model`` (without custom
+                ``output_validators`` or unmanaged tools/toolsets).
+            policy: Execution limits and guardrails (:class:`~det_spine.domain.AgentPolicy`).
+            tariff: Optional per-million token billing schedule (:class:`~det_spine.domain.TariffRates`).
+            strict_usage: When True, fail closed if a model response omits valid token usage statistics.
+            provider: Optional explicit provider identifier (e.g. ``'openai'``) for retry classification;
+                when ``None``, inferred automatically from ``OpenAIResponsesModel`` / ``OpenAIChatModel``
+                (unwrapping ``WrapperModel`` layers).
+            context_limits: Context window trimming, heuristic cost, and attachment byte limits.
+            request_timeout_seconds: Per-call LLM request timeout in seconds (bounded by ``BudgetLimits.max_seconds``).
+            retry_settings: Transient LLM retry policy (:class:`~det_spine.domain.RetrySettings`).
+            activatable_tools: Tool names from deferred dynamic toolsets eligible for side-channel
+                activation via ``ToolOutput.activate_tools``.
+
         Raises:
             TypeError: If ``tariff`` is neither a :class:`TariffRates` instance nor ``None``, or
                 ``strict_usage`` is not a ``bool``.
@@ -227,6 +243,7 @@ class PydanticAgentRunner:
             *,
             trace: Trace,
             budget: Budget,
+            binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
     ) -> AgentResult | None:
         """Validate initial context budget before starting the run loop, returning an overflow result if exceeded."""
         preflight_messages: list[ModelMessage] = list(message_history)
@@ -238,6 +255,7 @@ class PydanticAgentRunner:
                 preflight_messages,
                 system_prompt=task.system_prompt,
                 limits=self._llm_config.context_limits,
+                binary_hash_cache=binary_hash_cache,
             )
         except ContextOverflow as exc:
             logger.info(
@@ -264,12 +282,7 @@ class PydanticAgentRunner:
         return None
 
     @staticmethod
-    async def _close_active_tool_calls(
-            deps: PydanticRunDeps,
-            *,
-            error_code: str,
-            retryable: bool,
-    ) -> None:
+    async def _close_active_tool_calls(deps: PydanticRunDeps, *, error_code: str, retryable: bool) -> None:
         """Emit synthetic ``ToolFinishedEvent`` for any in-flight tool calls interrupted by a handled abort."""
         if deps.event_sink is None:
             return
@@ -330,96 +343,38 @@ class PydanticAgentRunner:
             event_sink: EventSink,
     ) -> AgentResult:
         """Execute ``task`` via PydanticAI while pushing lifecycle events to ``event_sink``."""
-        if not callable(getattr(event_sink, 'on_event', None)):
-            raise TypeError(
-                f'event_sink must implement async on_event(event); got {type(event_sink).__name__}.'
-            )
-        return await self._run_impl(task, trace=trace, event_sink=event_sink)
+        validated_sink = validate_event_sink(event_sink)
+        return await self._run_impl(task, trace=trace, event_sink=validated_sink)
 
-    async def _run_impl(
+    async def _execute_with_deps(
             self,
-            task: Task,
             *,
-            trace: Trace,
-            event_sink: EventSink | None,
+            deps: PydanticRunDeps,
+            base_model: Model,
+            user_prompt: str | Sequence[UserContent] | None,
+            message_history: Sequence[ModelMessage],
     ) -> AgentResult:
-        """Shared execution core for :meth:`run` and :meth:`run_streaming`."""
-        budget = Budget(limits=task.budget_limits)
-        validate_initial_messages(
-            task.initial_messages,
-            snapshot=False,
-            max_attachment_bytes=self._llm_config.context_limits.max_attachment_bytes,
+        """Run the instrumented PydanticAI loop with a concrete ``deps`` bundle and map handled aborts to ``AgentResult``."""
+        task = deps.task
+        trace = deps.trace
+        budget = deps.budget
+        instrumented_model = InstrumentedModel(base_model, deps)
+
+        # Defense-in-depth ceiling against Budget regressions: scaling by (max_retries + 1) leaves headroom
+        # if future pydantic-ai versions count internal wrapper retries separately, while total_tokens_limit=None
+        # preserves finalization_overrun and last-step answer preservation on token overrun
+        usage_limits = UsageLimits(
+            request_limit=task.budget_limits.max_steps * (deps.llm.retry_settings.max_retries + 1) + 3,
+            total_tokens_limit=None,
         )
-        user_prompt, message_history = adapt_initial_messages(task.initial_messages)
+        tool_retries, output_retries = _compute_retry_limits(task.budget_limits.max_steps, self._policy.repeat_limit)
 
-        deps: PydanticRunDeps | None = None
-        if event_sink is not None:
-            await emit_agent_event(
-                event_sink,
-                RunStartedEvent(
-                    run_id=trace.run_id,
-                    agent_name=trace.agent_name,
-                ),
-            )
+        reason: TerminationReason
+        answer: str | None = None
+        finalization = Finalization.NONE
+        answer_outside_captured = False
 
-        finished_emitted = False
         try:
-            overflow_result = self._preflight_context(
-                task,
-                user_prompt,
-                message_history,
-                trace=trace,
-                budget=budget,
-            )
-            if overflow_result is not None:
-                if event_sink is not None:
-                    finished_emitted = True
-                    await emit_agent_event(
-                        event_sink,
-                        FinishedEvent(
-                            run_id=trace.run_id,
-                            agent_name=trace.agent_name,
-                            status='completed',
-                            result=overflow_result,
-                        ),
-                    )
-                return overflow_result
-
-            base_model = self._resolve_base_model()
-            llm_config = self._llm_config
-            if llm_config.provider is None:
-                inferred = infer_provider(base_model)
-                if inferred is not None:
-                    llm_config = replace(llm_config, provider=inferred)
-
-            deps = PydanticRunDeps.create(
-                task=task,
-                trace=trace,
-                budget=budget,
-                policy=self._policy,
-                llm=llm_config,
-                activatable_tools=self._activatable_tools,
-                event_sink=event_sink,
-            )
-            instrumented_model = InstrumentedModel(base_model, deps)
-
-            # Defense-in-depth ceiling against Budget regressions: scaling by (max_retries + 1) leaves headroom
-            # if future pydantic-ai versions count internal wrapper retries separately, while total_tokens_limit=None
-            # preserves finalization_overrun and last-step answer preservation on token overrun
-            usage_limits = UsageLimits(
-                request_limit=task.budget_limits.max_steps * (llm_config.retry_settings.max_retries + 1) + 3,
-                total_tokens_limit=None,
-            )
-            tool_retries, output_retries = _compute_retry_limits(
-                task.budget_limits.max_steps,
-                self._policy.repeat_limit,
-            )
-
-            reason: TerminationReason
-            answer: str | None = None
-            finalization = Finalization.NONE
-            answer_outside_captured = False
-
             with capture_run_messages() as captured:
                 try:
                     try:
@@ -535,18 +490,99 @@ class PydanticAgentRunner:
                 retryable=True,
             )
 
-            canonical_final = messages_to_canonical_history(captured)
+            canonical_final = messages_to_canonical_history(captured, binary_hash_cache=deps.binary_hash_cache)
             history_len = len(canonical_final) if canonical_final else len(task.initial_messages)
             if answer_outside_captured:
                 history_len += 1
 
-            result = self._finish(
+            return self._finish(
                 trace=trace,
                 budget=budget,
                 reason=reason,
                 answer=answer,
                 history_len=history_len,
                 finalization=finalization,
+            )
+        except Exception:
+            await self._close_active_tool_calls(
+                deps,
+                error_code=ToolErrorCode.EXECUTION_FAILED.value,
+                retryable=False,
+            )
+            raise
+
+    async def _run_impl(
+            self,
+            task: Task,
+            *,
+            trace: Trace,
+            event_sink: EventSink | None,
+    ) -> AgentResult:
+        """Shared execution core for :meth:`run` and :meth:`run_streaming`."""
+        budget = Budget(limits=task.budget_limits)
+        validate_initial_messages(
+            task.initial_messages,
+            snapshot=False,
+            max_attachment_bytes=self._llm_config.context_limits.max_attachment_bytes,
+        )
+        user_prompt, message_history = adapt_initial_messages(task.initial_messages, validate=False)
+        binary_hash_cache: dict[int, tuple[bytes, str]] = {}
+
+        if event_sink is not None:
+            await emit_agent_event(
+                event_sink,
+                RunStartedEvent(
+                    run_id=trace.run_id,
+                    agent_name=trace.agent_name,
+                ),
+            )
+
+        finished_emitted = False
+        try:
+            overflow_result = self._preflight_context(
+                task,
+                user_prompt,
+                message_history,
+                trace=trace,
+                budget=budget,
+                binary_hash_cache=binary_hash_cache,
+            )
+            if overflow_result is not None:
+                if event_sink is not None:
+                    finished_emitted = True
+                    await emit_agent_event(
+                        event_sink,
+                        FinishedEvent(
+                            run_id=trace.run_id,
+                            agent_name=trace.agent_name,
+                            status='completed',
+                            result=overflow_result,
+                        ),
+                    )
+                return overflow_result
+
+            base_model = self._resolve_base_model()
+            llm_config = self._llm_config
+            if llm_config.provider is None:
+                inferred = infer_provider(base_model)
+                if inferred is not None:
+                    llm_config = replace(llm_config, provider=inferred)
+
+            deps = PydanticRunDeps.create(
+                task=task,
+                trace=trace,
+                budget=budget,
+                policy=self._policy,
+                llm=llm_config,
+                activatable_tools=self._activatable_tools,
+                event_sink=event_sink,
+                binary_hash_cache=binary_hash_cache,
+            )
+            result = await self._execute_with_deps(
+                deps=deps,
+                base_model=base_model,
+                user_prompt=user_prompt,
+                message_history=message_history,
             )
             if event_sink is not None:
                 finished_emitted = True
@@ -572,12 +608,6 @@ class PydanticAgentRunner:
                 )
             raise
         except Exception as exc:
-            if deps is not None:
-                await self._close_active_tool_calls(
-                    deps,
-                    error_code=ToolErrorCode.EXECUTION_FAILED.value,
-                    retryable=False,
-                )
             if event_sink is not None and not finished_emitted:
                 await emit_agent_event(
                     event_sink,

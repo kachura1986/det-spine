@@ -7,7 +7,10 @@ _CURRENT_RUN_ID: ContextVar[str | None] = ContextVar('det_spine_run_id', default
 
 
 def get_current_run_id() -> str | None:
-    """Return the ``run_id`` of the active ``AgentService.run()`` execution in the current async context, or ``None``."""
+    """
+    Return the active ``run_id`` bound by ``AgentService.run()`` or the ``AgentService.stream()`` producer task in
+    the current async context, or ``None`` outside a run (including in the outer stream consumer context).
+    """
     return _CURRENT_RUN_ID.get()
 
 

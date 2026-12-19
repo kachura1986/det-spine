@@ -5,7 +5,7 @@ class TerminationReason(StrEnum):
     # Task completed and the configured postcondition was verified successfully
     DONE = 'done'
 
-    # Task completed, but no postcondition was configured, so the result is unverified
+    # Task completed without postcondition verification (not configured or disabled for this run via postcondition=None)
     DONE_UNVERIFIED = 'done_unverified'
 
     # The maximum number of LLM decision steps has been reached
@@ -47,7 +47,8 @@ class TerminationReason(StrEnum):
     # Postcondition verification failed past policy.postcondition_limit; the last candidate answer is preserved
     POSTCONDITION_FAILED = 'postcondition_failed'
 
-    # Postcondition verification raised an exception; the original answer is preserved
+    # Postcondition verification raised an exception, returned an invalid shape, or hit PostconditionSpec.timeout_seconds;
+    # the candidate answer is preserved
     POSTCONDITION_ERROR = 'postcondition_error'
 
     # The context (system prompt + pinned turns) exceeded the configured budget;

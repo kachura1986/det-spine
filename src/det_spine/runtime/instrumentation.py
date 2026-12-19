@@ -22,8 +22,6 @@ from ..domain import (
     TariffRates,
     TerminationReason,
     ToolCall,
-    ToolFinishedEvent,
-    ToolStartedEvent,
     emit_agent_event,
 )
 from ..tools import ToolRegistry
@@ -31,6 +29,7 @@ from ..tools.errors import unknown_tool_result, validation_error_result
 from ._internal import (
     _DET_SPINE_TOOLSET_ATTR,
     _DISCARDED_RESPONSE_FLAG,
+    _emit_paired_tool_events,
     _merge_termination_reason,
     _TerminationAbort,
 )
@@ -149,6 +148,7 @@ class InstrumentedModel(WrapperModel):
                 system_prompt=deps.task.system_prompt,
                 tail_observation=tail_observation,
                 limits=deps.llm.context_limits,
+                binary_hash_cache=deps.binary_hash_cache,
             )
         except ContextOverflow as exc:
             logger.info(
@@ -560,38 +560,12 @@ class InstrumentedModel(WrapperModel):
 
             if deps.event_sink is not None:
                 event_tool_name = call['name'] if is_registered else '<unknown>'
-                await emit_agent_event(
-                    deps.event_sink,
-                    ToolStartedEvent(
-                        run_id=deps.trace.run_id,
-                        agent_name=deps.trace.agent_name,
-                        step=budget.steps,
-                        tool_call_id=call['id'],
-                        tool_name=event_tool_name,
-                    ),
-                )
-                await emit_agent_event(
-                    deps.event_sink,
-                    ToolFinishedEvent(
-                        run_id=deps.trace.run_id,
-                        agent_name=deps.trace.agent_name,
-                        step=budget.steps,
-                        tool_call_id=call['id'],
-                        tool_name=event_tool_name,
-                        status='error',
-                        duration_ms=0,
-                        error_code=(
-                            err_result.error.error_code.value
-                            if err_result.error is not None
-                            else None
-                        ),
-                        retryable=(
-                            err_result.error.retryable
-                            if err_result.error is not None
-                            else None
-                        ),
-                        truncated=err_result.truncated,
-                    ),
+                await _emit_paired_tool_events(
+                    deps,
+                    step=budget.steps,
+                    tool_call_id=call['id'],
+                    tool_name=event_tool_name,
+                    result=err_result,
                 )
 
     async def request(

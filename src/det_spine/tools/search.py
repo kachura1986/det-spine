@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .._utils import (
     is_async_callable,
     is_non_empty_str,
+    validate_non_negative_int,
     validate_positive_finite_number,
     validate_positive_int,
 )
@@ -395,9 +396,7 @@ def create_tool_search_toolset(
         raise ValueError('search_tool_name must be a non-empty string.')
 
     validate_positive_int(max_results, label='max_results')
-
-    if isinstance(preselect_top_k, bool) or not isinstance(preselect_top_k, int) or preselect_top_k < 0:
-        raise ValueError('preselect_top_k must be a non-negative int.')
+    validate_non_negative_int(preselect_top_k, label='preselect_top_k')
 
     if timeout_seconds is not None:
         validate_positive_finite_number(timeout_seconds, label='timeout_seconds')
@@ -481,7 +480,6 @@ def create_tool_search_toolset(
             raw_names = await resolved_backend.search(query, limit=preselect_limit)
             selected = tuple(_filter_and_dedupe(raw_names, allowed=entity_by_name, limit=preselect_limit))
             preselect_cache[cache_key] = selected
-            preselect_cache.move_to_end(cache_key)
             while len(preselect_cache) > _PRESELECT_CACHE_MAX_SIZE:
                 preselect_cache.popitem(last=False)
             return selected

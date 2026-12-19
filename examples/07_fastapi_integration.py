@@ -211,6 +211,7 @@ async def stream_chat_sse(
         request: Request | None = None,
 ) -> AsyncGenerator[str]:
     """Stream lifecycle SSE frames over ``async with agent_service.stream(...) as events:``."""
+    saw_finished = False
     try:
         async with agent_service.stream(
                 messages,
@@ -223,6 +224,8 @@ async def stream_chat_sse(
                         extra={"run_id": event.run_id},
                     )
                     break
+                if isinstance(event, FinishedEvent):
+                    saw_finished = True
                 yield format_sse_frame(event.kind, serialize_agent_event(event))
 
             if events.result is not None:
@@ -245,12 +248,24 @@ async def stream_chat_sse(
                 "detail": "Agent is currently busy; please retry shortly.",
             },
         )
+    except Exception:
+        logger.exception("Unhandled error during /chat/stream")
+        if not saw_finished:
+            yield format_sse_frame(
+                "error",
+                {
+                    "kind": "error",
+                    "error_code": "internal_error",
+                    "detail": "Internal server error.",
+                },
+            )
 
 
 # --- FastAPI lifecycle & DI -----------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Build shared OpenAI client, TraceWriter, and AgentService once per worker process."""
+    setup_logging()
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
         raise RuntimeError("Set the OPENAI_API_KEY environment variable before starting the server.")
@@ -324,7 +339,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             yield
 
 
-setup_logging()
 app = FastAPI(title="det_spine FastAPI Example", lifespan=lifespan)
 
 
@@ -398,8 +412,12 @@ async def chat_stream(
         tenant_id=tenant_id,
         request=request,
     )
-    # Guarantee async generator closure even if client disconnect cancels between yields.
-    background_tasks.add_task(sse_iterator.aclose)
+
+    async def close_sse_iterator() -> None:
+        await sse_iterator.aclose()
+
+    # Guarantee async generator closure on the event loop even if client disconnect cancels between yields.
+    background_tasks.add_task(close_sse_iterator)
     return StreamingResponse(
         sse_iterator,
         media_type="text/event-stream",
@@ -414,6 +432,7 @@ async def chat_stream(
 def main() -> None:
     import uvicorn
 
+    setup_logging()
     # Pass log_config=None so uvicorn does not overwrite the RunIdLogFilter handler.
     uvicorn.run(
         app,

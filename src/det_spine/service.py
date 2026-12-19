@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import warnings
+import weakref
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -7,7 +9,7 @@ from types import TracebackType
 from typing import Any, Final, Literal, Protocol, Self
 
 from ._context import bind_run_id
-from ._utils import is_non_empty_str, validate_positive_int
+from ._utils import is_non_empty_str, validate_positive_finite_number, validate_positive_int
 from .domain import (
     AgentEvent,
     AgentResult,
@@ -20,6 +22,7 @@ from .domain import (
     emit_agent_event,
     resolve_postcondition_name,
     snapshot_initial_messages_async,
+    validate_event_sink,
     validate_postcondition_input,
 )
 from .domain.task import StagedMessagesSnapshot, stage_initial_messages
@@ -81,6 +84,11 @@ class _QueueEventSink:
         self._queue = queue
         self._closed = False
 
+    @property
+    def closed(self) -> bool:
+        """Return True once :meth:`close` has been called."""
+        return self._closed
+
     def close(self) -> None:
         """Stop accepting further events so a cancelling producer never blocks on a full queue."""
         self._closed = True
@@ -89,6 +97,35 @@ class _QueueEventSink:
         if self._closed:
             return
         await self._queue.put(event)
+
+
+@dataclass(slots=True)
+class _StreamState:
+    """Shared outcome holder letting the background producer avoid strong references to ``AgentEventStream``."""
+
+    result: AgentResult | None = None
+    error: Exception | None = None
+
+
+async def _run_stream_producer(
+        *,
+        service: 'AgentService',
+        prepared: _PreparedRunInputs,
+        sink: _QueueEventSink,
+        queue: asyncio.Queue[AgentEvent | _StreamEnd],
+        state: _StreamState,
+) -> None:
+    """Run the prepared agent task in isolation and signal stream completion without retaining ``AgentEventStream``."""
+    try:
+        state.result = await service._execute_prepared_run(
+            prepared,
+            event_sink=sink,
+        )
+    except Exception as exc:  # noqa: BLE001
+        state.error = exc
+    finally:
+        if not sink.closed:
+            await queue.put(_STREAM_END)
 
 
 class AgentEventStream(AsyncIterator[AgentEvent]):
@@ -103,6 +140,9 @@ class AgentEventStream(AsyncIterator[AgentEvent]):
     - Calling :meth:`aclose` or exiting ``async with`` immediately cancels the producer task and awaits
       full cleanup (releasing both semaphores, ``Trace``, and ``ContextVar`` without attempting to deliver
       ``FinishedEvent`` to an already-closed consumer).
+    - If an iterated stream is garbage-collected without calling :meth:`aclose`, a ``weakref.finalize``
+      safety net closes the internal sink, cancels the in-flight producer task (releasing semaphores and
+      ``Trace``), and emits a diagnostic ``ResourceWarning``.
     - Supports both ``async with service.stream(...) as stream:`` and
       ``async with contextlib.aclosing(service.stream(...)) as stream:``.
     """
@@ -119,15 +159,45 @@ class AgentEventStream(AsyncIterator[AgentEvent]):
         self._prepared = prepared
         self._queue: asyncio.Queue[AgentEvent | _StreamEnd] = asyncio.Queue(maxsize=max_queue_size)
         self._sink = _QueueEventSink(self._queue)
+        self._state = _StreamState()
         self._task: asyncio.Task[None] | None = None
-        self._result: AgentResult | None = None
-        self._error: Exception | None = None
+        self._finalizer: weakref.finalize | None = None
         self._closed: bool = False
+
+    @staticmethod
+    def _finalize_unclosed(
+            sink: _QueueEventSink,
+            task: asyncio.Task[None],
+    ) -> None:
+        """Close the sink, cancel any in-flight producer task, and emit a diagnostic ``ResourceWarning``."""
+        try:
+            sink.close()
+            if not task.done():
+                loop = task.get_loop()
+                if not loop.is_closed():
+                    try:
+                        running_loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        running_loop = None
+
+                    if running_loop is loop:
+                        task.cancel()
+                    else:
+                        try:
+                            loop.call_soon_threadsafe(task.cancel)
+                        except RuntimeError:
+                            pass
+        finally:
+            warnings.warn(
+                'AgentEventStream was not closed; consume with async with or await aclose().',
+                ResourceWarning,
+                stacklevel=2,
+            )
 
     @property
     def result(self) -> AgentResult | None:
         """Return the final :class:`AgentResult` once the run completes, or ``None`` otherwise."""
-        return self._result
+        return self._state.result
 
     @property
     def closed(self) -> bool:
@@ -137,43 +207,42 @@ class AgentEventStream(AsyncIterator[AgentEvent]):
     def __aiter__(self) -> Self:
         return self
 
-    async def _producer(self) -> None:
-        """Run the prepared agent task in isolation and signal stream completion."""
-        try:
-            self._result = await self._service._execute_prepared_run(
-                self._prepared,
-                event_sink=self._sink,
-            )
-        except Exception as exc:  # noqa: BLE001
-            self._error = exc
-        finally:
-            if not self._closed:
-                await self._queue.put(_STREAM_END)
-
     async def __anext__(self) -> AgentEvent:
         if self._closed:
             raise StopAsyncIteration
 
         if self._task is None:
-            self._task = asyncio.create_task(self._producer())
+            task = asyncio.create_task(
+                _run_stream_producer(
+                    service=self._service,
+                    prepared=self._prepared,
+                    sink=self._sink,
+                    queue=self._queue,
+                    state=self._state,
+                )
+            )
+            self._task = task
+            self._finalizer = weakref.finalize(self, self._finalize_unclosed, self._sink, task)
 
         item = await self._queue.get()
         if isinstance(item, _StreamEnd):
             await self.aclose()
-            if self._error is not None:
-                err = self._error
-                self._error = None
+            if self._state.error is not None:
+                err = self._state.error
+                self._state.error = None
                 raise err
             raise StopAsyncIteration
 
         if isinstance(item, FinishedEvent) and item.result is not None:
-            self._result = item.result
+            self._state.result = item.result
         return item
 
     async def aclose(self) -> None:
         """Close the stream, cancel any in-flight background run, and await complete resource cleanup."""
         self._closed = True
         self._sink.close()
+        if self._finalizer is not None:
+            self._finalizer.detach()
         task = self._task
         if task is None:
             return
@@ -266,14 +335,18 @@ class AgentService:
                 with ``runner.max_attachment_bytes`` when present; ``None`` inherits the runner cap).
 
         Raises:
-            ValueError: If ``agent_semaphore is semaphore``, ``max_attachment_bytes`` (or
-                ``runner.max_attachment_bytes``) is not a positive ``int``, or ``postcondition_name``
-                is blank, provided without ``postcondition``, or conflicts with ``PostconditionSpec.name``.
+            ValueError: If ``agent_semaphore is semaphore``, ``queue_timeout_seconds`` is not a positive
+                finite number, ``max_attachment_bytes`` (or ``runner.max_attachment_bytes``) is not a
+                positive ``int``, or ``postcondition_name`` is blank, provided without ``postcondition``,
+                or conflicts with ``PostconditionSpec.name``.
             TypeError: If ``postcondition`` is provided and is neither callable nor a
                 :class:`~det_spine.domain.PostconditionSpec`.
         """
         if agent_semaphore is semaphore:
             raise ValueError('agent_semaphore must not be the same Semaphore instance as semaphore.')
+
+        if queue_timeout_seconds is not None:
+            validate_positive_finite_number(queue_timeout_seconds, label='queue_timeout_seconds')
 
         if max_attachment_bytes is not None:
             validate_positive_int(max_attachment_bytes, label='max_attachment_bytes')
@@ -645,7 +718,8 @@ class AgentService:
           ``max_attachment_bytes``), ``postcondition``, ``postcondition_name``, and ``metadata``;
           deep-snapshots ``messages`` (including nested multimodal mappings, lists, ``vendor_metadata``,
           and mutable binary buffers via :func:`~det_spine.domain.snapshot_initial_messages_async`,
-          offloading large mutable buffer copies to a worker thread) and shallow-snapshots ``metadata``
+          offloading all mutable buffer copies to a worker thread once their cumulative size reaches
+          ``LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``) and shallow-snapshots ``metadata``
           before acquiring concurrency slots, so a queue wait never wastes a slot and caller mutation
           while queued cannot affect the run. Callers must not mutate source ``bytearray`` /
           ``memoryview`` buffers concurrently while snapshotting is in progress. ``metadata`` is never
@@ -690,13 +764,10 @@ class AgentService:
                 passed without an explicit ``postcondition`` override, or conflicts with ``PostconditionSpec.name``.
             TypeError: If ``postcondition`` is provided (not ``UNSET``/``None``) and is neither callable nor a
                 :class:`~det_spine.domain.PostconditionSpec`, ``metadata`` is provided and is not a ``Mapping``,
-                or ``event_sink`` does not expose a callable ``on_event`` method.
+                or ``event_sink`` does not expose an async callable ``on_event`` method.
             AgentQueueTimeoutError: If waiting for free semaphore slots exceeds ``queue_timeout_seconds``.
         """
-        if event_sink is not None and not callable(getattr(event_sink, 'on_event', None)):
-            raise TypeError(
-                f'event_sink must implement async on_event(event) or be None; got {type(event_sink).__name__}.'
-            )
+        validated_sink = validate_event_sink(event_sink, allow_none=True)
 
         prepared = await self._prepare_run_inputs(
             messages,
@@ -704,7 +775,7 @@ class AgentService:
             postcondition_name=postcondition_name,
             metadata=metadata,
         )
-        return await self._execute_prepared_run(prepared, event_sink=event_sink)
+        return await self._execute_prepared_run(prepared, event_sink=validated_sink)
 
     def stream(
             self,
@@ -721,10 +792,12 @@ class AgentService:
         CONTRACT:
         - Synchronously validates ``max_queue_size``, ``messages`` (including ``max_attachment_bytes``),
           ``postcondition``, ``postcondition_name``, and ``metadata``, deep-snapshots all non-binary message
-          structures and small mutable buffers (``< LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``), and shallow-copies
-          ``dict(metadata)`` before returning :class:`AgentEventStream`. Only ``asyncio.to_thread()`` materialization
-          of large mutable ``bytearray`` / ``memoryview`` buffers is deferred until stream iteration starts
-          (callers must not concurrently mutate those source buffers until iteration begins and snapshotting finishes).
+          structures, and shallow-copies ``dict(metadata)`` before returning :class:`AgentEventStream`.
+          When the cumulative size of all mutable ``bytearray`` / ``memoryview`` buffers in ``messages`` is
+          below ``LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``, all mutable buffers are frozen synchronously too;
+          once the cumulative size reaches ``LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``, ``asyncio.to_thread()``
+          materialization of all mutable buffers is deferred until stream iteration starts (callers must not
+          concurrently mutate those source buffers until iteration begins and snapshotting finishes).
         - Shares :meth:`_execute_prepared_run` with :meth:`run` inside a dedicated background ``asyncio.Task``,
           binding ``run_id`` strictly in that task's ``ContextVar`` scope. Always consume with
           ``async with service.stream(...) as stream:`` or ``contextlib.aclosing(...)`` so early exit cancels

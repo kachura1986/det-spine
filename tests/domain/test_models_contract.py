@@ -3,6 +3,7 @@ import array
 import asyncio
 import base64
 import threading
+import urllib.parse
 from typing import Any
 
 import pytest
@@ -10,7 +11,7 @@ from _testing import agent_dict, model_dict
 from pydantic import BaseModel, ValidationError
 from pydantic_ai.messages import BinaryContent, ImageUrl
 
-import det_spine.domain.task as task_mod
+import det_spine.domain._snapshot as snapshot_mod
 from det_spine import (
     AgentConfig,
     AgentPolicy,
@@ -456,6 +457,99 @@ def test_validate_initial_messages_enforces_max_attachment_bytes_for_memoryview_
     assert snap_shared[2]['content'][0].data == b'123456'
 
 
+@pytest.mark.parametrize(
+    'raw_bytes',
+    [b'', b'a', b'ab', b'abc', b'0123456789', bytes([0xFB, 0xEF, 0xFF, 0xF8]), bytes(range(64))],
+    ids=['empty', 'len1_pad2', 'len2_pad1', 'len3_pad0', 'len10_pad2', 'plus_slash_pad2', 'len64'],
+)
+def test_estimate_data_uri_bytes_base64_matches_stdlib_oracle_with_all_whitespace_and_percent_escapes(
+        raw_bytes: bytes,
+) -> None:
+    """_estimate_data_uri_bytes matches stdlib unquote+b64decode across all 6 ASCII whitespaces and %XX escapes."""
+    encoded = base64.b64encode(raw_bytes).decode('ascii')
+
+    # (A) Plain Base64 and Base64 interspersed with all 6 ASCII whitespace chars (including between trailing '=')
+    ws_chars = (' ', '\t', '\n', '\r', '\f', '\v')
+    with_literal_ws = ''.join(
+        f'{ch}{ws_chars[i % len(ws_chars)]}' for i, ch in enumerate(encoded)
+    ) + ' \t\n\r\f\v'
+
+    # (B) Percent-encoded Base64 symbols (+, /, =, lowercase %3d) and all 6 percent-encoded ASCII whitespaces
+    ws_escapes = ('%20', '%09', '%0A', '%0D', '%0C', '%0B')
+    pct_chunks: list[str] = []
+    for i, ch in enumerate(encoded):
+        if ch == '+':
+            pct_chunks.append('%2B')
+        elif ch == '/':
+            pct_chunks.append('%2F')
+        elif ch == '=':
+            pct_chunks.append('%3D' if i % 2 == 0 else '%3d')
+        else:
+            pct_chunks.append(ch)
+        pct_chunks.append(ws_escapes[i % len(ws_escapes)])
+    with_percent_escapes = ''.join(pct_chunks) + '%20\t%0A\r%0C%0B'
+
+    for payload in (encoded, with_literal_ws, with_percent_escapes):
+        uri = f'  data:image/png;base64,{payload}'
+        oracle = len(base64.b64decode(urllib.parse.unquote_to_bytes(payload)))
+        assert oracle == len(raw_bytes)
+        assert snapshot_mod._estimate_data_uri_bytes(uri) == oracle
+
+
+@pytest.mark.parametrize(
+    ('payload', 'expected_bytes'),
+    [
+        ('AA====BB', 6),  # interior '=' must not be subtracted as padding
+        ('A=B=C=D=', 5),  # only the single trailing '=' counts (7 non-pad chars -> 5 bytes)
+        ('A%3DB%3DC%3DD%3D', 5),  # percent-encoded interior %3D ignored; 1 trailing %3D counts
+        ('AAAA' + '=' * 10, 9),  # at most 2 trailing '=' counted (14 - 2 = 12 -> 9 bytes)
+        ('YQ==\t \n==\r\v', 3),  # at most 2 trailing '=' counted across whitespace (6 - 2 = 4 -> 3 bytes)
+        ('YQ%3D%3d%20%3D%3D', 3),  # at most 2 trailing %3D/%3d counted across %20 (6 - 2 = 4 -> 3 bytes)
+    ],
+    ids=[
+        'interior_equals',
+        'mixed_interior_and_single_trailing',
+        'percent_encoded_interior_and_single_trailing',
+        'excessive_trailing_equals',
+        'excessive_trailing_equals_with_ws',
+        'excessive_trailing_percent_equals',
+    ],
+)
+def test_estimate_data_uri_bytes_base64_caps_trailing_padding_at_two(
+        payload: str,
+        expected_bytes: int,
+) -> None:
+    """Non-final '=' / '%3D' and more than two trailing padding markers never underestimate Base64 byte size."""
+    uri = f'data:application/octet-stream;base64,{payload}'
+    assert snapshot_mod._estimate_data_uri_bytes(uri) == expected_bytes
+
+
+@pytest.mark.parametrize(
+    'payload',
+    [
+        '',
+        'hello%20world',
+        'Привет%20мир%21🚀',
+        'café 100% %20\n',
+        'line1\tline2\r\n%0C%0B  ',
+        '日本語%2Fтест%3D42',
+    ],
+    ids=[
+        'empty',
+        'ascii_percent',
+        'cyrillic_emoji_percent',
+        'diacritics_stray_percent_trailing_newline',
+        'trailing_whitespace_and_escapes',
+        'cjk_cyrillic_escapes',
+    ],
+)
+def test_estimate_data_uri_bytes_text_matches_stdlib_unquote_oracle(payload: str) -> None:
+    """Non-Base64 text data: URIs match len(urllib.parse.unquote_to_bytes(payload)) for UTF-8 and %XX escapes."""
+    uri = f'  data:text/plain;charset=utf-8,{payload}'
+    oracle = len(urllib.parse.unquote_to_bytes(payload))
+    assert snapshot_mod._estimate_data_uri_bytes(uri) == oracle
+
+
 def test_validate_initial_messages_zero_copy_immutable_bytes_and_no_copy_on_limit_exceeded(
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -467,7 +561,7 @@ def test_validate_initial_messages_zero_copy_immutable_bytes_and_no_copy_on_limi
         del args, kwargs
         raise AssertionError('copy.deepcopy must not be called on zero-copy bytes or rejected inputs')
 
-    monkeypatch.setattr(task_mod.copy, 'deepcopy', _forbid_deepcopy)
+    monkeypatch.setattr(snapshot_mod.copy, 'deepcopy', _forbid_deepcopy)
 
     snapshotted = validate_initial_messages(
         [{'role': 'user', 'content': [native_bin]}],
@@ -503,14 +597,14 @@ async def test_snapshot_initial_messages_async_offloads_large_mutable_buffers_an
             )
 
     to_thread_calls: int = 0
-    real_to_thread = task_mod.asyncio.to_thread
+    real_to_thread = snapshot_mod.asyncio.to_thread
 
     async def _spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
         nonlocal to_thread_calls
         to_thread_calls += 1
         return await real_to_thread(func, *args, **kwargs)
 
-    monkeypatch.setattr(task_mod.asyncio, 'to_thread', _spy_to_thread)
+    monkeypatch.setattr(snapshot_mod.asyncio, 'to_thread', _spy_to_thread)
 
     # (A) Immutable bytes above threshold -> no to_thread offload
     raw_bytes = b'x' * 64
@@ -581,7 +675,7 @@ async def test_snapshot_initial_messages_async_waits_for_worker_thread_on_cancel
     thread_entered = threading.Event()
     release_thread = threading.Event()
     thread_finished = threading.Event()
-    real_freeze = task_mod._freeze_mutable_buffers
+    real_freeze = snapshot_mod._freeze_mutable_buffers
 
     def _gated_freeze(buffers: list[tuple[int, bytearray | memoryview]]) -> dict[int, bytes]:
         thread_entered.set()
@@ -590,7 +684,7 @@ async def test_snapshot_initial_messages_async_waits_for_worker_thread_on_cancel
         thread_finished.set()
         return result
 
-    monkeypatch.setattr(task_mod, '_freeze_mutable_buffers', _gated_freeze)
+    monkeypatch.setattr(snapshot_mod, '_freeze_mutable_buffers', _gated_freeze)
 
     buf = bytearray(b'z' * 64)
     item = BinaryContent(data=b'x', media_type='image/png')
@@ -691,14 +785,14 @@ async def test_stage_initial_messages_snapshots_structure_sync_and_defers_large_
             )
 
     to_thread_calls = 0
-    real_to_thread = task_mod.asyncio.to_thread
+    real_to_thread = snapshot_mod.asyncio.to_thread
 
     async def _spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
         nonlocal to_thread_calls
         to_thread_calls += 1
         return await real_to_thread(func, *args, **kwargs)
 
-    monkeypatch.setattr(task_mod.asyncio, 'to_thread', _spy_to_thread)
+    monkeypatch.setattr(snapshot_mod.asyncio, 'to_thread', _spy_to_thread)
 
     # (A) Small mutable buffer + nested dicts/lists/vendor_metadata are frozen synchronously (no to_thread)
     small_ba = bytearray(b'small-buf')
@@ -767,7 +861,7 @@ async def test_staged_messages_snapshot_finalize_waits_for_worker_thread_on_canc
     thread_entered = threading.Event()
     release_thread = threading.Event()
     thread_finished = threading.Event()
-    real_freeze = task_mod._freeze_mutable_buffers
+    real_freeze = snapshot_mod._freeze_mutable_buffers
 
     def _gated_freeze(buffers: list[tuple[int, bytearray | memoryview]]) -> dict[int, bytes]:
         thread_entered.set()
@@ -776,7 +870,7 @@ async def test_staged_messages_snapshot_finalize_waits_for_worker_thread_on_canc
         thread_finished.set()
         return result
 
-    monkeypatch.setattr(task_mod, '_freeze_mutable_buffers', _gated_freeze)
+    monkeypatch.setattr(snapshot_mod, '_freeze_mutable_buffers', _gated_freeze)
 
     buf = bytearray(b'q' * 64)
     item = BinaryContent(data=b'x', media_type='image/png')

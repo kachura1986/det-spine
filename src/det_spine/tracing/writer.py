@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
-from .._utils import validate_positive_int
+from .._utils import validate_positive_finite_number, validate_positive_int
 from .retention import MAX_TRACE_FILES, TRACE_TTL_DAYS, RetentionIndex, validate_retention_limits
 
 logger = logging.getLogger(__name__)
@@ -123,8 +123,8 @@ class TraceWriter:
                 age-based retention. Defaults to ``TRACE_TTL_DAYS``.
 
         Raises:
-            ValueError: If ``max_queue_size`` is not a positive ``int``, ``max_files < 0``, or ``ttl_days`` is
-                negative or not finite.
+            ValueError: If ``max_queue_size`` is not a positive ``int``, ``max_files`` is not a non-negative
+                ``int``, or ``ttl_days`` is not a non-negative finite number.
         """
         validate_positive_int(max_queue_size, label='max_queue_size')
         validate_retention_limits(max_files=max_files, ttl_days=ttl_days)
@@ -306,10 +306,9 @@ class TraceWriter:
             ``True`` if flushed within ``timeout``; ``False`` if closing, stopped, or timed out.
 
         Raises:
-            ValueError: If ``timeout <= 0``.
+            ValueError: If ``timeout`` is not a positive finite number.
         """
-        if timeout <= 0:
-            raise ValueError('timeout must be > 0.')
+        validate_positive_finite_number(timeout, label='timeout')
 
         deadline = time.monotonic() + timeout
         done = threading.Event()
@@ -355,10 +354,9 @@ class TraceWriter:
             ``True`` if the worker thread stopped, ``False`` if ``timeout`` expired while still alive.
 
         Raises:
-            ValueError: If ``timeout <= 0``.
+            ValueError: If ``timeout`` is not a positive finite number.
         """
-        if timeout <= 0:
-            raise ValueError('timeout must be > 0.')
+        validate_positive_finite_number(timeout, label='timeout')
 
         with self._close_lock:
             with self._lock:

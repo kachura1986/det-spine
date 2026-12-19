@@ -1,5 +1,4 @@
 import json
-import math
 import secrets
 import time
 import warnings
@@ -8,7 +7,14 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from .._utils import is_non_empty_str, stable_hash, validate_positive_int
+from .._utils import (
+    is_non_empty_str,
+    stable_hash,
+    validate_non_negative_finite_number,
+    validate_non_negative_int,
+    validate_positive_finite_number,
+    validate_positive_int,
+)
 from ..domain import Budget, Finalization, Reply, TerminationReason
 from ..tools import ToolErrorCode, ToolResult
 from .writer import TraceWriter
@@ -163,11 +169,10 @@ class Trace:
             Parsed records in file order.
 
         Raises:
-            ValueError: If ``flush_timeout <= 0``.
+            ValueError: If ``flush_timeout`` is not a positive finite number.
             TimeoutError: If the active :class:`TraceWriter` fails to flush within ``flush_timeout``.
         """
-        if flush_timeout <= 0:
-            raise ValueError('flush_timeout must be > 0.')
+        validate_positive_finite_number(flush_timeout, label='flush_timeout')
 
         if self.path is None:
             return []
@@ -276,8 +281,7 @@ class Trace:
             dropped_msgs: int = 0,
     ) -> None:
         """Record a ``'step'`` or ``'finalize'`` call (priority: ``incomplete`` > ``tool_call`` > ``answer`` > ``empty``)."""
-        if isinstance(dropped_msgs, bool) or not isinstance(dropped_msgs, int) or dropped_msgs < 0:
-            raise ValueError('dropped_msgs must be a non-negative int.')
+        validate_non_negative_int(dropped_msgs, label='dropped_msgs')
 
         if not self._is_active:
             return
@@ -632,14 +636,7 @@ class Trace:
             ValueError: If ``elapsed_seconds`` is provided and is not a non-negative finite number.
         """
         if elapsed_seconds is not None:
-            if isinstance(elapsed_seconds, bool) or not isinstance(elapsed_seconds, (int, float)):
-                raise ValueError('elapsed_seconds must be a non-negative finite number.')
-            try:
-                is_valid = math.isfinite(elapsed_seconds) and elapsed_seconds >= 0
-            except OverflowError:
-                is_valid = False
-            if not is_valid:
-                raise ValueError('elapsed_seconds must be a non-negative finite number.')
+            validate_non_negative_finite_number(elapsed_seconds, label='elapsed_seconds')
 
         if not self._is_active:
             return

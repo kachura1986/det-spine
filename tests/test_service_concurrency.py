@@ -17,6 +17,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
+import det_spine.domain._snapshot as snapshot_mod
 import det_spine.domain.task as task_mod
 import det_spine.runtime.runner as runner_mod
 import det_spine.service as service_mod
@@ -242,14 +243,14 @@ async def test_service_run_offloads_large_mutable_bytearray_to_thread(
 ):
     """AgentService.run() offloads materialization of large mutable bytearray attachments to asyncio.to_thread."""
     to_thread_calls: int = 0
-    real_to_thread = task_mod.asyncio.to_thread
+    real_to_thread = snapshot_mod.asyncio.to_thread
 
     async def _spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
         nonlocal to_thread_calls
         to_thread_calls += 1
         return await real_to_thread(func, *args, **kwargs)
 
-    monkeypatch.setattr(task_mod.asyncio, "to_thread", _spy_to_thread)
+    monkeypatch.setattr(snapshot_mod.asyncio, "to_thread", _spy_to_thread)
 
     large_buf = bytearray(b"x" * task_mod.LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES)
     large_bin = BinaryContent(data=b"placeholder", media_type="image/png")
@@ -274,12 +275,14 @@ async def test_runner_preflight_and_builder_enforce_context_max_attachment_bytes
     """Direct PydanticAgentRunner.run() rejects oversized attachments before adapt_initial_messages, and build_agent_services wires it into AgentService."""
     model_calls = 0
     adapt_calls = 0
+    adapt_kwargs: list[dict[str, Any]] = []
     real_adapt = runner_mod.adapt_initial_messages
 
-    def _spy_adapt(messages: Any) -> Any:
+    def _spy_adapt(messages: Any, **kwargs: Any) -> Any:
         nonlocal adapt_calls
         adapt_calls += 1
-        return real_adapt(messages)
+        adapt_kwargs.append(dict(kwargs))
+        return real_adapt(messages, **kwargs)
 
     monkeypatch.setattr(runner_mod, "adapt_initial_messages", _spy_adapt)
 
@@ -329,6 +332,8 @@ async def test_runner_preflight_and_builder_enforce_context_max_attachment_bytes
     uncapped_res = await services["uncapped_agent"].run([_MultimodalMessage(role="user", content=[oversized_bin])])
     assert uncapped_res.reason is TerminationReason.DONE_UNVERIFIED
     assert uncapped_res.answer == "ok"
+    assert adapt_calls == 1
+    assert adapt_kwargs == [{"validate": False}]
 
 
 @pytest.mark.parametrize(
@@ -442,7 +447,7 @@ async def test_service_run_snapshots_initial_messages_once_across_service_task_a
 
     real_snapshot_async = task_mod.snapshot_initial_messages_async
     real_validate = task_mod.validate_initial_messages
-    real_deep_snapshot = task_mod._deep_snapshot
+    real_deep_snapshot = snapshot_mod._deep_snapshot
 
     async def _spy_snapshot_async(messages: Any, **kwargs: Any) -> list[dict[str, Any]]:
         nonlocal snapshot_calls, in_snapshot_pass
@@ -469,7 +474,7 @@ async def test_service_run_snapshots_initial_messages_once_across_service_task_a
 
     monkeypatch.setattr(service_mod, "snapshot_initial_messages_async", _spy_snapshot_async)
     monkeypatch.setattr(task_mod, "validate_initial_messages", _spy_validate)
-    monkeypatch.setattr(task_mod, "_deep_snapshot", _spy_deep_snapshot)
+    monkeypatch.setattr(snapshot_mod, "_deep_snapshot", _spy_deep_snapshot)
 
     model = FunctionModel(
         lambda _msgs, _info: _text_response("single-pass-ok"),

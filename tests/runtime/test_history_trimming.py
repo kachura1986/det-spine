@@ -4,9 +4,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
+from _testing import echo_tool
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic_ai.messages import (
+    BinaryContent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -16,15 +18,28 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RequestUsage
 
 import det_spine.context.context_window as cw_mod
-from det_spine import ContextLimits, ContextOverflow
+import det_spine.runtime.history.adaptation as adaptation_mod
+from det_spine import (
+    AgentPolicy,
+    BudgetLimits,
+    ContextLimits,
+    ContextOverflow,
+    Task,
+    TerminationReason,
+    Trace,
+)
+from det_spine.runtime import build_pydantic_runner
 from det_spine.runtime.history import (
     messages_to_canonical_history,
     prepare_model_history,
     trim_model_messages,
 )
 from det_spine.runtime.instrumentation import _discarded_model_response
+from det_spine.tools import ToolRegistry
 
 SYSTEM = 'You are a helpful agent.'
 
@@ -178,6 +193,76 @@ def test_prepare_model_history_tracks_dropped_msgs_across_trimming_cases() -> No
     )
     assert trimmed_g0 == [soft_pin_history[2], soft_pin_history[3]]
     assert win_g0.dropped_msgs == 2
+
+
+async def test_prepare_model_history_and_multistep_run_hash_binary_content_once(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """prepare_model_history avoids redundant canonical passes and PydanticAgentRunner hashes immutable BinaryContent once per run."""
+    payload = b'immutable-image-payload-bytes'
+    binary_item = BinaryContent(data=payload, media_type='image/png')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content=['describe', binary_item])]),
+        _assistant_resp('looks good'),
+        _user_req('follow up'),
+    ]
+
+    payload_hash_calls = 0
+    real_sha256 = adaptation_mod.hashlib.sha256
+
+    def _spy_sha256(data: Any = b'', *args: Any, **kwargs: Any) -> Any:
+        nonlocal payload_hash_calls
+        if data is payload:
+            payload_hash_calls += 1
+        return real_sha256(data, *args, **kwargs)
+
+    monkeypatch.setattr(adaptation_mod.hashlib, 'sha256', _spy_sha256)
+
+    # (A) Single prepare_model_history hashes BinaryContent once (no second messages_to_canonical_history pass)
+    trimmed, window = prepare_model_history(history, system_prompt=SYSTEM)
+    assert payload_hash_calls == 1
+    assert window.messages == messages_to_canonical_history(trimmed)
+
+    # (B) Multi-step PydanticAgentRunner.run shares binary_hash_cache across pre-flight, all steps, and final history_len
+    payload_hash_calls = 0
+    step_calls = 0
+
+    def _two_step_handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step_calls
+        del messages, info
+        step_calls += 1
+        if step_calls == 1:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='echo', args={'value': 'v1'}, tool_call_id='c1')],
+                usage=RequestUsage(input_tokens=20, output_tokens=10),
+            )
+        return ModelResponse(
+            parts=[TextPart(content='done')],
+            usage=RequestUsage(input_tokens=20, output_tokens=10),
+        )
+
+    tool = echo_tool()
+    runner = build_pydantic_runner(
+        model=FunctionModel(_two_step_handler, model_name='fake-hash-cache'),
+        tools=[tool],
+        registry=ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000),
+        policy=AgentPolicy(empty_limit=2, repeat_limit=3),
+        max_steps=4,
+    )
+    task = Task(
+        system_prompt=SYSTEM,
+        initial_messages=[{'role': 'user', 'content': ['describe', binary_item]}],
+        budget_limits=BudgetLimits(max_steps=4, max_seconds=30.0, max_tokens=10_000, max_cost=0.5),
+    )
+
+    with Trace(None) as trace:
+        res = await runner.run(task, trace=trace)
+
+    assert res.reason is TerminationReason.DONE_UNVERIFIED
+    assert res.answer == 'done'
+    assert res.steps == 2
+    assert step_calls == 2
+    assert payload_hash_calls == 1
 
 
 # ---------------------------------------------------------------------------

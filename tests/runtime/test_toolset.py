@@ -15,11 +15,15 @@ from det_spine import (
     AgentPolicy,
     Budget,
     BudgetLimits,
+    PydanticAgentRunner,
     Task,
     TerminationReason,
     Tool,
+    ToolErrorCode,
+    ToolFinishedEvent,
     ToolOutput,
     ToolRegistry,
+    ToolStartedEvent,
     Trace,
     TraceWriter,
 )
@@ -406,6 +410,73 @@ async def test_fp_lock_releases_cleanly_when_first_identical_call_is_cancelled()
 
     assert result == 'second:dup'
     assert calls == 2
+
+
+async def test_invoke_under_gate_registers_active_call_without_lock_and_aborts_on_zero_remaining(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_invoke_under_gate tracks active_tool_calls right after ToolStartedEvent without tools.lock and aborts on remaining <= 0."""
+    clock = {'elapsed': 0.0}
+    monkeypatch.setattr(Budget, 'elapsed', lambda self: clock['elapsed'])
+
+    invoked = False
+
+    async def _fn(value: str = 'ok') -> str:
+        nonlocal invoked
+        invoked = True
+        return value
+
+    tool = Tool(name='echo', description='Echo', fn=_fn, args_model=EchoArgs, concurrency_safe=True)
+    registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
+    handler = _make_tool_handler(tool, registry)
+    deps, trace = _make_deps(max_concurrent_tools=4, repeat_limit=3, max_seconds=10.0)
+    deps.budget.steps = 1
+
+    emitted: list[Any] = []
+    lock_held_by_sink = False
+
+    class _BackpressureSink:
+        async def on_event(self, event: Any) -> None:
+            nonlocal lock_held_by_sink
+            emitted.append(event)
+            if isinstance(event, ToolStartedEvent):
+                # Hold tools.lock across return to prove active_tool_calls registration does not re-acquire it,
+                # and expire the wall-clock budget to verify remaining <= 0 aborts before registry.invoke(timeout=0.0).
+                await deps.tools.lock.acquire()
+                lock_held_by_sink = True
+                clock['elapsed'] = 15.0
+
+    deps.event_sink = _BackpressureSink()
+
+    with trace:
+        try:
+            with pytest.raises(_TerminationAbort) as exc_info:
+                await asyncio.wait_for(
+                    handler(SimpleNamespace(deps=deps, tool_call_id='c_bp'), value='x'),
+                    timeout=1.0,
+                )
+        finally:
+            if lock_held_by_sink:
+                deps.tools.lock.release()
+
+        assert exc_info.value.reason is TerminationReason.BUDGET_TIME
+        assert invoked is False
+        assert len(deps.tools.active_tool_calls) == 1
+
+        await PydanticAgentRunner._close_active_tool_calls(
+            deps,
+            error_code=ToolErrorCode.TEMPORARY_FAILURE.value,
+            retryable=True,
+        )
+
+    assert deps.tools.active_tool_calls == {}
+    assert len(emitted) == 2
+    assert isinstance(emitted[0], ToolStartedEvent)
+    assert isinstance(emitted[1], ToolFinishedEvent)
+    assert emitted[0].tool_call_id == emitted[1].tool_call_id == 'c_bp'
+    assert emitted[1].status == 'error'
+    assert emitted[1].error_code == ToolErrorCode.TEMPORARY_FAILURE.value
+    assert emitted[1].retryable is True
 
 
 @pytest.mark.parametrize(

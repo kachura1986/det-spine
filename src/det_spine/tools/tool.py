@@ -1,5 +1,4 @@
 import copy
-import math
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -7,7 +6,13 @@ from typing import Any, Final, Literal
 
 from pydantic import BaseModel
 
-from .._utils import is_non_empty_str, truncate_text, validate_positive_finite_number, validate_positive_int
+from .._utils import (
+    is_non_empty_str,
+    truncate_text,
+    validate_non_negative_finite_number,
+    validate_positive_finite_number,
+    validate_positive_int,
+)
 
 _MAX_ERROR_MESSAGE_CHARS: Final[int] = 2_000
 _MAX_ERROR_HINT_CHARS: Final[int] = 200
@@ -21,6 +26,39 @@ class ToolErrorCode(StrEnum):
     DOMAIN_REFUSED = 'domain_refused'
     EXECUTION_FAILED = 'execution_failed'
     TEMPORARY_FAILURE = 'temporary_failure'
+
+
+def _validate_tool_error_fields(
+        *,
+        owner: str,
+        error_code: Any,
+        message: Any,
+        hint: Any,
+        retryable: Any,
+        retry_after: Any,
+        forbid_unknown_tool: bool = False,
+) -> float | None:
+    """Validate shared error fields for :class:`ToolError` and :class:`ToolDomainError`, normalizing ``retry_after``."""
+    if not isinstance(error_code, ToolErrorCode):
+        raise TypeError(f'{owner} error_code must be a ToolErrorCode; got {type(error_code).__name__}.')
+
+    if forbid_unknown_tool and error_code is ToolErrorCode.UNKNOWN_TOOL:
+        raise ValueError(f'{owner} cannot use ToolErrorCode.UNKNOWN_TOOL.')
+
+    if not is_non_empty_str(message):
+        raise ValueError(f'{owner} message must be a non-empty string.')
+
+    if not isinstance(hint, str):
+        raise TypeError(f'{owner} hint must be a str; got {type(hint).__name__}.')
+
+    if not isinstance(retryable, bool):
+        raise TypeError(f'{owner} retryable must be a bool; got {type(retryable).__name__}.')
+
+    if retry_after is None:
+        return None
+
+    validate_non_negative_finite_number(retry_after, label=f'{owner} retry_after')
+    return float(retry_after)
 
 
 @dataclass(frozen=True)
@@ -48,27 +86,16 @@ class ToolError:
     is_user_message: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.error_code, ToolErrorCode):
-            raise TypeError(f'ToolError error_code must be a ToolErrorCode; got {type(self.error_code).__name__}.')
-
-        if not is_non_empty_str(self.message):
-            raise ValueError('ToolError message must be a non-empty string.')
-
-        if not isinstance(self.hint, str):
-            raise TypeError(f'ToolError hint must be a str; got {type(self.hint).__name__}.')
-
-        if not isinstance(self.retryable, bool):
-            raise TypeError(f'ToolError retryable must be a bool; got {type(self.retryable).__name__}.')
-
-        if self.retry_after is not None:
-            if (
-                    isinstance(self.retry_after, bool)
-                    or not isinstance(self.retry_after, (int, float))
-                    or not math.isfinite(self.retry_after)
-                    or self.retry_after < 0
-            ):
-                raise ValueError('ToolError retry_after must be a non-negative finite number or None.')
-            object.__setattr__(self, 'retry_after', float(self.retry_after))
+        normalized_retry_after = _validate_tool_error_fields(
+            owner='ToolError',
+            error_code=self.error_code,
+            message=self.message,
+            hint=self.hint,
+            retryable=self.retryable,
+            retry_after=self.retry_after,
+        )
+        if normalized_retry_after is not None:
+            object.__setattr__(self, 'retry_after', normalized_retry_after)
 
         if not isinstance(self.is_user_message, bool):
             raise TypeError(f'is_user_message must be a bool; got {type(self.is_user_message).__name__}.')
@@ -125,37 +152,22 @@ class ToolDomainError(Exception):
             error_code: ToolErrorCode = ToolErrorCode.DOMAIN_REFUSED,
             retry_after: float | None = None,
     ) -> None:
-        if not is_non_empty_str(message):
-            raise ValueError('ToolDomainError message must be a non-empty string.')
-
-        if not isinstance(hint, str):
-            raise TypeError(f'ToolDomainError hint must be a str; got {type(hint).__name__}.')
-
-        if not isinstance(retryable, bool):
-            raise TypeError(f'ToolDomainError retryable must be a bool; got {type(retryable).__name__}.')
-
-        if not isinstance(error_code, ToolErrorCode):
-            raise TypeError(f'ToolDomainError error_code must be a ToolErrorCode; got {type(error_code).__name__}.')
-
-        if error_code is ToolErrorCode.UNKNOWN_TOOL:
-            raise ValueError('ToolDomainError cannot use ToolErrorCode.UNKNOWN_TOOL.')
-
-        if retry_after is not None:
-            if (
-                    isinstance(retry_after, bool)
-                    or not isinstance(retry_after, (int, float))
-                    or not math.isfinite(retry_after)
-                    or retry_after < 0
-            ):
-                raise ValueError('ToolDomainError retry_after must be a non-negative finite number or None.')
-            retry_after = float(retry_after)
+        normalized_retry_after = _validate_tool_error_fields(
+            owner='ToolDomainError',
+            error_code=error_code,
+            message=message,
+            hint=hint,
+            retryable=retryable,
+            retry_after=retry_after,
+            forbid_unknown_tool=True,
+        )
 
         super().__init__(message)
         self.message = message
         self.hint = hint
         self.retryable = retryable
         self.error_code = error_code
-        self.retry_after = retry_after
+        self.retry_after = normalized_retry_after
 
     def to_tool_error(self) -> ToolError:
         """Convert this exception into a user-sourced :class:`ToolError`."""
@@ -177,8 +189,8 @@ class ToolStatus(StrEnum):
 @dataclass(frozen=True)
 class ToolOutput:
     """
-    Optional tool return wrapper carrying model-facing ``content`` alongside a side-channel
-    ``activate_tools`` signal for dynamic deferred toolsets.
+    Optional tool return wrapper carrying model-facing ``content`` alongside a side-channel ``activate_tools`` signal
+    for dynamic deferred toolsets.
     """
 
     content: Any
@@ -233,6 +245,39 @@ def _is_object_schema(node: Mapping[str, Any]) -> bool:
     return 'properties' in node or 'additionalProperties' in node
 
 
+def _walk_json_schema(node: Any, visit: Callable[[Mapping[str, Any], str], None], *, path: str = '$') -> None:
+    """Recursively traverse JSON Schema nodes, invoking ``visit(node, path)`` on each mapping node."""
+    if not isinstance(node, Mapping):
+        return
+
+    visit(node, path)
+
+    props = node.get('properties')
+    if isinstance(props, Mapping):
+        for prop_name, prop_schema in props.items():
+            _walk_json_schema(prop_schema, visit, path=f'{path}.properties.{prop_name}')
+
+    if 'items' in node:
+        _walk_json_schema(node['items'], visit, path=f'{path}.items')
+
+    prefix_items = node.get('prefixItems')
+    if isinstance(prefix_items, list):
+        for idx, item_schema in enumerate(prefix_items):
+            _walk_json_schema(item_schema, visit, path=f'{path}.prefixItems[{idx}]')
+
+    for combinator in ('anyOf', 'oneOf', 'allOf'):
+        branches = node.get(combinator)
+        if isinstance(branches, list):
+            for idx, branch in enumerate(branches):
+                _walk_json_schema(branch, visit, path=f'{path}.{combinator}[{idx}]')
+
+    for defs_key in ('$defs', 'definitions'):
+        defs = node.get(defs_key)
+        if isinstance(defs, Mapping):
+            for def_name, def_schema in defs.items():
+                _walk_json_schema(def_schema, visit, path=f'{path}.{defs_key}.{def_name}')
+
+
 def validate_strict_json_schema(schema: Mapping[str, Any], *, tool_name: str) -> None:
     """
     Validate that ``schema`` satisfies OpenAI Structured Outputs strict-mode JSON Schema constraints.
@@ -246,95 +291,41 @@ def validate_strict_json_schema(schema: Mapping[str, Any], *, tool_name: str) ->
         ValueError: If any object node violates OpenAI strict-mode schema requirements.
     """
 
-    def _walk(node: Any, path: str) -> None:
-        if not isinstance(node, Mapping):
+    def _check_node(node: Mapping[str, Any], path: str) -> None:
+        if not _is_object_schema(node):
             return
 
-        if _is_object_schema(node):
-            if node.get('additionalProperties') is not False:
-                raise ValueError(
-                    f"Tool '{tool_name}' has strict=True, but schema at '{path}' does not set "
-                    "additionalProperties=false (add ConfigDict(extra='forbid') and avoid free-form dict fields)."
-                )
-
-            props = node.get('properties')
-            if isinstance(props, Mapping) and props:
-                raw_required = node.get('required')
-                required_set = set(raw_required) if isinstance(raw_required, list) else set()
-                missing = sorted(set(props) - required_set)
-                if missing:
-                    raise ValueError(
-                        f"Tool '{tool_name}' has strict=True, but schema at '{path}' has optional properties "
-                        f"not listed in 'required': {missing} (remove default values or use required nullable fields)."
-                    )
+        if node.get('additionalProperties') is not False:
+            raise ValueError(
+                f"Tool '{tool_name}' has strict=True, but schema at '{path}' does not set "
+                "additionalProperties=false (add ConfigDict(extra='forbid') and avoid free-form dict fields)."
+            )
 
         props = node.get('properties')
-        if isinstance(props, Mapping):
-            for prop_name, prop_schema in props.items():
-                _walk(prop_schema, f'{path}.properties.{prop_name}')
+        if isinstance(props, Mapping) and props:
+            raw_required = node.get('required')
+            required_set = set(raw_required) if isinstance(raw_required, list) else set()
+            missing = sorted(set(props) - required_set)
+            if missing:
+                raise ValueError(
+                    f"Tool '{tool_name}' has strict=True, but schema at '{path}' has optional properties "
+                    f"not listed in 'required': {missing} (remove default values or use required nullable fields)."
+                )
 
-        if 'items' in node:
-            _walk(node['items'], f'{path}.items')
-
-        prefix_items = node.get('prefixItems')
-        if isinstance(prefix_items, list):
-            for idx, item_schema in enumerate(prefix_items):
-                _walk(item_schema, f'{path}.prefixItems[{idx}]')
-
-        for combinator in ('anyOf', 'oneOf', 'allOf'):
-            branches = node.get(combinator)
-            if isinstance(branches, list):
-                for idx, branch in enumerate(branches):
-                    _walk(branch, f'{path}.{combinator}[{idx}]')
-
-        for defs_key in ('$defs', 'definitions'):
-            defs = node.get(defs_key)
-            if isinstance(defs, Mapping):
-                for def_name, def_schema in defs.items():
-                    _walk(def_schema, f'{path}.{defs_key}.{def_name}')
-
-    _walk(schema, '$')
+    _walk_json_schema(schema, _check_node)
 
 
 def normalize_strict_json_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
     """Return a deep copy of ``schema`` with ``required: []`` added to empty strict object nodes."""
     normalized = copy.deepcopy(dict(schema))
 
-    def _walk(node: Any) -> None:
-        if not isinstance(node, dict):
-            return
-
-        if _is_object_schema(node):
+    def _normalize_node(node: Mapping[str, Any], _path: str) -> None:
+        if isinstance(node, dict) and _is_object_schema(node):
             props = node.get('properties')
             if isinstance(props, Mapping) and not props and 'required' not in node:
                 node['required'] = []
 
-        props = node.get('properties')
-        if isinstance(props, dict):
-            for prop_schema in props.values():
-                _walk(prop_schema)
-
-        if 'items' in node:
-            _walk(node['items'])
-
-        prefix_items = node.get('prefixItems')
-        if isinstance(prefix_items, list):
-            for item_schema in prefix_items:
-                _walk(item_schema)
-
-        for combinator in ('anyOf', 'oneOf', 'allOf'):
-            branches = node.get(combinator)
-            if isinstance(branches, list):
-                for branch in branches:
-                    _walk(branch)
-
-        for defs_key in ('$defs', 'definitions'):
-            defs = node.get(defs_key)
-            if isinstance(defs, dict):
-                for def_schema in defs.values():
-                    _walk(def_schema)
-
-    _walk(normalized)
+    _walk_json_schema(normalized, _normalize_node)
     return normalized
 
 

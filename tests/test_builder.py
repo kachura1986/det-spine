@@ -61,11 +61,26 @@ def _base_builder_kwargs() -> dict:
     ('overrides', 'expected_param'),
     [
         ({'max_concurrent_runs': 0}, 'max_concurrent_runs'),
+        ({'max_concurrent_runs': True}, 'max_concurrent_runs'),
+        ({'max_concurrent_runs': 1.5}, 'max_concurrent_runs'),
         ({'queue_timeout_seconds': 0, 'max_concurrent_runs': 1}, 'queue_timeout_seconds'),
+        ({'queue_timeout_seconds': True, 'max_concurrent_runs': 1}, 'queue_timeout_seconds'),
+        ({'queue_timeout_seconds': float('nan'), 'max_concurrent_runs': 1}, 'queue_timeout_seconds'),
+        ({'queue_timeout_seconds': float('inf'), 'max_concurrent_runs': 1}, 'queue_timeout_seconds'),
         ({'semaphore': asyncio.Semaphore(1), 'max_concurrent_runs': 1}, 'semaphore'),
         ({}, 'max_concurrent_runs'),
     ],
-    ids=['max_concurrent_0', 'queue_timeout_0', 'both_semaphore_and_max', 'neither_semaphore_nor_max'],
+    ids=[
+        'max_concurrent_0',
+        'max_concurrent_bool_true',
+        'max_concurrent_float',
+        'queue_timeout_0',
+        'queue_timeout_bool_true',
+        'queue_timeout_nan',
+        'queue_timeout_inf',
+        'both_semaphore_and_max',
+        'neither_semaphore_nor_max',
+    ],
 )
 def test_build_agent_services_fail_fast_validation(overrides: dict, expected_param: str) -> None:
     """Invalid numeric limits and XOR semaphore contract fail immediately with parameter name."""

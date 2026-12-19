@@ -4,6 +4,7 @@ from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .._utils import validate_non_negative_finite_number, validate_non_negative_int
 from .reason import TerminationReason
 
 # Pre-flight threshold: do not start an LLM call when remaining tokens are strictly below this value
@@ -95,8 +96,7 @@ class TariffRates(BaseModel):
                 ('cache_write_tokens', cache_write_tokens),
                 ('reasoning_tokens', reasoning_tokens),
         ):
-            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                raise ValueError(f'{label} must be a non-negative int.')
+            validate_non_negative_int(count, label=label)
 
         if in_tokens == 0 and out_tokens == 0:
             return 0.0
@@ -307,14 +307,7 @@ class Budget(BaseModel):
         if elapsed_seconds is None:
             elapsed = self.elapsed()
         else:
-            if isinstance(elapsed_seconds, bool) or not isinstance(elapsed_seconds, (int, float)):
-                raise ValueError('elapsed_seconds must be a non-negative finite number.')
-            try:
-                is_valid = math.isfinite(elapsed_seconds) and elapsed_seconds >= 0
-            except OverflowError:
-                is_valid = False
-            if not is_valid:
-                raise ValueError('elapsed_seconds must be a non-negative finite number.')
+            validate_non_negative_finite_number(elapsed_seconds, label='elapsed_seconds')
             elapsed = float(elapsed_seconds)
 
         return {

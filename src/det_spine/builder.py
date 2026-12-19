@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, overload
 
-from ._utils import is_non_empty_str
+from ._utils import is_non_empty_str, validate_positive_finite_number, validate_positive_int
 from .config import AgentConfig, ModelSettings, load_agent_configs
 from .domain import PostconditionInput, validate_postcondition_input
 from .runner import AgentRunner
@@ -202,8 +202,8 @@ def _build_agent_services(
         if trace_writer.closed:
             raise ValueError(f"{prefix}trace_writer is already closed.")
 
-    if queue_timeout_seconds is not None and queue_timeout_seconds <= 0:
-        raise ValueError("queue_timeout_seconds must be > 0.")
+    if queue_timeout_seconds is not None:
+        validate_positive_finite_number(queue_timeout_seconds, label='queue_timeout_seconds')
 
     if semaphore is not None and max_concurrent_runs is not None:
         raise ValueError("Pass either 'semaphore' or 'max_concurrent_runs', not both.")
@@ -211,8 +211,7 @@ def _build_agent_services(
     if semaphore is None:
         if max_concurrent_runs is None:
             raise ValueError("Must provide either 'semaphore' or 'max_concurrent_runs'.")
-        if max_concurrent_runs <= 0:
-            raise ValueError("max_concurrent_runs must be > 0.")
+        validate_positive_int(max_concurrent_runs, label='max_concurrent_runs')
         semaphore = asyncio.Semaphore(max_concurrent_runs)
 
     resolved_agent_semaphores: dict[str, asyncio.Semaphore] = {}

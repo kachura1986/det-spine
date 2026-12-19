@@ -9,6 +9,8 @@ from det_spine._utils import (
     stable_hash,
     strip_reasoning_tags,
     truncate_text,
+    validate_non_negative_finite_number,
+    validate_non_negative_int,
     validate_positive_finite_number,
     validate_positive_int,
 )
@@ -69,7 +71,7 @@ def test_strip_reasoning_tags_normalizes_whitespace_and_strips_tags(raw: str, ex
 
 
 # ---------------------------------------------------------------------------
-# Positive limit validators
+# Positive and non-negative limit validators
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
@@ -92,6 +94,48 @@ def test_validate_positive_int_rejects_invalid_values(bad_value):
     """validate_positive_int rejects zero, negative, non-finite, bool, and float values."""
     with pytest.raises(ValueError, match="limit"):
         validate_positive_int(bad_value, label="limit")
+
+
+@pytest.mark.parametrize(
+    "good_value",
+    [0, 1, 42],
+    ids=["zero", "one", "positive_int"],
+)
+def test_validate_non_negative_int_accepts_valid_values(good_value):
+    """validate_non_negative_int accepts zero and positive integers."""
+    validate_non_negative_int(good_value, label="limit")
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [-1, -0.01, float("nan"), float("inf"), float("-inf"), True, False, "0", 1.5],
+    ids=["neg_int", "neg_float", "nan", "inf", "neg_inf", "bool_true", "bool_false", "str", "float"],
+)
+def test_validate_non_negative_int_rejects_invalid_values(bad_value):
+    """validate_non_negative_int rejects negative, non-finite, bool, string, and float values."""
+    with pytest.raises(ValueError, match="limit"):
+        validate_non_negative_int(bad_value, label="limit")
+
+
+@pytest.mark.parametrize(
+    "good_value",
+    [0, 0.0, 1, 2.5],
+    ids=["zero_int", "zero_float", "positive_int", "positive_float"],
+)
+def test_validate_non_negative_finite_number_accepts_valid_values(good_value):
+    """validate_non_negative_finite_number accepts zero and positive finite numbers."""
+    validate_non_negative_finite_number(good_value, label="limit")
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [-1, -0.01, float("nan"), float("inf"), float("-inf"), True, False, "0", 10 ** 400],
+    ids=["neg_int", "neg_float", "nan", "inf", "neg_inf", "bool_true", "bool_false", "str", "overflow_int"],
+)
+def test_validate_non_negative_finite_number_rejects_invalid_values(bad_value):
+    """validate_non_negative_finite_number rejects negative, non-finite, bool, string, and overflowing int values."""
+    with pytest.raises(ValueError, match="limit"):
+        validate_non_negative_finite_number(bad_value, label="limit")
 
 
 # ---------------------------------------------------------------------------

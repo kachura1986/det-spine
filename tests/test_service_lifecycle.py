@@ -7,7 +7,9 @@ on failure, and provides bounded backpressure lifecycle streaming via AgentServi
 """
 import asyncio
 import contextlib
+import gc
 import logging
+import warnings
 from typing import Any
 
 import pytest
@@ -350,6 +352,25 @@ def test_invalid_postcondition_name_in_init_fails_fast(service_kwargs):
         )
 
 
+def test_queue_timeout_seconds_validation_in_init_fails_fast(service_kwargs):
+    """AgentService.__init__ accepts None or positive finite queue_timeout_seconds and rejects invalid values."""
+    for valid_timeout in (None, 1, 0.25):
+        svc = AgentService(
+            **service_kwargs,
+            semaphore=asyncio.Semaphore(1),
+            queue_timeout_seconds=valid_timeout,
+        )
+        assert svc._queue_timeout_seconds == valid_timeout
+
+    for bad_timeout in (0, -0.5, True, False, float("nan"), float("inf"), float("-inf"), "1.0"):
+        with pytest.raises(ValueError, match="queue_timeout_seconds"):
+            AgentService(
+                **service_kwargs,
+                semaphore=asyncio.Semaphore(1),
+                queue_timeout_seconds=bad_timeout,  # type: ignore[arg-type]
+            )
+
+
 # ---------------------------------------------------------------------------
 # Trace lifecycle ownership and unexpected_error recording
 # ---------------------------------------------------------------------------
@@ -501,7 +522,7 @@ def test_stream_rejects_invalid_max_queue_size_synchronously(service_kwargs, bad
 
 
 async def test_stream_and_run_event_sink_validate_before_semaphore_and_trace(service_kwargs, trace_writer):
-    """Invalid stream() arguments and invalid run(event_sink=...) fail before slot acquisition and Trace creation."""
+    """Invalid stream() arguments and invalid/synchronous run(event_sink=...) fail before slot acquisition and Trace creation."""
     runner = FakeRunner()
     semaphore = asyncio.Semaphore(1)
     service = AgentService(
@@ -510,6 +531,18 @@ async def test_stream_and_run_event_sink_validate_before_semaphore_and_trace(ser
         queue_timeout_seconds=0.05,
         max_attachment_bytes=8,
     )
+
+    class _SyncSink:
+        def on_event(self, event: AgentEvent) -> None:
+            del event
+
+    async def _noop_coro() -> None:
+        return None
+
+    class _SyncReturningCoroSink:
+        def on_event(self, event: AgentEvent):
+            del event
+            return _noop_coro()
 
     oversized = BinaryContent(data=b"0123456789", media_type="image/png")
 
@@ -525,6 +558,10 @@ async def test_stream_and_run_event_sink_validate_before_semaphore_and_trace(ser
             service.stream([user_msg()], postcondition_name="orphan")
         with pytest.raises(TypeError, match="event_sink"):
             await service.run([user_msg()], event_sink="not-a-sink")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="event_sink"):
+            await service.run([user_msg()], event_sink=_SyncSink())  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="event_sink"):
+            await service.run([user_msg()], event_sink=_SyncReturningCoroSink())  # type: ignore[arg-type]
     finally:
         semaphore.release()
 
@@ -834,3 +871,102 @@ async def test_stream_queue_timeout_raises_without_events_or_slot_leak(service_k
     assert trace_writer.flush()
     assert list(trace_writer.runs_dir.glob("*.jsonl")) == []
     await assert_free_slots(semaphore, 1)
+
+
+async def test_abandoned_stream_gc_cancels_producer_frees_resources_and_warns(service_kwargs, trace_writer):
+    """GC'ing an abandoned AgentEventStream blocked on a full queue cancels its producer, frees both semaphores and Trace, and emits ResourceWarning."""
+    producer_cancelled = asyncio.Event()
+    producer_done = asyncio.Event()
+
+    class _FloodStreamingRunner:
+        async def run(self, task: Task, *, trace: Trace) -> AgentResult:
+            del task, trace
+            return fake_result()
+
+        async def run_streaming(self, task: Task, *, trace: Trace, event_sink: EventSink) -> AgentResult:
+            del task
+            await emit_agent_event(event_sink, RunStartedEvent(run_id=trace.run_id, agent_name=trace.agent_name))
+            try:
+                for step in range(1, 20):
+                    await emit_agent_event(
+                        event_sink,
+                        StepStartedEvent(run_id=trace.run_id, agent_name=trace.agent_name, step=step),
+                    )
+            except asyncio.CancelledError:
+                producer_cancelled.set()
+                raise
+            return fake_result()
+
+    global_sem = asyncio.Semaphore(1)
+    agent_sem = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": _FloodStreamingRunner()},
+        semaphore=global_sem,
+        agent_semaphore=agent_sem,
+        agent_name="abandoned_stream_agent",
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+
+        async def _abandon_stream() -> None:
+            stream = service.stream([user_msg("abandoned")], max_queue_size=2)
+            async for ev in stream:
+                assert isinstance(ev, RunStartedEvent)
+                assert stream._task is not None
+                stream._task.add_done_callback(lambda _t: producer_done.set())
+                # Let producer fill max_queue_size=2 and block indefinitely on queue.put()
+                await asyncio.sleep(0.02)
+                assert agent_sem.locked() is True
+                assert global_sem.locked() is True
+                assert len(trace_writer._active_runs) == 1
+                break
+
+        await _abandon_stream()
+        gc.collect()
+        gc.collect()
+
+        await asyncio.wait_for(producer_done.wait(), timeout=2.0)
+        gc.collect()
+        gc.collect()
+
+    assert producer_cancelled.is_set() is True
+    resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert len(resource_warnings) == 1
+    assert "AgentEventStream was not closed" in str(resource_warnings[0].message)
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+    await assert_free_slots(agent_sem, 1)
+    await assert_free_slots(global_sem, 1)
+    assert trace_writer.flush()
+    assert not trace_writer._active_runs
+
+    # Service remains healthy and can immediately acquire both slots for subsequent runs
+    follow_up = await service.run([user_msg("follow-up")])
+    assert follow_up.answer == "ok"
+    await assert_free_slots(agent_sem, 1)
+    await assert_free_slots(global_sem, 1)
+
+
+async def test_stream_no_resource_warning_when_uniterated_or_fully_consumed(service_kwargs, trace_writer):
+    """Uniterated or naturally exhausted AgentEventStream instances emit no ResourceWarning upon GC."""
+    service = AgentService(
+        **{**service_kwargs, "runner": FakeRunner()},
+        semaphore=asyncio.Semaphore(1),
+        agent_name="clean_stream_agent",
+    )
+
+    with assert_no_resource_warnings():
+        def _drop_uniterated() -> None:
+            _ = service.stream([user_msg("never-iterated")])
+
+        _drop_uniterated()
+
+        async def _consume_without_context_manager() -> None:
+            received = [ev async for ev in service.stream([user_msg("fully-consumed")])]
+            assert [ev.kind for ev in received] == ["run_started", "finished"]
+
+        await _consume_without_context_manager()
+
+    assert trace_writer.flush()
+    assert not trace_writer._active_runs

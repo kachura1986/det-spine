@@ -72,6 +72,22 @@ def is_positive_finite_number(value: Any) -> TypeGuard[int | float]:
         return False
 
 
+def is_non_negative_int(value: Any) -> TypeGuard[int]:
+    """Return True if value is a non-negative int (excluding bool)."""
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
+
+
+def is_non_negative_finite_number(value: Any) -> TypeGuard[int | float]:
+    """Return True if value is a non-negative finite int or float (excluding bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
 def validate_positive_int(value: Any, *, label: str) -> None:
     """Raise ValueError unless value is a positive int (excluding bool)."""
     if not is_positive_int(value):
@@ -82,6 +98,18 @@ def validate_positive_finite_number(value: Any, *, label: str) -> None:
     """Raise ValueError unless value is a positive finite int or float (excluding bool)."""
     if not is_positive_finite_number(value):
         raise ValueError(f"{label} must be a positive finite number.")
+
+
+def validate_non_negative_int(value: Any, *, label: str) -> None:
+    """Raise ValueError unless value is a non-negative int (excluding bool)."""
+    if not is_non_negative_int(value):
+        raise ValueError(f"{label} must be a non-negative int.")
+
+
+def validate_non_negative_finite_number(value: Any, *, label: str) -> None:
+    """Raise ValueError unless value is a non-negative finite int or float (excluding bool)."""
+    if not is_non_negative_finite_number(value):
+        raise ValueError(f"{label} must be a non-negative finite number.")
 
 
 def stable_hash(obj: Any) -> str:

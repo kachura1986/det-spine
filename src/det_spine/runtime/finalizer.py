@@ -113,7 +113,10 @@ def fallback_only(
         latency_ms: int = 0,
 ) -> tuple[str | None, Finalization]:
     """Emit ``finalization_fallback`` and build a deterministic answer from tool results."""
-    canonical_history = messages_to_canonical_history(captured)
+    canonical_history = messages_to_canonical_history(
+        captured,
+        binary_hash_cache=deps.binary_hash_cache,
+    )
     if not canonical_history and deps.tools.has_tool_results:
         canonical_history = [{'role': 'tool', 'content': deps.tools.last_tool_ok or ''}]
 
@@ -182,6 +185,7 @@ async def finalize_after_max_steps(
             system_prompt=deps.task.system_prompt,
             warning=FINALIZE_ANCHOR,
             limits=llm.context_limits,
+            binary_hash_cache=deps.binary_hash_cache,
         )
     except ContextOverflow as exc:
         logger.info(

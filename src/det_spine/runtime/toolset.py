@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any
 
 from pydantic_ai import ModelRetry, RunContext, ToolFailed
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
@@ -14,7 +14,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, 
 
 from .._context import get_current_run_id
 from .._utils import validate_positive_int
-from ..domain import TerminationReason, ToolCall, ToolFinishedEvent, ToolStartedEvent, emit_agent_event
+from ..domain import TerminationReason, ToolCall
 from ..tools import (
     Tool,
     ToolContext,
@@ -27,7 +27,14 @@ from ..tools import (
 )
 from ..tools.errors import already_failed_result
 from ..tools.tool import normalize_strict_json_schema
-from ._internal import _DET_SPINE_TOOLSET_ATTR, _merge_termination_reason, _TerminationAbort
+from ._internal import (
+    _DET_SPINE_TOOLSET_ATTR,
+    _emit_paired_tool_events,
+    _emit_tool_finished,
+    _emit_tool_started,
+    _merge_termination_reason,
+    _TerminationAbort,
+)
 from .deps import PydanticRunDeps
 from .output import elapsed_ms, log_internal_exception
 
@@ -196,32 +203,13 @@ async def _preflight_tool_call(
 
     if cached_failure is not None:
         step, res = cached_failure
-        if deps.event_sink is not None:
-            await emit_agent_event(
-                deps.event_sink,
-                ToolStartedEvent(
-                    run_id=deps.trace.run_id,
-                    agent_name=deps.trace.agent_name,
-                    step=step,
-                    tool_call_id=call_id,
-                    tool_name=tool_name,
-                ),
-            )
-            await emit_agent_event(
-                deps.event_sink,
-                ToolFinishedEvent(
-                    run_id=deps.trace.run_id,
-                    agent_name=deps.trace.agent_name,
-                    step=step,
-                    tool_call_id=call_id,
-                    tool_name=tool_name,
-                    status='error',
-                    duration_ms=0,
-                    error_code=res.error.error_code.value if res.error is not None else None,
-                    retryable=res.error.retryable if res.error is not None else None,
-                    truncated=res.truncated,
-                ),
-            )
+        await _emit_paired_tool_events(
+            deps,
+            step=step,
+            tool_call_id=call_id,
+            tool_name=tool_name,
+            result=res,
+        )
         raise ToolFailed(res.to_model())
 
 
@@ -251,20 +239,24 @@ async def _invoke_under_gate(
             step = deps.budget.steps
 
         if deps.event_sink is not None:
-            await emit_agent_event(
-                deps.event_sink,
-                ToolStartedEvent(
-                    run_id=deps.trace.run_id,
-                    agent_name=deps.trace.agent_name,
-                    step=step,
-                    tool_call_id=call_id,
-                    tool_name=tool_name,
-                ),
+            await _emit_tool_started(
+                deps,
+                step=step,
+                tool_call_id=call_id,
+                tool_name=tool_name,
             )
-            remaining = deps.budget.remaining_seconds()
             t0 = time.monotonic()
-            async with tools.lock:
-                tools.active_tool_calls[id(call)] = (step, call_id, tool_name, t0)
+            # Register immediately without an intervening await (such as tools.lock) so an outer
+            # timeout cannot cancel between ToolStartedEvent delivery and active_tool_calls tracking
+            tools.active_tool_calls[id(call)] = (step, call_id, tool_name, t0)
+            remaining = deps.budget.remaining_seconds()
+            if remaining <= 0:
+                progress.termination_reason = _merge_termination_reason(
+                    progress.termination_reason,
+                    TerminationReason.BUDGET_TIME,
+                )
+            if progress.termination_reason is not None:
+                raise _TerminationAbort(progress.termination_reason)
         else:
             t0 = time.monotonic()
 
@@ -335,23 +327,14 @@ async def _commit_tool_outcome(
 
         abort_reason = progress.termination_reason
 
-    if deps.event_sink is not None:
-        status: Literal['ok', 'error'] = 'ok' if res.status is ToolStatus.OK else 'error'
-        await emit_agent_event(
-            deps.event_sink,
-            ToolFinishedEvent(
-                run_id=deps.trace.run_id,
-                agent_name=deps.trace.agent_name,
-                step=step,
-                tool_call_id=call_id,
-                tool_name=tool_name,
-                status=status,
-                duration_ms=latency_ms,
-                error_code=res.error.error_code.value if res.error is not None else None,
-                retryable=res.error.retryable if res.error is not None else None,
-                truncated=res.truncated,
-            ),
-        )
+    await _emit_tool_finished(
+        deps,
+        step=step,
+        tool_call_id=call_id,
+        tool_name=tool_name,
+        result=res,
+        duration_ms=latency_ms,
+    )
 
     if abort_reason is not None:
         raise _TerminationAbort(abort_reason)

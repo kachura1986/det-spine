@@ -192,7 +192,8 @@ def _trim_model_messages_with_budget(
         history_budget_chars: int,
         tail_observation: str | None = None,
         limits: ContextLimits = DEFAULT_CONTEXT_LIMITS,
-) -> tuple[list[ModelMessage], int]:
+        binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
+) -> tuple[list[ModelMessage], list[dict[str, Any]], int]:
     """
     Trim ``ModelMessage`` groups under ``history_budget_chars`` and ``limits.max_messages``.
 
@@ -206,28 +207,32 @@ def _trim_model_messages_with_budget(
     repeating on the returned list yields an equal list with ``dropped_msgs == 0``.
 
     Returns:
-        Tuple ``(trimmed_messages, dropped_msgs)`` where ``dropped_msgs`` is the total number of canonical messages
-        across omitted groups.
+        Tuple ``(trimmed_messages, canonical_messages, dropped_msgs)`` where ``canonical_messages`` is the canonical
+        projection of ``trimmed_messages`` assembled without a redundant pass and ``dropped_msgs`` is the total number
+        of canonical messages across omitted groups.
 
     Raises:
         ContextOverflow: If the hard-pinned active turn alone exceeds ``limits.max_messages`` or
             ``history_budget_chars``.
     """
     if not messages and (tail_observation is None or not tail_observation.strip()):
-        return [], 0
+        return [], [], 0
 
     max_messages = limits.max_messages
+    hash_cache = binary_hash_cache if binary_hash_cache is not None else {}
     normalized = [_truncate_tool_return_parts(msg, limits=limits) for msg in messages]
     spans = _group_model_messages(normalized)
     groups: list[list[ModelMessage]] = [list(normalized[lo:hi + 1]) for lo, hi in spans]
     groups = _attach_tail_observation(groups, tail_observation)
 
     # Measure each group using its canonical representation and context_window.py sizing rules
+    group_canonicals: list[list[dict[str, Any]]] = []
     group_stats: list[tuple[int, int]] = []
     for group in groups:
-        canonical = messages_to_canonical_history(group)
-        char_size = sum(estimate_message_size(m, limits=limits) for m in canonical)
-        group_stats.append((len(canonical), char_size))
+        group_canonical = messages_to_canonical_history(group, binary_hash_cache=hash_cache)
+        char_size = sum(estimate_message_size(m, limits=limits) for m in group_canonical)
+        group_canonicals.append(group_canonical)
+        group_stats.append((len(group_canonical), char_size))
 
     # Hard-pin only the active/latest turn
     pinned_idx: set[int] = {len(groups) - 1}
@@ -267,11 +272,16 @@ def _trim_model_messages_with_budget(
         kept_msgs += group_msgs
 
     trimmed: list[ModelMessage] = []
+    canonical: list[dict[str, Any]] = []
     for idx in sorted(keep):
         trimmed.extend(groups[idx])
+        canonical.extend(group_canonicals[idx])
 
     dropped_msgs = sum(group_stats[i][0] for i in range(len(groups)) if i not in keep)
-    return _preserve_system_prompt_parts(normalized, trimmed), dropped_msgs
+    preserved = _preserve_system_prompt_parts(normalized, trimmed)
+    if len(preserved) != len(trimmed):
+        canonical = messages_to_canonical_history(preserved, binary_hash_cache=hash_cache)
+    return preserved, canonical, dropped_msgs
 
 
 def trim_model_messages(
@@ -307,7 +317,7 @@ def trim_model_messages(
     _, history_budget = prepare_context(system_prompt, warning, limits=limits)
     filtered = [m for m in messages if not is_discarded_model_response(m)]
 
-    trimmed, _ = _trim_model_messages_with_budget(
+    trimmed, _, _ = _trim_model_messages_with_budget(
         filtered,
         history_budget_chars=history_budget,
         tail_observation=tail_observation,
@@ -323,14 +333,16 @@ def prepare_model_history(
         warning: str | None = None,
         tail_observation: str | None = None,
         limits: ContextLimits = DEFAULT_CONTEXT_LIMITS,
+        binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
 ) -> tuple[list[ModelMessage], AgentContextWindow]:
     """
     Trim ``ModelMessage`` history and build the matching ``AgentContextWindow`` in one pass.
 
-    CONTRACT: single source of truth for ``runtime``. ``AgentContextWindow.messages`` is derived from the returned
-    ``trimmed_messages`` via ``messages_to_canonical_history``; text answers rejected by ``output_validator`` remain in
-    ``trimmed_messages`` (kept for the PydanticAI retry context) but are excluded from the canonical projection, so
-    ``window_hash`` / ``window_msgs`` reflect the canonical history rather than the exact model payload.
+    CONTRACT: single source of truth for ``runtime``. ``AgentContextWindow.messages`` matches
+    ``messages_to_canonical_history(trimmed_messages)`` while reusing the canonical per-group projections built
+    during trimming; text answers rejected by ``output_validator`` remain in ``trimmed_messages`` (kept for the
+    PydanticAI retry context) but are excluded from the canonical projection, so ``window_hash`` / ``window_msgs``
+    reflect the canonical history rather than the exact model payload.
 
     Args:
         messages: Original PydanticAI message history.
@@ -340,6 +352,7 @@ def prepare_model_history(
         tail_observation: Optional trailing observation attached to the active turn as a ``UserPromptPart``
             without mutating ``system_prompt``.
         limits: Context window and trimming limits.
+        binary_hash_cache: Optional per-run memoization dict for immutable ``BinaryContent`` SHA-256 digests.
 
     Returns:
         Tuple ``(trimmed_messages, context_window)``.
@@ -349,12 +362,12 @@ def prepare_model_history(
     """
     effective_system, history_budget = prepare_context(system_prompt, warning, limits=limits)
     filtered = [m for m in messages if not is_discarded_model_response(m)]
-    trimmed, dropped_msgs = _trim_model_messages_with_budget(
+    trimmed, canonical, dropped_msgs = _trim_model_messages_with_budget(
         filtered,
         history_budget_chars=history_budget,
         tail_observation=tail_observation,
         limits=limits,
+        binary_hash_cache=binary_hash_cache,
     )
-    canonical = messages_to_canonical_history(trimmed)
 
     return trimmed, AgentContextWindow(system=effective_system, messages=canonical, dropped_msgs=dropped_msgs)

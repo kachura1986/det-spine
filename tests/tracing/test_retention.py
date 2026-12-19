@@ -13,20 +13,30 @@ from det_spine import Trace, TraceWriter, prune_old_runs
 
 INVALID_RETENTION_KWARGS = [
     ({'max_files': -1}, 'max_files'),
+    ({'max_files': True}, 'max_files'),
+    ({'max_files': False}, 'max_files'),
+    ({'max_files': 1.5}, 'max_files'),
     ({'ttl_days': -1}, 'ttl_days'),
     ({'ttl_days': -0.01}, 'ttl_days'),
     ({'ttl_days': float('nan')}, 'ttl_days'),
     ({'ttl_days': float('inf')}, 'ttl_days'),
     ({'ttl_days': float('-inf')}, 'ttl_days'),
+    ({'ttl_days': True}, 'ttl_days'),
+    ({'ttl_days': False}, 'ttl_days'),
 ]
 
 INVALID_RETENTION_IDS = [
     'neg_max_files',
+    'bool_true_max_files',
+    'bool_false_max_files',
+    'float_max_files',
     'neg_ttl_int',
     'neg_ttl_float',
     'nan_ttl',
     'inf_ttl',
     'neg_inf_ttl',
+    'bool_true_ttl',
+    'bool_false_ttl',
 ]
 
 

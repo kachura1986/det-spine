@@ -1,4 +1,6 @@
 """Unit tests for PydanticAI message adaptation, canonical serialization, media hashing, and system instruction attachment."""
+import array
+import hashlib
 from typing import Any
 
 import pytest
@@ -16,6 +18,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
+import det_spine.runtime.history.adaptation as adaptation_mod
 from det_spine._utils import stable_hash
 from det_spine.runtime.history import (
     adapt_initial_messages,
@@ -242,6 +245,35 @@ def test_different_binary_contents_produce_different_window_hash() -> None:
     assert stable_hash(win_a.messages) != stable_hash(win_c.messages)
 
 
+def test_canonical_history_uses_memoryview_nbytes_for_binary_content() -> None:
+    """messages_to_canonical_history records memoryview.nbytes (not len()) for multi-byte BinaryContent buffers."""
+    int_arr = array.array('i', [1, 2, 3])
+    mv = memoryview(int_arr)
+    assert len(mv) == 3
+    assert mv.nbytes == 3 * int_arr.itemsize
+
+    mv_item = BinaryContent(data=b'x', media_type='application/octet-stream')
+    object.__setattr__(mv_item, 'data', mv)
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content=[mv_item])]),
+    ]
+
+    canonical = messages_to_canonical_history(history)
+    assert canonical == [
+        {
+            'role': 'user',
+            'content': [
+                {
+                    'type': 'BinaryContent',
+                    'media_type': 'application/octet-stream',
+                    'data_hash': hashlib.sha256(mv).hexdigest()[:12],
+                    'bytes': mv.nbytes,
+                }
+            ],
+        }
+    ]
+
+
 def test_adapt_user_content_item_rejects_invalid_items() -> None:
     """adapt_initial_messages delegates validation fail-fast and _adapt_user_content_item rejects unsupported objects."""
     with pytest.raises(ValueError):
@@ -249,6 +281,32 @@ def test_adapt_user_content_item_rejects_invalid_items() -> None:
 
     with pytest.raises(ValueError, match='Unsupported user content item'):
         _adapt_user_content_item(object())
+
+
+def test_adapt_initial_messages_validate_flag_controls_revalidation(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """adapt_initial_messages validates by default (validate=True) and skips re-validation when validate=False."""
+    validate_calls = 0
+    real_validate = adaptation_mod.validate_initial_messages
+
+    def _spy_validate(messages: Any, **kwargs: Any) -> Any:
+        nonlocal validate_calls
+        validate_calls += 1
+        return real_validate(messages, **kwargs)
+
+    monkeypatch.setattr(adaptation_mod, 'validate_initial_messages', _spy_validate)
+    messages = [{'role': 'user', 'content': 'hello'}]
+
+    prompt_default, hist_default = adapt_initial_messages(messages)
+    assert prompt_default == 'hello'
+    assert hist_default == []
+    assert validate_calls == 1
+
+    prompt_fast, hist_fast = adapt_initial_messages(messages, validate=False)
+    assert prompt_fast == 'hello'
+    assert hist_fast == []
+    assert validate_calls == 1
 
 
 def test_adapt_user_content_item_accepts_valid_text_and_image_url() -> None:

@@ -1,4 +1,4 @@
-"""Unit tests for det_spine.domain.postcondition: sync/async/PostconditionSpec validation, naming, evaluation, and Task integration."""
+"""Unit tests for det_spine.domain.postcondition: sync/async/PostconditionSpec validation, unpacking, naming, evaluation, and Task integration."""
 import asyncio
 import gc
 import math
@@ -14,6 +14,7 @@ from det_spine.domain import (
     evaluate_postcondition,
     evaluate_postcondition_async,
     resolve_postcondition_name,
+    unpack_postcondition,
     validate_postcondition,
     validate_postcondition_input,
 )
@@ -38,7 +39,7 @@ def _budget_limits() -> BudgetLimits:
 
 
 # ---------------------------------------------------------------------------
-# PostconditionSpec
+# PostconditionSpec & unpack_postcondition
 # ---------------------------------------------------------------------------
 
 def test_postcondition_spec_accepts_valid_sync_and_async_configurations():
@@ -61,6 +62,26 @@ def test_postcondition_spec_accepts_valid_sync_and_async_configurations():
     async_obj_spec = PostconditionSpec(fn=_AsyncCallableVerifier(), timeout_seconds=2)
     assert async_obj_spec.is_async is True
     assert async_obj_spec.timeout_seconds == 2
+
+
+def test_unpack_postcondition_extracts_fn_timeout_and_is_async():
+    """unpack_postcondition returns (fn, timeout_seconds, is_async) for bare callables and PostconditionSpec."""
+    sync_obj = _SyncCallableVerifier()
+    async_obj = _AsyncCallableVerifier()
+    sync_lambda = lambda answer: (True, answer)  # noqa: E731
+
+    assert unpack_postcondition(_sync_verifier) == (_sync_verifier, None, False)
+    assert unpack_postcondition(sync_lambda) == (sync_lambda, None, False)
+    assert unpack_postcondition(sync_obj) == (sync_obj, None, False)
+    assert unpack_postcondition(async_verifier) == (async_verifier, None, True)
+    assert unpack_postcondition(async_obj) == (async_obj, None, True)
+    assert unpack_postcondition(PostconditionSpec(fn=_sync_verifier, name='s')) == (_sync_verifier, None, False)
+    assert unpack_postcondition(PostconditionSpec(fn=async_verifier, name='a', timeout_seconds=1.5)) == (
+        async_verifier,
+        1.5,
+        True,
+    )
+    assert unpack_postcondition(PostconditionSpec(fn=async_obj)) == (async_obj, None, True)
 
 
 def test_postcondition_spec_rejects_invalid_fn_name_timeout_and_sync_with_timeout():

@@ -10,12 +10,11 @@ from pydantic_ai import ModelRetry, RunContext
 from pydantic_ai.messages import ModelResponse, TextPart, ThinkingPart, ToolCallPart
 
 from .._context import get_current_run_id
-from .._utils import is_async_callable, strip_reasoning_tags
+from .._utils import strip_reasoning_tags, validate_non_negative_int
 from ..domain import (
     IncompleteReason,
     Postcondition,
     PostconditionCheckedEvent,
-    PostconditionSpec,
     TariffRates,
     TerminationReason,
     ToolCall,
@@ -23,6 +22,7 @@ from ..domain import (
     evaluate_postcondition,
     evaluate_postcondition_async,
     resolve_postcondition_name,
+    unpack_postcondition,
 )
 from ._internal import _PostconditionAbort, _TerminationAbort
 from .deps import PydanticRunDeps
@@ -68,9 +68,8 @@ def _validate_token_count(value: Any, *, label: str) -> int:
     """Validate that a raw token count is ``None`` (treated as 0) or a non-negative strict ``int``."""
     if value is None:
         return 0
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(f'{label} must be a non-negative int.')
-    return value
+    validate_non_negative_int(value, label=label)
+    return cast(int, value)
 
 
 def _validate_cost(value: Any) -> float:
@@ -320,14 +319,7 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
     if postcondition_limit is not None:
         remaining_retries = min(remaining_retries, max(0, postcondition_limit - retries))
 
-    if isinstance(postcondition, PostconditionSpec):
-        verifier_fn = postcondition.fn
-        spec_timeout = postcondition.timeout_seconds
-        is_async = postcondition.is_async
-    else:
-        verifier_fn = postcondition
-        spec_timeout = None
-        is_async = is_async_callable(postcondition)
+    verifier_fn, spec_timeout, is_async = unpack_postcondition(postcondition)
 
     if not is_async:
         t0 = time.monotonic()
