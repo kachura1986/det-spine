@@ -7,7 +7,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from _testing import assert_no_resource_warnings, make_tool, read_jsonl
+from _testing import (
+    assert_no_resource_warnings,
+    make_budget_limits,
+    make_task,
+    make_text_model,
+    make_tool,
+    read_jsonl,
+)
 from pydantic import BaseModel, ConfigDict
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
@@ -22,9 +29,7 @@ from pydantic_ai.usage import RequestUsage
 
 from det_spine import (
     AgentPolicy,
-    BudgetLimits,
     TariffRates,
-    Task,
     TerminationReason,
     ToolRegistry,
     Toolset,
@@ -59,11 +64,11 @@ async def test_direct_pydantic_runner_external_agent_configuration_is_idempotent
     runner_1 = PydanticAgentRunner(external_agent, policy=AgentPolicy(empty_limit=2, repeat_limit=2))
     runner_2 = PydanticAgentRunner(external_agent, policy=AgentPolicy(empty_limit=2, repeat_limit=2))
 
-    task = Task(
+    task = make_task(
         system_prompt='EXTERNAL-SYS-PROMPT',
         initial_messages=[{'role': 'user', 'content': 'hello'}],
         postcondition=lambda ans: (ans == 'external ok', 'must match'),
-        budget_limits=BudgetLimits(max_steps=3, max_seconds=30.0, max_tokens=5000, max_cost=0.5),
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000),
     )
 
     with TraceWriter(tmp_path / 'runs_ext') as writer:
@@ -82,11 +87,11 @@ async def test_direct_pydantic_runner_external_agent_configuration_is_idempotent
 
 async def test_direct_pydantic_runner_configures_fresh_agents_across_gc_cycles() -> None:
     """Per-instance configuration flag survives GC address reuse so every fresh external Agent gets det_spine hooks."""
-    task = Task(
+    task = make_task(
         system_prompt='FRESH-AGENT-SYS-PROMPT',
         initial_messages=[{'role': 'user', 'content': 'hello'}],
         postcondition=lambda ans: (ans == 'fresh ok', 'must match'),
-        budget_limits=BudgetLimits(max_steps=3, max_seconds=30.0, max_tokens=5000, max_cost=0.5),
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000),
     )
 
     for _ in range(5):
@@ -123,25 +128,15 @@ async def test_direct_pydantic_runner_configures_fresh_agents_across_gc_cycles()
 
 async def test_direct_pydantic_runner_external_agent_overrides_default_retries_for_empty_limit() -> None:
     """External Agent with default retries=1 honors policy.empty_limit without failing early in UnexpectedModelBehavior."""
-    replies = iter([
-        ModelResponse(parts=[TextPart(content='')], usage=RequestUsage(input_tokens=5, output_tokens=1)),
-        ModelResponse(parts=[TextPart(content='   ')], usage=RequestUsage(input_tokens=5, output_tokens=1)),
-        ModelResponse(parts=[TextPart(content='<think>only</think>')],
-                      usage=RequestUsage(input_tokens=5, output_tokens=1)),
-        ModelResponse(parts=[TextPart(content='')], usage=RequestUsage(input_tokens=5, output_tokens=1)),
-        ModelResponse(parts=[TextPart(content='recovered after 4 empty steps')],
-                      usage=RequestUsage(input_tokens=10, output_tokens=5)),
-    ])
-
     external_agent: Agent[Any, str] = Agent(
-        FunctionModel(lambda _msgs, _info: next(replies), model_name='ext-empty'),
+        make_text_model('', '   ', '<think>only</think>', '', 'recovered after 4 empty steps', model_name='ext-empty'),
         output_type=str,
     )
     runner = PydanticAgentRunner(external_agent, policy=AgentPolicy(empty_limit=4, repeat_limit=2))
-    task = Task(
+    task = make_task(
         system_prompt='EXTERNAL-SYS',
         initial_messages=[{'role': 'user', 'content': 'go'}],
-        budget_limits=BudgetLimits(max_steps=6, max_seconds=30.0, max_tokens=5000, max_cost=0.0),
+        budget_limits=make_budget_limits(max_steps=6, max_tokens=5000, max_cost=0.0),
     )
 
     with Trace(None) as trace:
@@ -155,7 +150,7 @@ async def test_direct_pydantic_runner_external_agent_overrides_default_retries_f
 def test_direct_pydantic_runner_rejects_external_output_validators() -> None:
     """External Agent with pre-registered output_validators fails fast with guidance to use Task.postcondition."""
     external_agent: Agent[Any, str] = Agent(
-        FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]), model_name='ext-val'),
+        make_text_model('ok', model_name='ext-val', repeat_last=True),
         output_type=str,
     )
 
@@ -181,7 +176,7 @@ def test_direct_pydantic_runner_rejects_unmanaged_external_tools(tool_registrati
     """External Agent carrying @agent.tool, FunctionToolset, @agent.toolset, or capability toolsets fails fast with ValueError."""
     if tool_registration == 'agent_tool':
         external_agent: Agent[Any, str] = Agent(
-            FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]), model_name='ext-tool'),
+            make_text_model('ok', model_name='ext-tool', repeat_last=True),
             output_type=str,
         )
 
@@ -198,14 +193,14 @@ def test_direct_pydantic_runner_rejects_unmanaged_external_tools(tool_registrati
             return x
 
         external_agent = Agent(
-            FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]), model_name='ext-ts'),
+            make_text_model('ok', model_name='ext-ts', repeat_last=True),
             output_type=str,
             toolsets=[ext_toolset],
         )
         assert getattr(external_agent, '_user_toolsets', None)
     elif tool_registration == 'dynamic_toolset':
         external_agent = Agent(
-            FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]), model_name='ext-dyn'),
+            make_text_model('ok', model_name='ext-dyn', repeat_last=True),
             output_type=str,
         )
 
@@ -220,7 +215,7 @@ def test_direct_pydantic_runner_rejects_unmanaged_external_tools(tool_registrati
                 return FunctionToolset()
 
         external_agent = Agent(
-            FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]), model_name='ext-cap'),
+            make_text_model('ok', model_name='ext-cap', repeat_last=True),
             output_type=str,
             capabilities=[_UnmanagedToolsetCapability()],
         )
@@ -233,7 +228,7 @@ def test_direct_pydantic_runner_rejects_unmanaged_external_tools(tool_registrati
 def test_private_agent_attrs_contract() -> None:
     """Canary: verify pydantic_ai.Agent still exposes all five private attributes inspected by _validate_external_agent."""
     agent: Agent[Any, str] = Agent(
-        FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]), model_name='canary'),
+        make_text_model('ok', model_name='canary', repeat_last=True),
         output_type=str,
     )
     expected_attrs = (
@@ -253,11 +248,7 @@ def test_private_agent_attrs_contract() -> None:
 
 def test_private_wrapper_model_settings_contract() -> None:
     """Canary: verify WrapperModel exposes _settings and wrapped as relied on by resolve_model_settings."""
-    base = FunctionModel(
-        lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]),
-        model_name='canary-base',
-        settings={'max_tokens': 654},
-    )
+    base = make_text_model('ok', model_name='canary-base', repeat_last=True, settings={'max_tokens': 654})
     wrapper = WrapperModel(base)
 
     assert hasattr(wrapper, '_settings'), (
@@ -323,7 +314,7 @@ def test_spine_dynamic_toolset_wrapper_contract_with_validate_external_agent() -
     assert isinstance(managed, _SpineDynamicToolset)
     assert isinstance(managed, WrapperToolset)
 
-    model = FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]), model_name='canary')
+    model = make_text_model('ok', model_name='canary', repeat_last=True)
     managed_agent: Agent[PydanticRunDeps, str] = Agent(
         model,
         deps_type=PydanticRunDeps,
@@ -352,14 +343,14 @@ async def test_direct_pydantic_runner_leaves_trace_open_on_unhandled_exception(
     monkeypatch.setattr(PydanticAgentRunner, '_resolve_base_model', _crash_pydantic)
 
     external_agent: Agent[Any, str] = Agent(
-        FunctionModel(lambda msgs, info: ModelResponse(parts=[TextPart(content='unused')]), model_name='ext-err'),
+        make_text_model('unused', model_name='ext-err', repeat_last=True),
         output_type=str,
     )
     runner = PydanticAgentRunner(external_agent, policy=AgentPolicy(empty_limit=1, repeat_limit=1))
-    task = Task(
+    task = make_task(
         system_prompt='EXTERNAL-SYS-PROMPT',
         initial_messages=[{'role': 'user', 'content': 'hello'}],
-        budget_limits=BudgetLimits(max_steps=2, max_seconds=10.0, max_tokens=1000, max_cost=0.0),
+        budget_limits=make_budget_limits(max_steps=2, max_seconds=10.0, max_tokens=1000, max_cost=0.0),
     )
 
     closed_before_context_exit: bool | None = None
@@ -393,8 +384,8 @@ async def test_direct_pydantic_runner_rejects_model_none_and_uses_fallback_cost_
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Direct PydanticAgentRunner fails fast on model=None, falls back to response.cost(), and isolates concurrent runs."""
-    default_budget = BudgetLimits(max_steps=3, max_seconds=30.0, max_tokens=5000, max_cost=1.0)
-    base_task = Task(
+    default_budget = make_budget_limits(max_steps=3, max_tokens=5000, max_cost=1.0)
+    base_task = make_task(
         system_prompt='EXTERNAL-SYS',
         initial_messages=[{'role': 'user', 'content': 'ping'}],
         budget_limits=default_budget,
@@ -414,14 +405,7 @@ async def test_direct_pydantic_runner_rejects_model_none_and_uses_fallback_cost_
         lambda self: SimpleNamespace(total_price=0.012345),
     )
 
-    def _cost_handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del messages, info
-        return ModelResponse(
-            parts=[TextPart(content='priced answer')],
-            usage=RequestUsage(input_tokens=40, output_tokens=20),
-        )
-
-    cost_agent: Agent[Any, str] = Agent(FunctionModel(_cost_handler, model_name='ext-priced'), output_type=str)
+    cost_agent: Agent[Any, str] = Agent(make_text_model('priced answer', model_name='ext-priced'), output_type=str)
     cost_runner = PydanticAgentRunner(
         cost_agent,
         policy=AgentPolicy(empty_limit=2, repeat_limit=2),
@@ -464,7 +448,7 @@ async def test_direct_pydantic_runner_rejects_model_none_and_uses_fallback_cost_
     with assert_no_resource_warnings():
         with TraceWriter(tmp_path / 'ext_concurrent') as writer:
             async def _run_one(idx: int):
-                task = Task(
+                task = make_task(
                     system_prompt=f'SYS-{idx}',
                     initial_messages=[{'role': 'user', 'content': f'id:{idx}'}],
                     postcondition=(lambda ans, expected=idx: (ans == f'EXT-ANS:{expected}', f'want {expected}')),

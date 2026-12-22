@@ -125,7 +125,10 @@ class _RunnerAbort(Exception):
 
 
 class _PostconditionAbort(_RunnerAbort):
-    """Raised when a postcondition callable raises an exception; preserves the candidate answer."""
+    """
+    Raised when postcondition verification fails operationally (exception, invalid return shape, or
+    ``PostconditionSpec.timeout_seconds``); preserves the cleaned candidate answer (after ``strip_reasoning_tags``).
+    """
 
     def __init__(self, answer: str) -> None:
         super().__init__('postcondition raised an exception')

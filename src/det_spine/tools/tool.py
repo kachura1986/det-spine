@@ -66,16 +66,12 @@ class ToolError:
     """
     Structured error payload carried by a failed :class:`ToolResult` or returned directly from a tool.
 
-    CONTRACT: returning a ``ToolError`` directly from a tool is handled by :meth:`ToolRegistry.invoke` via
-    ``domain_refusal_result()`` with ``is_user_message=True`` so ``Trace.tool()`` redacts ``message`` to ``None``
-    and records only ``error_hash`` / ``error_chars`` (computed after the 2,000-character truncation in
-    ``__post_init__``) to preserve PII-minimized tracing (no raw PII). Returning ``ToolErrorCode.UNKNOWN_TOOL`` from
-    a tool is forbidden (converted to an internal ``EXECUTION_FAILED`` error). Returning
-    ``ToolErrorCode.EXECUTION_FAILED`` logs a ``WARNING`` on every call without ``exc_info``, while
-    ``ToolErrorCode.TEMPORARY_FAILURE`` logs at ``temporary_failure_log_level`` (default ``'warning'``,
-    configurable via :class:`~det_spine.config.ToolSettings` / :class:`ToolRegistry`) without ``exc_info`` — a
-    deliberate operational trade-off to keep flapping upstreams visible in standard logs without ``ERROR``
-    tracebacks — and other codes (``DOMAIN_REFUSED``, ``VALIDATION``) log at ``DEBUG``.
+    CONTRACT: validates field types and bounds in ``__post_init__`` (normalizing ``retry_after`` to ``float``),
+    truncates ``message`` to 2,000 characters and ``hint`` to 200 characters, and automatically sets
+    ``is_user_message=True`` for ``ToolErrorCode.DOMAIN_REFUSED``. Returning a ``ToolError`` directly from a tool
+    is handled by :meth:`ToolRegistry.invoke` via :func:`~det_spine.tools.errors.domain_refusal_result` (which
+    defines the logging matrix and forces ``is_user_message=True``); returning ``ToolErrorCode.UNKNOWN_TOOL``
+    from a tool is forbidden and converted to an internal ``EXECUTION_FAILED`` error.
     """
 
     error_code: ToolErrorCode
@@ -132,15 +128,11 @@ class ToolDomainError(Exception):
     """
     Controlled business or domain refusal raised (or returned) from a tool implementation.
 
-    CONTRACT: handled by :meth:`ToolRegistry.invoke` via ``domain_refusal_result()`` as a structured
-    ``ToolResult(status=ToolStatus.ERROR)`` with ``ToolError.is_user_message=True`` — logged at ``DEBUG`` by
-    default (``DOMAIN_REFUSED``, as well as ``VALIDATION``), at ``WARNING`` on every call when ``error_code`` is
-    overridden to ``EXECUTION_FAILED``, at ``temporary_failure_log_level`` (default ``'warning'``) when
-    overridden to ``TEMPORARY_FAILURE``, and never via ``logger.error`` with a traceback.
-    Hashed as ``error_hash`` / ``error_chars`` in JSONL ``Trace.tool()`` records to preserve PII-minimized tracing
-    (no raw PII), cached in ``failed_actions`` when ``retryable=False`` (``ToolFailed``), and surfaced via
-    ``ModelRetry`` when ``retryable=True``. ``ToolErrorCode.UNKNOWN_TOOL`` is forbidden because it triggers
-    unknown-tool name redaction in traces.
+    CONTRACT: validates fields at construction and forbids ``ToolErrorCode.UNKNOWN_TOOL`` (which is reserved for
+    unregistered tool redaction). Converted to a user-sourced :class:`ToolError` via :meth:`to_tool_error` and
+    handled by :meth:`ToolRegistry.invoke` through :func:`~det_spine.tools.errors.domain_refusal_result` (see
+    its docstring for the logging matrix, and :func:`~det_spine.runtime.toolset.build_registry_toolset` for
+    retry/caching routing).
     """
 
     def __init__(
@@ -338,7 +330,9 @@ class Tool:
 
     - If ``fn`` returns ``str`` (including manually serialized JSON), exceeding the output limit applies text truncation
       via ``truncate_text`` with a ``…[truncated N chars]…`` marker, which breaks JSON validity; for structured JSON
-      truncation (``truncate_for_model``) ``fn`` must return ``dict`` or ``list``.
+      truncation (``truncate_for_model``) in :meth:`ToolRegistry.invoke`, ``fn`` should return a non-string structured
+      object (``dict``, ``list``, Pydantic model, dataclass, etc., after unpacking :class:`ToolOutput`; note that
+      subsequent history re-trimming applies structural truncation only to ``dict`` / ``list``).
     - ``args_model`` should use ``ConfigDict(extra='forbid')``: with the default ``extra='ignore'``
       extra fields are silently dropped, while ``extra='allow'`` forwards them into ``fn(**args)`` and
       causes an unrecoverable ``EXECUTION_FAILED`` unless ``fn`` accepts ``**kwargs``.

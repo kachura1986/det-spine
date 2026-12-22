@@ -1,19 +1,19 @@
-"""Shared scripted driver and trace helpers for PydanticAgentRunner contract tests."""
+"""Shared scripted driver, SSE parsing, and trace helpers for PydanticAgentRunner contract tests."""
 import asyncio
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from _testing import assert_no_resource_warnings, make_agent_config, read_jsonl, user_msg
-from openai.types.chat import ChatCompletion
-from openai.types.responses import Response
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
@@ -60,111 +60,6 @@ class EngineSpy:
     call_count: int = 0
     messages: list[list[ModelMessage]] = field(default_factory=list)
     infos: list[AgentInfo] = field(default_factory=list)
-
-
-def _wire_payload(
-        *,
-        output: list[dict[str, Any]] | None = None,
-        text: str = 'hello wire',
-        status: str = 'completed',
-        incomplete_details: dict[str, Any] | None = None,
-        in_tokens: int = 20,
-        out_tokens: int = 10,
-        reasoning_tokens: int = 0,
-) -> dict[str, Any]:
-    """Build a schema-complete OpenAI Responses API payload validated against openai.types.responses.Response."""
-    resolved_output = (
-        output
-        if output is not None
-        else [
-            {
-                'type': 'message',
-                'id': 'msg_1',
-                'role': 'assistant',
-                'status': status,
-                'content': [{'type': 'output_text', 'text': text, 'annotations': []}],
-            },
-        ]
-    )
-    payload: dict[str, Any] = {
-        'id': 'res_wire_1',
-        'object': 'response',
-        'created_at': 1700000000,
-        'model': 'gpt-6-luna',
-        'status': status,
-        'error': None,
-        'incomplete_details': incomplete_details,
-        'instructions': None,
-        'metadata': None,
-        'temperature': None,
-        'top_p': 1.0,
-        'max_output_tokens': 256,
-        'previous_response_id': None,
-        'reasoning': None,
-        'service_tier': 'default',
-        'store': False,
-        'truncation': 'disabled',
-        'text': {'format': {'type': 'text'}},
-        'tool_choice': 'auto',
-        'tools': [],
-        'parallel_tool_calls': True,
-        'user': None,
-        'usage': {
-            'input_tokens': in_tokens,
-            'input_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 0},
-            'output_tokens': out_tokens,
-            'output_tokens_details': {'reasoning_tokens': reasoning_tokens},
-            'total_tokens': in_tokens + out_tokens,
-        },
-        'output': resolved_output,
-    }
-    Response.model_validate(payload)
-    return payload
-
-
-def _chat_wire_payload(
-        *,
-        content: str | None = 'hello chat wire',
-        tool_calls: list[dict[str, Any]] | None = None,
-        finish_reason: Literal['stop', 'length', 'tool_calls', 'content_filter'] | None = None,
-        in_tokens: int = 20,
-        out_tokens: int = 10,
-        cached_tokens: int = 0,
-        reasoning_tokens: int = 0,
-) -> dict[str, Any]:
-    """Build a schema-complete OpenAI Chat Completions payload validated against openai.types.chat.ChatCompletion."""
-    message: dict[str, Any] = {
-        'role': 'assistant',
-        'content': content,
-        'refusal': None,
-    }
-    if tool_calls is not None:
-        message['tool_calls'] = tool_calls
-
-    resolved_finish = finish_reason if finish_reason is not None else ('tool_calls' if tool_calls else 'stop')
-    payload: dict[str, Any] = {
-        'id': 'chatcmpl_wire_1',
-        'object': 'chat.completion',
-        'created': 1700000000,
-        'model': 'gpt-6-luna',
-        'choices': [
-            {
-                'index': 0,
-                'message': message,
-                'finish_reason': resolved_finish,
-                'logprobs': None,
-            },
-        ],
-        'usage': {
-            'prompt_tokens': in_tokens,
-            'completion_tokens': out_tokens,
-            'total_tokens': in_tokens + out_tokens,
-            'prompt_tokens_details': {'cached_tokens': cached_tokens},
-            'completion_tokens_details': {'reasoning_tokens': reasoning_tokens},
-        },
-    }
-    ChatCompletion.model_validate(payload)
-    return payload
 
 
 def _make_scripted_pydantic_model(
@@ -247,6 +142,36 @@ def extract_pydantic_instructions(messages: Sequence[ModelMessage]) -> list[str]
         for msg in messages
         if isinstance(msg, ModelRequest) and msg.instructions
     ]
+
+
+def extract_user_prompts(messages: Sequence[ModelMessage]) -> list[str]:
+    """Return all stringified ``UserPromptPart.content`` values present on ``ModelRequest`` items."""
+    return [
+        str(part.content)
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, UserPromptPart)
+    ]
+
+
+def parse_sse_frames(chunks: Sequence[bytes]) -> list[tuple[str, dict[str, Any]]]:
+    """Parse raw SSE byte chunks into ``(event_name, json_payload)`` pairs."""
+    text = b''.join(chunks).decode('utf-8')
+    frames: list[tuple[str, dict[str, Any]]] = []
+    for raw_block in text.split('\n\n'):
+        block = raw_block.strip()
+        if not block:
+            continue
+        event_name = 'message'
+        data_str = ''
+        for line in block.splitlines():
+            if line.startswith('event:'):
+                event_name = line.removeprefix('event:').strip()
+            elif line.startswith('data:'):
+                data_str = line.removeprefix('data:').strip()
+        frames.append((event_name, json.loads(data_str)))
+    return frames
 
 
 def assert_zero_pii(raw_trace: str, secrets: Sequence[str]) -> None:

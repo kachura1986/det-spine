@@ -296,17 +296,9 @@ def trim_model_messages(
     Safely trim PydanticAI ``ModelMessage`` history to fit ``det_spine`` context limits.
 
     CONTRACT: pure and idempotent (``trim(trim(history)) == trim(history)``). Thin wrapper over
-    :func:`_trim_model_messages_with_budget` — see its docstring for the full trimming algorithm —
-    that first filters out discarded placeholder responses.
-
-    Args:
-        messages: Original PydanticAI message history.
-        system_prompt: Task-level system prompt.
-        warning: Optional system-prompt suffix (e.g. ``FINALIZE_ANCHOR``); runtime budget warnings go through
-            ``tail_observation`` so ``system_hash`` stays stable for prefix caching.
-        tail_observation: Optional trailing observation attached to the active turn as a ``UserPromptPart``
-            without mutating ``system_prompt``.
-        limits: Context window and trimming limits.
+    :func:`_trim_model_messages_with_budget` (see its docstring for the trimming algorithm and
+    :func:`prepare_model_history` for parameter descriptions) that first filters out discarded
+    placeholder responses.
 
     Returns:
         Trimmed list of original ``ModelMessage`` objects.
@@ -341,18 +333,20 @@ def prepare_model_history(
     CONTRACT: single source of truth for ``runtime``. ``AgentContextWindow.messages`` matches
     ``messages_to_canonical_history(trimmed_messages)`` while reusing the canonical per-group projections built
     during trimming; text answers rejected by ``output_validator`` remain in ``trimmed_messages`` (kept for the
-    PydanticAI retry context) but are excluded from the canonical projection, so ``window_hash`` / ``window_msgs``
-    reflect the canonical history rather than the exact model payload.
+    PydanticAI retry context) but are excluded from the canonical projection, so ``len(context_window.messages)``
+    (``window_msgs``) can differ from ``len(trimmed_messages)`` in either direction — smaller when rejected answers
+    are excluded on a postcondition retry, or larger when a single ``ModelRequest`` carrying multiple
+    ``ToolReturnPart`` items expands into separate canonical ``role='tool'`` entries.
 
     Args:
         messages: Original PydanticAI message history.
         system_prompt: Task-level system prompt.
-        warning: Optional system-prompt suffix (e.g. ``FINALIZE_ANCHOR``); runtime budget warnings go through
-            ``tail_observation`` so ``system_hash`` stays stable for prefix caching.
+        warning: Optional suffix appended to system instructions (e.g. ``FINALIZE_ANCHOR``).
         tail_observation: Optional trailing observation attached to the active turn as a ``UserPromptPart``
             without mutating ``system_prompt``.
         limits: Context window and trimming limits.
-        binary_hash_cache: Optional per-run memoization dict for immutable ``BinaryContent`` SHA-256 digests.
+        binary_hash_cache: Optional per-run memoization dict for immutable ``BinaryContent`` SHA-256 digests
+            (see :func:`messages_to_canonical_history` for strong-reference and per-run lifetime semantics).
 
     Returns:
         Tuple ``(trimmed_messages, context_window)``.

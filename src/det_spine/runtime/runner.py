@@ -193,10 +193,11 @@ class PydanticAgentRunner:
                 ``output_validators`` or unmanaged tools/toolsets).
             policy: Execution limits and guardrails (:class:`~det_spine.domain.AgentPolicy`).
             tariff: Optional per-million token billing schedule (:class:`~det_spine.domain.TariffRates`).
-            strict_usage: When True, fail closed if a model response omits valid token usage statistics.
-            provider: Optional explicit provider identifier (e.g. ``'openai'``) for retry classification;
-                when ``None``, inferred automatically from ``OpenAIResponsesModel`` / ``OpenAIChatModel``
-                (unwrapping ``WrapperModel`` layers).
+            strict_usage: When True, fail closed if a model response omits valid token usage statistics
+                (see :func:`~det_spine.runtime.output.extract_response_usage`).
+            provider: Optional explicit provider identifier (e.g. ``'openai'``) for retry classification
+                (see :class:`~det_spine.config.ModelSettings`); when ``None``, inferred automatically via
+                :func:`~det_spine.runtime.models.infer_provider`.
             context_limits: Context window trimming, heuristic cost, and attachment byte limits.
             request_timeout_seconds: Per-call LLM request timeout in seconds (bounded by ``BudgetLimits.max_seconds``).
             retry_settings: Transient LLM retry policy (:class:`~det_spine.domain.RetrySettings`).
@@ -361,8 +362,11 @@ class PydanticAgentRunner:
         instrumented_model = InstrumentedModel(base_model, deps)
 
         # Defense-in-depth ceiling against Budget regressions: scaling by (max_retries + 1) leaves headroom
-        # if future pydantic-ai versions count internal wrapper retries separately, while total_tokens_limit=None
-        # preserves finalization_overrun and last-step answer preservation on token overrun
+        # if future pydantic-ai versions count internal wrapper retries separately. total_tokens_limit=None keeps
+        # Budget as the sole authority for BUDGET_TOKENS inside InstrumentedModel._record_usage_and_trace()
+        # (recording Trace.step and preserving the last-step candidate answer when fail_closed_on_budget=False)
+        # without PydanticAI prematurely raising UsageLimitExceeded (finalize_after_max_steps runs outside
+        # self._agent.run(...) directly via base_model.request(...))
         usage_limits = UsageLimits(
             request_limit=task.budget_limits.max_steps * (deps.llm.retry_settings.max_retries + 1) + 3,
             total_tokens_limit=None,

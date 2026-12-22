@@ -1,5 +1,6 @@
 """Unit tests for deterministic fallback and unpaired tool-call closing in det_spine.runtime.finalizer."""
 import pytest
+from _testing import make_run_deps
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -12,8 +13,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
-from det_spine import AgentPolicy, Budget, BudgetLimits, Finalization, Task, Trace
-from det_spine.runtime.deps import PydanticRunDeps, ToolRunState
+from det_spine import AgentPolicy, Finalization
+from det_spine.runtime.deps import ToolRunState
 from det_spine.runtime.finalizer import deterministic_fallback, finalize_after_max_steps
 from det_spine.runtime.history import messages_to_canonical_history
 
@@ -37,12 +38,7 @@ def test_deterministic_fallback_uses_last_tool_ok():
 
 
 def test_deterministic_fallback_does_not_cap_last_tool_ok():
-    """last_tool_ok is already capped upstream (ToolRegistry.invoke -> truncate_text); deterministic_fallback
-    must not re-truncate it (double-truncation embeds duplicate markers).
-
-    The `big in result` assertion is the sole guard: any re-truncation drops the contiguous
-    100_000-char run. Format details are not asserted.
-    """
+    """last_tool_ok is already capped upstream, so deterministic_fallback must pass it through verbatim without re-truncating."""
     big = 'x' * 100_000
     result = deterministic_fallback([{"role": "tool", "content": big}], big)
 
@@ -164,26 +160,19 @@ async def test_finalize_after_max_steps_closes_unpaired_tool_calls(
         )
 
     base_model = FunctionModel(_handler, model_name="fake-finalizer")
-    limits = BudgetLimits(max_steps=1, max_seconds=30.0, max_tokens=5000, max_cost=0.5)
-    budget = Budget(limits=limits, steps=1)
     policy = AgentPolicy(empty_limit=2, repeat_limit=3, finalize_on_max_steps=True)
-    task = Task(
-        system_prompt="You are a helpful agent.",
-        initial_messages=[{"role": "user", "content": "hi"}],
-        budget_limits=limits,
+    deps, trace = make_run_deps(
+        policy=policy,
+        tools=ToolRunState.from_policy(
+            policy,
+            has_tool_results=True,
+            last_tool_ok="PAYLOAD:one",
+        ),
+        max_steps=1,
+        max_tokens=5000,
+        steps=1,
     )
-    with Trace(None) as trace:
-        deps = PydanticRunDeps.create(
-            task=task,
-            trace=trace,
-            budget=budget,
-            policy=policy,
-            tools=ToolRunState.from_policy(
-                policy,
-                has_tool_results=True,
-                last_tool_ok="PAYLOAD:one",
-            ),
-        )
+    with trace:
         answer, finalization = await finalize_after_max_steps(
             base_model=base_model,
             deps=deps,

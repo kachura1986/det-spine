@@ -4,6 +4,7 @@ Practical guidelines and runtime caveats for configuring parallel tools, tool co
 
 - [Parallel Tools & Two-Level Concurrency](#parallel-tools--two-level-concurrency)
 - [Tool Contracts](#tool-contracts)
+  - [Cancellation, Timeouts & External Side Effects](#cancellation-timeouts--external-side-effects)
 - [Lifecycle Event Streaming](#lifecycle-event-streaming)
 - [Postconditions & Async Verification](#postconditions--async-verification)
 - [Providers, Retries & Fail-Closed Guardrails](#providers-retries--fail-closed-guardrails)
@@ -41,7 +42,7 @@ By default, every `Tool` runs **exclusively** (`concurrency_safe=False`). Within
 
 Enable `concurrency_safe=True` **only** when all of the following hold:
 
-1. **No side effects (or strict idempotency):** The tool performs read-only lookups (CRM/ERP queries, SQL `SELECT`, search, `get_datetime`) or strictly idempotent operations where overlapping execution cannot corrupt external state or double-apply mutations.
+1. **No side effects (or strict idempotency):** The tool performs read-only lookups (CRM/ERP queries, SQL `SELECT`, search, `get_datetime`) or strictly idempotent operations where overlapping execution cannot corrupt external state or double-apply mutations (see [Cancellation, Timeouts & External Side Effects](#cancellation-timeouts--external-side-effects) for mutating tools).
 2. **No shared mutable state:** The tool does not mutate shared in-memory objects (e.g. a non-thread-safe SQLite connection, shared list/dict accumulator, or mutable client state) without its own synchronization.
 3. **Read-only `ToolContext.metadata`:** `ToolContext.metadata` is exposed via `MappingProxyType` (shallow-immutable). Do not mutate nested mutable objects inside `metadata` across concurrent tool calls.
 4. **Upstream rate limits & connection pools:** Size `AgentPolicy.max_concurrent_tools` together with your run limits. Worst-case concurrent backend calls from one agent are bounded by **`min(agent_limit, global_limit) * max_concurrent_tools`** (or `global_limit * max_concurrent_tools` when no per-agent limit is set). Keep this within your database connection pool and downstream API rate limits.
@@ -102,6 +103,27 @@ Setting `Tool(..., strict=True)` forwards `strict=True` in the provider `ToolDef
   - **Dicts:** recurses into the largest nested container first, then truncates long strings (`"...[truncated N chars]"`), then drops whole fields and records their names in `"_truncated_fields"` (or `"_truncated_fields_1"` on key collision).
 - **Rule of thumb:** Return `dict` or `list` from async tools whenever structured data may exceed `max_output_chars` or `ContextLimits.per_tool_msg_limit`.
 
+### Cancellation, Timeouts & External Side Effects
+
+Async tools can receive `asyncio.CancelledError` from four sources:
+
+1. **Per-tool timeout:** `asyncio.wait_for(...)` inside `ToolRegistry.invoke()` (`Tool.timeout_seconds` / `ToolSettings.timeout_seconds`).
+2. **Run wall-clock budget:** Exhaustion of `BudgetLimits.max_seconds`.
+3. **Sibling failure in a parallel batch:** Cancellation propagated by `TaskGroup` when another tool in the same batch aborts.
+4. **External cancellation / disconnect:** Caller task cancellation or `AgentEventStream.aclose()` when an SSE/WebSocket client disconnects.
+
+**Why retries can replay an already-committed mutation:** A local timeout or client disconnect can cancel the tool coroutine *after* the external API or database has already accepted and committed the side effect. When that happens, a retryable `TEMPORARY_FAILURE` (`ModelRetry`) inside the same run or a retry from the host orchestrator can invoke the tool again with the same business intent.
+
+Follow these five rules for any mutating tool:
+
+1. **Keep `concurrency_safe=False` (default):** Executes exclusively under `ToolConcurrencyGate` and avoids cancellation triggered by a failing sibling call in a parallel batch.
+2. **Derive a deterministic `idempotency_key` via `takes_context=True`:** Combine a host-owned identifier from `ctx.metadata` (`request_id` / `workflow_id`) with the business parameters. Unlike `ctx.run_id` — which deduplicates retries only *within a single run* — a host-supplied key also deduplicates retries across separate `AgentService.run()` / `stream()` calls.
+3. **Check `ctx.remaining_seconds` and state before acting:** Skip initiating a new external mutation when the remaining wall-clock budget is too low, and check operation status (check-before-act) before sending the write request.
+4. **Never swallow `asyncio.CancelledError`:** Clean up local markers and re-raise `asyncio.CancelledError` immediately. If the external call already succeeded and a short local receipt/outbox write must finish atomically, wrap *only* that brief finalization step in `asyncio.shield(...)` and still re-raise the cancellation afterward.
+5. **Report business conflicts with `ToolDomainError`:** Use `retryable=False` for parameter mismatches or duplicate closed operations (cached in `failed_actions`, no `ERROR` tracebacks, hashed in JSONL) and `retryable=True` for transient in-flight locks.
+
+See [`examples/08_idempotent_side_effects.py`](../examples/08_idempotent_side_effects.py) for a complete runnable end-to-end example covering timeout-after-commit retries, `ToolDomainError` conflicts, and mid-flight SSE disconnect recovery.
+
 ---
 
 ## Lifecycle Event Streaming
@@ -131,7 +153,7 @@ async with contextlib.aclosing(service.stream(messages)) as events:
             break
 ```
 
-- **Guaranteed cleanup on early exit or disconnect:** Exiting `async with` or `contextlib.aclosing()` (via `break`, an exception, or an SSE/WebSocket client disconnect) immediately awaits `events.aclose()`, which cancels the background producer `asyncio.Task` and shields/awaits full resource teardown — releasing both `agent_semaphore` and global `semaphore`, closing `Trace` cleanly without `ResourceWarning`, and resetting the producer task's `run_id` `ContextVar` (without attempting to deliver `FinishedEvent` to an already-closed consumer).
+- **Guaranteed cleanup on early exit or disconnect:** Exiting `async with` or `contextlib.aclosing()` (via `break`, an exception, or an SSE/WebSocket client disconnect) immediately awaits `events.aclose()`, which cancels the background producer `asyncio.Task` (interrupting in-flight tools via `asyncio.CancelledError`; see [Cancellation, Timeouts & External Side Effects](#cancellation-timeouts--external-side-effects)) and shields/awaits full resource teardown — releasing both `agent_semaphore` and global `semaphore`, closing `Trace` cleanly without `ResourceWarning`, and resetting the producer task's `run_id` `ContextVar` (without attempting to deliver `FinishedEvent` to an already-closed consumer).
 - **Abandoned stream safety net (`weakref.finalize`):** If an iterated `AgentEventStream` is garbage-collected without calling `aclose()`, a `weakref.finalize` callback closes the internal sink, cancels the in-flight producer task (releasing both semaphores and `Trace`), and emits a diagnostic `ResourceWarning`. Rely on `async with` / `aclosing()` for deterministic cleanup.
 - **Lazy execution & synchronous input staging:** `service.stream(...)` synchronously validates `max_queue_size` (default `DEFAULT_EVENT_QUEUE_SIZE = 64`), `messages` (including `max_attachment_bytes`), `postcondition`, and `metadata`, deep-snapshots all non-binary message containers, and shallow-copies `dict(metadata)`. When the cumulative size of all mutable `bytearray` / `memoryview` buffers in `messages` is below `1 MiB`, all mutable buffers are frozen synchronously too; when the cumulative size reaches `1 MiB`, all mutable buffers are deferred until the start of iteration for `asyncio.to_thread()` freezing. Closing an uniterated `AgentEventStream` never acquires concurrency slots or opens a `Trace`.
 - **Bounded queue & backpressure:** `AgentEventStream` buffers events in `asyncio.Queue(maxsize=max_queue_size)`, applying backpressure to the producer when the consumer lags without dropping the terminal `FinishedEvent` on normal completion.
@@ -194,6 +216,17 @@ citations_rule = PostconditionSpec(
   1. **Run wall-clock budget expired** (`budget_cm.expired()` or `budget.remaining_seconds() <= 0`): records `t='error', kind='budget_time'` and terminates with `TerminationReason.BUDGET_TIME` (`answer=None`).
   2. **Individual `spec.timeout_seconds` expired while run budget remains** (`spec_cm.expired()`): logs `'Postcondition verification timed out.'`, records `postcondition_error` + `PostconditionCheckedEvent(status='error')`, and terminates with `TerminationReason.POSTCONDITION_ERROR` (**preserving** the candidate `answer` with `verified=False`).
   3. **Verifier raised its own internal `TimeoutError` before either deadline expired:** logs `'Postcondition verification failed.'`, records `postcondition_error` + `PostconditionCheckedEvent(status='error')`, and terminates with `TerminationReason.POSTCONDITION_ERROR` (**preserving** the candidate `answer` with `verified=False`).
+
+### Local Async Verifiers & Decision Models
+
+When backing an async `PostconditionSpec` with a locally hosted decision model (such as `aminroudaki/decisio-gemma` via Ollama `/v1/systemone`, requiring Ollama `0.40.4+`):
+
+- **Pre-warm model weights (`keep_alive`):** Cold weight loading easily exceeds `5.0s` and terminates the run with `TerminationReason.POSTCONDITION_ERROR`. Warm up the model with `keep_alive` before accepting traffic.
+- **Size both timeouts & compose deterministic checks:** Allow headroom for local inference in both `PostconditionSpec.timeout_seconds` (per-attempt limit) and `BudgetLimits.max_seconds` (overall run budget including retries), and compose a fast (~0 ms) synchronous deterministic check ahead of the model call to reject obvious mismatches immediately.
+- **Disable client read timeouts on `httpx2`:** Construct the judge client using the core dependency as `httpx2.AsyncClient(timeout=httpx2.Timeout(None, connect=5.0))` so `PostconditionSpec.timeout_seconds` and `BudgetLimits.max_seconds` remain the sole deadlines.
+- **Zero-PII boundary & threshold calibration:** A local judge keeps database rows and candidate answers out of external judge APIs (while JSONL traces remain Zero-PII), but a *fully local* Zero-PII contour requires running the primary agent locally as well (for example, via `create_openai_chat_model` against Ollama `/v1/chat/completions`). Treat `threshold=0.85` for base `aminroudaki/decisio-gemma` (fixed temperature `3.592`) as a starting reference point to calibrate on your target data.
+
+See [`examples/09_decisio_gemma_postcondition.py`](../examples/09_decisio_gemma_postcondition.py) for a runnable NL2SQL integration example.
 
 ---
 
@@ -325,6 +358,7 @@ hardened_policy = AgentPolicy(
 - **Zero-copy `bytes` & worker-thread freezing (`asyncio.to_thread()`):**
   - `BinaryContent` items backed by immutable `bytes` (`type(data) is bytes`) with `vendor_metadata is None` skip `copy.deepcopy`.
   - Mutable `bytearray` and `memoryview` buffers are frozen to immutable `bytes` so queued mutations cannot alter the run. When cumulative mutable buffers reach `1 MiB` (`LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES`), all mutable buffers are offloaded for freezing via `asyncio.to_thread()` (executed immediately in `AgentService.run()` / `snapshot_initial_messages_async()`, or at the start of stream iteration before slot acquisition in `AgentService.stream()`). **CPython GIL note:** in standard CPython with the GIL, `bytes(bytearray)` and `memoryview.tobytes()` still hold the GIL during the C memory copy. Under the default `<= 20 MiB` cap this takes only a few milliseconds, whereas with `max_attachment_bytes=None` and very large (multi-hundred-MiB) payloads under high concurrency, pass immutable `bytes` to use the zero-copy fast path and avoid pressure on the default thread pool. If the caller task is cancelled mid-copy, `det_spine` shields and waits for the worker thread to finish reading source buffers before propagating `asyncio.CancelledError`.
+  - **Direct `Task(...)` construction caveat:** Direct `Task(...)` / `Task.model_validate(...)` calls run `validate_initial_messages()` synchronously with `max_attachment_bytes=None` and without `asyncio.to_thread()` offloading (a later runner-level `max_attachment_bytes` check executes only after buffers have already been materialized synchronously). Do not pass large mutable `bytearray` / `memoryview` buffers directly to `Task(...)` bypassing `AgentService.run()` / `snapshot_initial_messages_async()` or `AgentService.stream()` / `stage_initial_messages()`.
   - **Buffer ownership rule:** Callers **MUST NOT** concurrently mutate source `bytearray` or `memoryview` buffers passed in `messages` until snapshotting finishes (`snapshot_initial_messages_async()` / `service.run()` has completed its pre-slot snapshot, or `service.stream()` has begun iteration and finished buffer finalization) — neither from other OS threads nor from concurrent coroutines running on the same event loop. Similarly, `metadata` follows a shallow-immutability contract (`dict(metadata)` is copied up front; do not mutate nested objects inside `metadata` during an active run).
 
 ---
@@ -440,8 +474,8 @@ Every handled `AgentService.run()` call (and the terminal `FinishedEvent(status=
 | `no_progress` / `repeated_action` | Exceeded `empty_limit` (empty, incomplete `error`/`unknown`, or fan-out-exceeded replies beyond `max_tool_calls_per_step`), `UnexpectedModelBehavior`, or repeated identical tool calls past `repeat_limit` | Stop the run and route to an operator queue |
 | `llm_timeout` | Per-call `request_timeout_seconds` or transport read/write/pool timeout while run time remains (not retried to avoid double-billing) | Retry later via an external orchestrator (Temporal / job queue) or raise `request_timeout_seconds` |
 | `llm_error` | Non-retryable provider error, usage accounting failure (`strict_usage=True`), malformed `tool_calls` envelope, or dynamic toolset resolver failure (`on_resolve_error='fail'`) | Retry later via an external orchestrator (Temporal / job queue) |
-| `postcondition_failed` | Postcondition checks failed past `policy.postcondition_limit` (`result.answer` preserved with `verified=False`) | Inspect the unverified candidate or route to human review |
-| `postcondition_error` | Exception raised inside `postcondition` (`result.answer` preserved with `verified=False`) | Alert the verifier owner (bug in verification code, not the model) |
+| `postcondition_failed` | Postcondition checks failed past `policy.postcondition_limit` (last cleaned candidate answer after `strip_reasoning_tags()` preserved with `verified=False`) | Inspect the unverified candidate or route to human review |
+| `postcondition_error` | Exception raised inside `postcondition`, invalid verifier return shape (not `(bool, str)` or unexpected awaitable from sync callable), or `PostconditionSpec.timeout_seconds` expired (cleaned candidate answer after `strip_reasoning_tags()` preserved with `verified=False`) | Alert the verifier owner (bug or timeout in verification code, not the model) |
 | `context_overflow` | System prompt or pinned turns exceed the context budget | Shorten the input dialog on the host side and retry |
 
 ### Exceptions Raised by `AgentService.run()` & `AgentService.stream()` (`Returns` vs. `Raises`)

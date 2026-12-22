@@ -328,8 +328,12 @@ def classify_retry(
 
     CONTRACT:
         - Walks the full ``__cause__`` and ``__context__`` graph in breadth-first order (cycle-safe via ``id``).
-        - Global metadata vetoes and global transport/timeout vetoes have absolute priority over ``ConnectTimeout``
-          handling and every positive transport or provider signal across all unpruned branches.
+        - Per-node veto precedence follows steps 1–6: global metadata vetoes (steps 1–4) are evaluated before
+          ``ConnectTimeout`` on the same node; ``ConnectTimeout`` (step 5, checked before
+          ``_GLOBAL_VETO_EXCEPTIONS`` because it subclasses ``TimeoutException``) prunes only its own
+          ``__cause__`` chain; and global transport/timeout vetoes (step 6) override ``ConnectTimeout`` and
+          every positive transport or provider signal whenever present in any other unpruned branch
+          (``__context__``, parent, or sibling nodes).
         - Only confirmed connect-phase failures are retryable at the transport layer; post-connect errors
           (non-connect timeouts, read/write/protocol errors, socket teardown) are never retried.
         - Candidate HTTP statuses and adapter-reported error categories delegate to the explicitly supplied

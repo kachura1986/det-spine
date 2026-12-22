@@ -78,8 +78,9 @@ class ToolRegistry:
                 Required when ``tools`` is non-empty.
             max_output_chars: Fallback output character budget applied to tools that do not define
                 ``max_output_chars``. Required when ``tools`` is non-empty.
-            temporary_failure_log_level: Standard logging level applied when a tool returns :class:`ToolError`
-                or raises/returns :class:`ToolDomainError` with :attr:`ToolErrorCode.TEMPORARY_FAILURE`.
+            temporary_failure_log_level: Standard logging level for controlled
+                :attr:`ToolErrorCode.TEMPORARY_FAILURE` errors (see
+                :func:`~det_spine.tools.errors.domain_refusal_result`).
 
         Raises:
             ValueError: If ``default_timeout_seconds`` is not a positive finite number, ``max_output_chars`` is not
@@ -209,7 +210,6 @@ class ToolRegistry:
 
         tool = self._tools.get(name)
 
-        # The model requested a tool that is not registered
         if tool is None:
             available = ', '.join(sorted(self._tools))
 
@@ -224,12 +224,8 @@ class ToolRegistry:
                 validation_hint(exc.errors()),
             )
 
-        # CONTRACT: only schema field names are safe to record in the trace. Callers may supply an ``args_model``
-        # configured with ``extra='allow'``, so the intersection with ``model_fields`` ensures unknown extra key names
-        # are never leaked into the trace.
-        # NOTE: ``model_dump()`` is called without ``by_alias=True`` on purpose — ``model_fields`` contains field names,
-        # not aliases. Adding ``by_alias=True`` (or ``mode='json'`` with aliases) would silently make this intersection
-        # empty for aliased fields
+        # CONTRACT: intersect with ``model_fields`` so ``extra='allow'`` keys never leak into traces;
+        # ``model_dump()`` omits ``by_alias=True`` (see :class:`Tool`) so keys match ``model_fields``
         safe_keys = tuple(sorted(set(args) & set(tool.args_model.model_fields)))
 
         if tool.takes_context and context is None:
@@ -314,9 +310,7 @@ class ToolRegistry:
 
         effective_cap = min(budget, _HARD_MAX_OUTPUT_CHARS) if do_truncate else _HARD_MAX_OUTPUT_CHARS
 
-        # CONTRACT: a ``str`` output is already model-facing text (usually JSON built by the tool).
-        # Passing it through truncate_for_model would encode it a second time
-        # ('{"a": 1}' -> '"{\\"a\\": 1}"'), so the model would see a quoted string, not the payload
+        # Keep plain ``str`` outputs on text truncation (see :class:`Tool`) to avoid double JSON-encoding
         if isinstance(out, str):
             if len(out) > effective_cap:
                 content, was_truncated = truncate_text(out, effective_cap), True

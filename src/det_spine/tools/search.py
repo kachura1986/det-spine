@@ -343,6 +343,43 @@ class InMemoryBM25SearchBackend:
         return [tool_name for _, _, tool_name in scored[:limit]]
 
 
+class _PreselectResolver:
+    """Bounded per-run LRU push resolver backing ``create_tool_search_toolset``."""
+
+    __slots__ = ('_backend', '_allowed', '_limit', '_cache')
+
+    def __init__(
+            self,
+            backend: ToolSearchBackend,
+            allowed: Mapping[str, Tool],
+            limit: int,
+    ) -> None:
+        self._backend = backend
+        self._allowed = allowed
+        self._limit = limit
+        self._cache: OrderedDict[tuple[str, str], tuple[str, ...]] = OrderedDict()
+
+    async def __call__(self, select_ctx: ToolSelectContext) -> Sequence[str]:
+        query = select_ctx.last_user_message.strip()
+        if not query:
+            return ()
+
+        query_digest = hashlib.sha256(query.encode('utf-8')).hexdigest()
+        cache_key = (select_ctx.run_id, query_digest)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            self._cache.move_to_end(cache_key)
+            return cached
+
+        raw_names = await self._backend.search(query, limit=self._limit)
+        selected = tuple(_filter_and_dedupe(raw_names, allowed=self._allowed, limit=self._limit))
+        self._cache[cache_key] = selected
+        self._cache.move_to_end(cache_key)
+        while len(self._cache) > _PRESELECT_CACHE_MAX_SIZE:
+            self._cache.popitem(last=False)
+        return selected
+
+
 def create_tool_search_toolset(
         name: str,
         entries: Sequence[Tool | ToolSearchEntry],
@@ -463,28 +500,11 @@ def create_tool_search_toolset(
     if preselect_top_k > 0:
         validate_positive_finite_number(resolve_timeout_seconds, label='resolve_timeout_seconds')
         preselect_limit = min(preselect_top_k, max_results)
-        preselect_cache: OrderedDict[tuple[str, str], tuple[str, ...]] = OrderedDict()
-
-        async def _preselect_resolver(select_ctx: ToolSelectContext) -> Sequence[str]:
-            query = select_ctx.last_user_message.strip()
-            if not query:
-                return ()
-
-            query_digest = hashlib.sha256(query.encode('utf-8')).hexdigest()
-            cache_key = (select_ctx.run_id, query_digest)
-            cached = preselect_cache.get(cache_key)
-            if cached is not None:
-                preselect_cache.move_to_end(cache_key)
-                return cached
-
-            raw_names = await resolved_backend.search(query, limit=preselect_limit)
-            selected = tuple(_filter_and_dedupe(raw_names, allowed=entity_by_name, limit=preselect_limit))
-            preselect_cache[cache_key] = selected
-            while len(preselect_cache) > _PRESELECT_CACHE_MAX_SIZE:
-                preselect_cache.popitem(last=False)
-            return selected
-
-        preselect_resolver = _preselect_resolver
+        preselect_resolver = _PreselectResolver(
+            backend=resolved_backend,
+            allowed=entity_by_name,
+            limit=preselect_limit,
+        )
 
     return Toolset.dynamic(
         name=name,

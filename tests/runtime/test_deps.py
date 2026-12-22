@@ -2,46 +2,30 @@
 from dataclasses import FrozenInstanceError
 
 import pytest
+from _testing import make_budget_limits, make_run_deps, make_task
 
-from det_spine import AgentPolicy, Budget, BudgetLimits, TariffRates, Task, Trace
+from det_spine import AgentPolicy, Budget, TariffRates, Trace
 from det_spine.runtime.deps import LLMRunConfig, PydanticRunDeps, StepProgressState, ToolRunState
 from det_spine.runtime.toolset import ToolConcurrencyGate
 
 
-def _make_task_and_budget() -> tuple[Task, Budget]:
-    limits = BudgetLimits(max_steps=4, max_seconds=30.0, max_tokens=5000, max_cost=0.5)
-    task = Task(
-        system_prompt='You are a test agent.',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        budget_limits=limits,
-    )
-    return task, Budget(limits=limits)
-
-
 def test_run_deps_sub_dataclasses_use_slots_and_llm_config_is_frozen() -> None:
     """All four deps dataclasses define __slots__ without __dict__, and LLMRunConfig is immutable."""
-    task, budget = _make_task_and_budget()
-    policy = AgentPolicy(empty_limit=2, repeat_limit=3, max_concurrent_tools=6)
+    deps, trace = make_run_deps(max_steps=4, max_tokens=5000, max_concurrent_tools=6)
+    with trace:
+        for obj in (deps, deps.llm, deps.progress, deps.tools):
+            assert hasattr(type(obj), '__slots__')
+            assert not hasattr(obj, '__dict__')
 
-    with Trace(None) as trace:
-        deps = PydanticRunDeps.create(
-            task=task,
-            trace=trace,
-            budget=budget,
-            policy=policy,
-        )
-
-    for obj in (deps, deps.llm, deps.progress, deps.tools):
-        assert hasattr(type(obj), '__slots__')
-        assert not hasattr(obj, '__dict__')
-
-    with pytest.raises(FrozenInstanceError):
-        deps.llm.provider = 'openai'  # type: ignore[misc]
+        with pytest.raises(FrozenInstanceError):
+            deps.llm.provider = 'openai'  # type: ignore[misc]
 
 
 def test_tool_run_state_from_policy_and_deps_create_wire_defaults_and_overrides() -> None:
     """ToolRunState.from_policy sizes the gate from policy and PydanticRunDeps.create wires default or custom state."""
-    task, budget = _make_task_and_budget()
+    limits = make_budget_limits(max_steps=4, max_tokens=5000)
+    task = make_task(budget_limits=limits)
+    budget = Budget(limits=limits)
     policy = AgentPolicy(empty_limit=2, repeat_limit=3, max_concurrent_tools=7)
 
     tools_state = ToolRunState.from_policy(

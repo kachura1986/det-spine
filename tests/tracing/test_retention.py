@@ -1,8 +1,4 @@
-"""Retention tests for automatic TraceWriter pruning and standalone prune_old_runs.
-
-CONTRACT: det_spine/tracing/retention.py enforces count and TTL bounds by st_mtime while ignoring non-*.jsonl
-files, protecting open handles in TraceWriter, validating bounds fail-fast, and swallowing best-effort unlink/stat errors.
-"""
+"""Retention tests for automatic TraceWriter pruning and standalone prune_old_runs."""
 import os
 import time
 from pathlib import Path
@@ -127,11 +123,7 @@ def test_trace_writer_zero_max_files_evicts_on_close(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_prune_by_count_keeps_most_recent(tmp_path):
-    """At most max_files *.jsonl survive; the oldest by st_mtime are removed.
-
-    The newest trace file participates in 'most recent' ordering: of 6 total files
-    (5 older + 1 fresh), the oldest 3 are pruned by the max_files=3 threshold.
-    """
+    """At most max_files *.jsonl survive; the oldest by st_mtime (including fresh files in the ordering) are removed."""
     base = time.time() - 10_000
     for i in range(5):
         p = tmp_path / f'20240101_0000{i:02d}_abcd0000.jsonl'

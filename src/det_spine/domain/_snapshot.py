@@ -156,8 +156,6 @@ def parse_user_content_mapping(item: Mapping[str, Any]) -> tuple[Literal['text',
 def _deep_snapshot(
         value: Any,
         *,
-        _memo: dict[int, Any] | None = None,
-        _active: set[int] | None = None,
         _frozen_buffers: Mapping[int, bytes] | None = None,
         _defer_buffers: Mapping[int, bytearray | memoryview] | None = None,
 ) -> Any:
@@ -172,85 +170,64 @@ def _deep_snapshot(
             return _frozen_buffers[id(value)]
         return value.tobytes() if isinstance(value, memoryview) else bytes(value)
 
-    if _memo is None:
-        _memo = {}
-    if _active is None:
-        _active = set()
+    memo: dict[int, Any] = {}
+    active: set[int] = set()
 
-    obj_id = id(value)
-    if obj_id in _active:
-        raise ValueError('initial_messages contains unsupported cyclic structure.')
-    if obj_id in _memo:
-        return _memo[obj_id]
+    def _clone(current: Any) -> Any:
+        if current is None or isinstance(current, (str, bytes, int, float, bool)):
+            return current
 
-    if isinstance(value, Mapping):
-        copied_dict: dict[Any, Any] = {}
-        _memo[obj_id] = copied_dict
-        _active.add(obj_id)
+        if isinstance(current, (bytearray, memoryview)):
+            if _defer_buffers is not None and id(current) in _defer_buffers:
+                return current
+            if _frozen_buffers is not None and id(current) in _frozen_buffers:
+                return _frozen_buffers[id(current)]
+            return current.tobytes() if isinstance(current, memoryview) else bytes(current)
+
+        obj_id = id(current)
+        if obj_id in active:
+            raise ValueError('initial_messages contains unsupported cyclic structure.')
+        if obj_id in memo:
+            return memo[obj_id]
+
+        if isinstance(current, Mapping):
+            copied_dict: dict[Any, Any] = {}
+            memo[obj_id] = copied_dict
+            active.add(obj_id)
+            try:
+                for key, item in current.items():
+                    copied_dict[_clone(key)] = _clone(item)
+            finally:
+                active.remove(obj_id)
+            return copied_dict
+
+        current_type = type(current)
+        if current_type is list:
+            copied_list: list[Any] = []
+            memo[obj_id] = copied_list
+            active.add(obj_id)
+            try:
+                copied_list.extend(_clone(item) for item in current)
+            finally:
+                active.remove(obj_id)
+            return copied_list
+
+        if current_type in (tuple, set, frozenset):
+            active.add(obj_id)
+            try:
+                copied_collection = current_type(_clone(item) for item in current)
+            finally:
+                active.remove(obj_id)
+            memo[obj_id] = copied_collection
+            return copied_collection
+
+        deepcopy_memo = {**memo, **_defer_buffers} if _defer_buffers else memo
         try:
-            for key, item in value.items():
-                copied_dict[
-                    _deep_snapshot(
-                        key,
-                        _memo=_memo,
-                        _active=_active,
-                        _frozen_buffers=_frozen_buffers,
-                        _defer_buffers=_defer_buffers,
-                    )
-                ] = _deep_snapshot(
-                    item,
-                    _memo=_memo,
-                    _active=_active,
-                    _frozen_buffers=_frozen_buffers,
-                    _defer_buffers=_defer_buffers,
-                )
-        finally:
-            _active.remove(obj_id)
-        return copied_dict
+            return copy.deepcopy(current, deepcopy_memo)
+        except RecursionError as exc:
+            raise ValueError('initial_messages contains unsupported cyclic structure.') from exc
 
-    value_type = type(value)
-    if value_type is list:
-        copied_list: list[Any] = []
-        _memo[obj_id] = copied_list
-        _active.add(obj_id)
-        try:
-            copied_list.extend(
-                _deep_snapshot(
-                    item,
-                    _memo=_memo,
-                    _active=_active,
-                    _frozen_buffers=_frozen_buffers,
-                    _defer_buffers=_defer_buffers,
-                )
-                for item in value
-            )
-        finally:
-            _active.remove(obj_id)
-        return copied_list
-
-    if value_type in (tuple, set, frozenset):
-        _active.add(obj_id)
-        try:
-            copied_collection = value_type(
-                _deep_snapshot(
-                    item,
-                    _memo=_memo,
-                    _active=_active,
-                    _frozen_buffers=_frozen_buffers,
-                    _defer_buffers=_defer_buffers,
-                )
-                for item in value
-            )
-        finally:
-            _active.remove(obj_id)
-        _memo[obj_id] = copied_collection
-        return copied_collection
-
-    deepcopy_memo = {**_memo, **_defer_buffers} if _defer_buffers else _memo
-    try:
-        return copy.deepcopy(value, deepcopy_memo)
-    except RecursionError as exc:
-        raise ValueError('initial_messages contains unsupported cyclic structure.') from exc
+    return _clone(value)
 
 
 def _snapshot_native_multimodal_item(
@@ -653,11 +630,11 @@ class StagedMessagesSnapshot:
     """
     Two-phase initial-message snapshot produced by :func:`stage_initial_messages`.
 
-    CONTRACT: all non-binary containers and ``vendor_metadata`` are already deep-snapshotted synchronously.
-    When the cumulative size of all mutable ``bytearray`` / ``memoryview`` buffers in ``messages`` is below
-    ``to_thread_threshold_bytes``, all mutable buffers are frozen synchronously too (``deferred_buffers == ()``);
-    once the cumulative size reaches ``to_thread_threshold_bytes``, all mutable buffers are placed in
-    ``deferred_buffers`` for worker-thread freezing inside :meth:`finalize_async`.
+    CONTRACT: ``messages`` already has all non-binary containers and ``vendor_metadata`` deep-snapshotted
+    synchronously. ``deferred_buffers`` is empty when mutable buffers were frozen synchronously below the
+    offload threshold, or holds all mutable ``bytearray`` / ``memoryview`` buffers awaiting worker-thread
+    materialization in :meth:`finalize_async` (see :func:`stage_initial_messages` and
+    :func:`snapshot_initial_messages_async` for threshold and buffer-ownership semantics).
     """
 
     messages: list[dict[str, Any]]
@@ -689,13 +666,12 @@ def stage_initial_messages(
     size reaches ``to_thread_threshold_bytes``.
 
     CONTRACT: used by synchronous entrypoints such as :meth:`~det_spine.service.AgentService.stream` to fix all
-    non-binary containers (message dicts, multimodal mappings/lists, ``vendor_metadata``) immediately. When the
-    cumulative size of all mutable ``bytearray`` / ``memoryview`` buffers in ``messages`` is below
-    ``to_thread_threshold_bytes``, all mutable buffers are frozen synchronously as well; when the cumulative size
-    reaches ``to_thread_threshold_bytes``, all mutable buffers (including smaller ones) are deferred to
-    :meth:`StagedMessagesSnapshot.finalize_async` for ``asyncio.to_thread()`` materialization.
-    Buffer ownership invariant: callers MUST NOT concurrently mutate source ``bytearray`` / ``memoryview`` buffers
-    until :meth:`StagedMessagesSnapshot.finalize_async` completes.
+    non-binary containers (message dicts, multimodal mappings/lists, ``vendor_metadata``) immediately. Uses the same
+    cumulative ``to_thread_threshold_bytes`` rule, ``asyncio.to_thread()`` / CPython GIL semantics, cancellation
+    draining, and buffer-ownership invariant documented in :func:`snapshot_initial_messages_async`, except that
+    offloaded mutable buffers (including smaller ones in the same payload) are deferred to
+    :meth:`StagedMessagesSnapshot.finalize_async` — callers MUST NOT mutate those source buffers until
+    :meth:`StagedMessagesSnapshot.finalize_async` completes.
 
     Raises:
         ValueError: If ``max_attachment_bytes`` or ``to_thread_threshold_bytes`` is not a positive ``int``, or if
@@ -795,14 +771,15 @@ async def snapshot_initial_messages_async(
 
     CONTRACT: validates ``max_attachment_bytes`` (when not ``None``), ``to_thread_threshold_bytes``, message structure,
     and cumulative attachment byte limits synchronously BEFORE copying or offloading. When the cumulative size of
-    all mutable ``bytearray`` / ``memoryview`` buffers reaches ``to_thread_threshold_bytes``, materializes all of them
-    to immutable ``bytes`` via ``asyncio.to_thread(...)`` so Python wrapper overhead runs off the current event-loop
-    step (note: in standard CPython with the GIL, ``bytes(bytearray)`` / ``memoryview.tobytes()`` still holds the GIL
-    during the C memory copy; under the default ``<= 20 MiB`` cap this takes only a few milliseconds, whereas with
-    ``max_attachment_bytes=None`` and multi-hundred-MiB payloads under high concurrency, pass immutable ``bytes`` to
-    use the zero-copy fast path). If the calling coroutine is cancelled while the worker thread is copying buffers,
-    cancellation shields and waits for the worker thread to finish reading source buffers before re-raising
-    ``asyncio.CancelledError``.
+    all mutable ``bytearray`` / ``memoryview`` buffers is below ``to_thread_threshold_bytes``, all mutable buffers are
+    frozen synchronously; once the cumulative size reaches ``to_thread_threshold_bytes`` (default
+    ``LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``, 1 MiB), all of them are materialized to immutable ``bytes`` via
+    ``asyncio.to_thread(...)`` so Python wrapper overhead runs off the current event-loop step (note: in standard
+    CPython with the GIL, ``bytes(bytearray)`` / ``memoryview.tobytes()`` still holds the GIL during the C memory copy;
+    under the default ``<= 20 MiB`` cap this takes only a few milliseconds, whereas with ``max_attachment_bytes=None``
+    and multi-hundred-MiB payloads under high concurrency, pass immutable ``bytes`` to use the zero-copy fast path).
+    If the calling coroutine is cancelled while the worker thread is copying buffers, cancellation shields and waits
+    for the worker thread to finish reading source buffers before re-raising ``asyncio.CancelledError``.
     Buffer ownership invariant: callers MUST NOT concurrently mutate source ``bytearray`` / ``memoryview`` buffers
     until ``snapshot_initial_messages_async`` returns — neither from other OS threads nor from concurrent coroutines
     running on the same event loop.

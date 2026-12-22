@@ -6,17 +6,15 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from _testing import EchoArgs
+from _testing import EchoArgs, make_run_deps
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic_ai import ToolFailed
+from pydantic_ai.messages import BinaryContent, ImageUrl, ModelRequest, UserPromptPart
 
 from det_spine import (
-    AgentPolicy,
     Budget,
-    BudgetLimits,
     PydanticAgentRunner,
-    Task,
     TerminationReason,
     Tool,
     ToolErrorCode,
@@ -28,37 +26,42 @@ from det_spine import (
     TraceWriter,
 )
 from det_spine.runtime._internal import _TerminationAbort
-from det_spine.runtime.deps import PydanticRunDeps
-from det_spine.runtime.toolset import ToolConcurrencyGate, _make_tool_handler
+from det_spine.runtime.toolset import ToolConcurrencyGate, _extract_last_user_message, _make_tool_handler
 
+# ---------------------------------------------------------------------------
+# _extract_last_user_message: binary buffer exclusion & multimodal filtering
+# ---------------------------------------------------------------------------
 
-def _make_deps(
-        *,
-        max_concurrent_tools: int = 4,
-        repeat_limit: int = 3,
-        max_seconds: float = 30.0,
-        trace: Trace | None = None,
-        activatable_tools: frozenset[str] = frozenset(),
-) -> tuple[PydanticRunDeps, Trace]:
-    limits = BudgetLimits(max_steps=5, max_seconds=max_seconds, max_tokens=10_000, max_cost=0.5)
-    task = Task(
-        system_prompt='You are a test agent.',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        budget_limits=limits,
-    )
-    resolved_trace = trace if trace is not None else Trace(None)
-    deps = PydanticRunDeps.create(
-        task=task,
-        trace=resolved_trace,
-        budget=Budget(limits=limits),
-        policy=AgentPolicy(
-            empty_limit=2,
-            repeat_limit=repeat_limit,
-            max_concurrent_tools=max_concurrent_tools,
-        ),
-        activatable_tools=activatable_tools,
-    )
-    return deps, resolved_trace
+def test_extract_last_user_message_skips_memoryview_without_iteration() -> None:
+    """_extract_last_user_message ignores bytes, bytearray, and memoryview without iterating over them."""
+
+    def _msg_with_raw_content(raw_content: Any) -> list[ModelRequest]:
+        part = UserPromptPart(content='')
+        object.__setattr__(part, 'content', raw_content)
+        return [ModelRequest(parts=[part])]
+
+    # 1D memoryview, 2D memoryview (iterating raises NotImplementedError), and released memoryview (iterating raises ValueError)
+    mv_1d = memoryview(b'raw-binary-payload')
+    mv_2d = memoryview(b'abcd').cast('B', (2, 2))
+    mv_released = memoryview(bytearray(b'released'))
+    mv_released.release()
+
+    assert _extract_last_user_message(_msg_with_raw_content(mv_1d)) == ''
+    assert _extract_last_user_message(_msg_with_raw_content(mv_2d)) == ''
+    assert _extract_last_user_message(_msg_with_raw_content(mv_released)) == ''
+    assert _extract_last_user_message(_msg_with_raw_content(b'raw-bytes')) == ''
+    assert _extract_last_user_message(_msg_with_raw_content(bytearray(b'raw-bytearray'))) == ''
+
+    # Controls: plain str and mixed multimodal sequence still extract text items only
+    assert _extract_last_user_message([ModelRequest(parts=[UserPromptPart(content='plain text')])]) == 'plain text'
+    mixed = [
+        ImageUrl(url='https://example.test/a.png'),
+        'first line',
+        BinaryContent(data=b'png', media_type='image/png'),
+        'second line',
+    ]
+    assert _extract_last_user_message(
+        [ModelRequest(parts=[UserPromptPart(content=mixed)])]) == 'first line\nsecond line'
 
 
 # ---------------------------------------------------------------------------
@@ -321,7 +324,7 @@ def test_property_fp_locks_enforce_repeat_limit_and_failed_actions_invariants(
         tool = Tool(name='echo', description='Echo', fn=_fn, args_model=EchoArgs, concurrency_safe=True)
         registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
         handler = _make_tool_handler(tool, registry)
-        deps, trace = _make_deps(
+        deps, trace = make_run_deps(
             max_concurrent_tools=max_concurrent_tools,
             repeat_limit=repeat_limit,
         )
@@ -391,7 +394,7 @@ async def test_fp_lock_releases_cleanly_when_first_identical_call_is_cancelled()
     tool = Tool(name='echo', description='Echo', fn=_fn, args_model=EchoArgs, concurrency_safe=True)
     registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
     handler = _make_tool_handler(tool, registry)
-    deps, trace = _make_deps(max_concurrent_tools=4, repeat_limit=3)
+    deps, trace = make_run_deps(max_concurrent_tools=4, repeat_limit=3)
 
     with trace:
         t1 = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='c1'), value='dup'))
@@ -429,7 +432,7 @@ async def test_invoke_under_gate_registers_active_call_without_lock_and_aborts_o
     tool = Tool(name='echo', description='Echo', fn=_fn, args_model=EchoArgs, concurrency_safe=True)
     registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
     handler = _make_tool_handler(tool, registry)
-    deps, trace = _make_deps(max_concurrent_tools=4, repeat_limit=3, max_seconds=10.0)
+    deps, trace = make_run_deps(max_concurrent_tools=4, repeat_limit=3, max_seconds=10.0)
     deps.budget.steps = 1
 
     emitted: list[Any] = []
@@ -511,7 +514,7 @@ async def test_phase2_and_phase3_prioritize_budget_time_over_lower_termination_r
     registry = ToolRegistry([first_tool, second_tool], default_timeout_seconds=5.0, max_output_chars=1000)
     h1 = _make_tool_handler(first_tool, registry)
     h2 = _make_tool_handler(second_tool, registry)
-    deps, trace = _make_deps(max_concurrent_tools=1, repeat_limit=3, max_seconds=10.0)
+    deps, trace = make_run_deps(max_concurrent_tools=1, repeat_limit=3, max_seconds=10.0)
 
     with trace:
         t1 = asyncio.create_task(h1(SimpleNamespace(deps=deps, tool_call_id='c1'), value='a'))
@@ -571,7 +574,7 @@ async def test_phase3_records_trace_and_state_even_when_termination_reason_alrea
 
     with TraceWriter(tmp_path / 'runs_phase3') as writer:
         trace = Trace(writer)
-        deps, _ = _make_deps(
+        deps, _ = make_run_deps(
             max_concurrent_tools=4,
             repeat_limit=3,
             trace=trace,
@@ -624,7 +627,7 @@ async def test_last_tool_ok_follows_batch_declaration_order_not_completion_order
     tool = Tool(name='echo', description='Echo', fn=_ordered_fn, args_model=EchoArgs, concurrency_safe=True)
     registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
     handler = _make_tool_handler(tool, registry)
-    deps, trace = _make_deps(max_concurrent_tools=4, repeat_limit=3)
+    deps, trace = make_run_deps(max_concurrent_tools=4, repeat_limit=3)
     deps.budget.steps = 1
     deps.tools.tool_call_order = {'c0': (1, 0), 'c1': (1, 1)}
 

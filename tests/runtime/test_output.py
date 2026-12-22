@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from _testing import async_verifier
+from _testing import async_verifier, make_budget_limits, make_run_deps, make_task, make_text_model
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import (
     ModelResponse,
@@ -15,23 +15,19 @@ from pydantic_ai.messages import (
     ThinkingPart,
     ToolCallPart,
 )
-from pydantic_ai.models.function import FunctionModel
 
 from det_spine import (
     AgentPolicy,
     Budget,
-    BudgetLimits,
     IncompleteReason,
     Reply,
     TariffRates,
-    Task,
     TerminationReason,
     Trace,
     TraceWriter,
 )
 from det_spine.domain import PostconditionSpec
 from det_spine.runtime._internal import _PostconditionAbort, _TerminationAbort
-from det_spine.runtime.deps import PydanticRunDeps
 from det_spine.runtime.history import is_discarded_model_response, messages_to_canonical_history
 from det_spine.runtime.instrumentation import InstrumentedModel
 from det_spine.runtime.output import (
@@ -146,103 +142,91 @@ def test_normalize_and_canonical_history_coerce_non_string_tool_call_fields() ->
 # extract_response_usage: details fallback, tariff delegation, strict_usage, and validation
 # ---------------------------------------------------------------------------
 
-def test_extract_response_usage_native_fields_and_details_fallback() -> None:
-    """Native RequestUsage fields take precedence when non-zero; 0 or None falls back to usage.details, request/response tokens fall back, and cost delegates to TariffRates."""
-    base_tariff = TariffRates(input_cost_per_million=1.0, output_cost_per_million=2.0)
+_BASE_TARIFF = TariffRates(input_cost_per_million=1.0, output_cost_per_million=2.0)
+_TIERED_TARIFF = TariffRates(
+    input_cost_per_million=1.0,
+    output_cost_per_million=4.0,
+    cached_input_cost_per_million=0.1,
+    cache_write_cost_per_million=1.25,
+    reasoning_output_cost_per_million=8.0,
+)
 
-    # (A) Native fields default to 0 while details carries real counts
-    zero_native = ModelResponse(
-        parts=[TextPart(content='ok')],
-        usage=SimpleNamespace(
-            input_tokens=1000,
-            output_tokens=500,
-            cache_read_tokens=0,
-            cache_write_tokens=0,
-            output_reasoning_tokens=0,
-            details={
-                'cached_tokens': 300,
-                'cache_write_tokens': 150,
-                'reasoning_tokens': 120,
-            },
-        ),  # type: ignore[arg-type]
-    )
-    extracted_zero = extract_response_usage(zero_native, tariff=base_tariff)
-    assert extracted_zero.cached_tokens == 300
-    assert extracted_zero.cache_write_tokens == 150
-    assert extracted_zero.reasoning_tokens == 120
 
-    # (B) Native fields are None and details uses Anthropic-style cache_creation_input_tokens
-    none_native = ModelResponse(
-        parts=[TextPart(content='ok')],
-        usage=SimpleNamespace(
-            input_tokens=1000,
-            output_tokens=500,
-            details={
-                'cached_tokens': 250,
-                'cache_creation_input_tokens': 175,
-                'reasoning_tokens': 90,
-            },
-        ),  # type: ignore[arg-type]
-    )
-    extracted_none = extract_response_usage(none_native, tariff=base_tariff)
-    assert extracted_none.cached_tokens == 250
-    assert extracted_none.cache_write_tokens == 175
-    assert extracted_none.reasoning_tokens == 90
+@pytest.mark.parametrize(
+    ('usage_obj', 'tariff', 'expected_counts'),
+    [
+        (
+                SimpleNamespace(
+                    input_tokens=1000,
+                    output_tokens=500,
+                    cache_read_tokens=0,
+                    cache_write_tokens=0,
+                    output_reasoning_tokens=0,
+                    details={'cached_tokens': 300, 'cache_write_tokens': 150, 'reasoning_tokens': 120},
+                ),
+                _BASE_TARIFF,
+                (1000, 500, 300, 150, 120),
+        ),
+        (
+                SimpleNamespace(
+                    input_tokens=1000,
+                    output_tokens=500,
+                    details={'cached_tokens': 250, 'cache_creation_input_tokens': 175, 'reasoning_tokens': 90},
+                ),
+                _BASE_TARIFF,
+                (1000, 500, 250, 175, 90),
+        ),
+        (
+                SimpleNamespace(
+                    input_tokens=1000,
+                    output_tokens=500,
+                    cache_read_tokens=400,
+                    cache_write_tokens=200,
+                    output_reasoning_tokens=100,
+                    details={'cached_tokens': 10, 'cache_write_tokens': 20, 'reasoning_tokens': 30},
+                ),
+                _TIERED_TARIFF,
+                (1000, 500, 400, 200, 100),
+        ),
+        (
+                SimpleNamespace(request_tokens=800, response_tokens=200, details={}),
+                _BASE_TARIFF,
+                (800, 200, 0, 0, 0),
+        ),
+    ],
+    ids=[
+        'zero_native_falls_back_to_details',
+        'none_native_anthropic_cache_creation',
+        'native_nonzero_wins_over_details',
+        'legacy_request_response_tokens',
+    ],
+)
+def test_extract_response_usage_native_fields_and_details_fallback(
+        usage_obj: SimpleNamespace,
+        tariff: TariffRates,
+        expected_counts: tuple[int, int, int, int, int],
+) -> None:
+    """Native RequestUsage fields win when non-zero; 0/None fall back to usage.details, legacy request/response tokens work, and cost delegates to TariffRates."""
+    response = ModelResponse(parts=[TextPart(content='ok')], usage=usage_obj)  # type: ignore[arg-type]
+    in_tok, out_tok, cached_tok, cache_write_tok, reasoning_tok = expected_counts
 
-    # (C) Non-zero native fields win over conflicting details and cost delegates to tariff.calculate_cost
-    tiered_tariff = TariffRates(
-        input_cost_per_million=1.0,
-        output_cost_per_million=4.0,
-        cached_input_cost_per_million=0.1,
-        cache_write_cost_per_million=1.25,
-        reasoning_output_cost_per_million=8.0,
-    )
-    native_wins = ModelResponse(
-        parts=[TextPart(content='ok')],
-        usage=SimpleNamespace(
-            input_tokens=1000,
-            output_tokens=500,
-            cache_read_tokens=400,
-            cache_write_tokens=200,
-            output_reasoning_tokens=100,
-            details={
-                'cached_tokens': 10,
-                'cache_write_tokens': 20,
-                'reasoning_tokens': 30,
-            },
-        ),  # type: ignore[arg-type]
-    )
-    extracted_native = extract_response_usage(native_wins, tariff=tiered_tariff)
-    assert extracted_native == ExtractedUsage(
-        in_tokens=1000,
-        out_tokens=500,
-        cached_tokens=400,
-        cache_write_tokens=200,
-        reasoning_tokens=100,
+    extracted = extract_response_usage(response, tariff=tariff)
+
+    assert extracted == ExtractedUsage(
+        in_tokens=in_tok,
+        out_tokens=out_tok,
+        cached_tokens=cached_tok,
+        cache_write_tokens=cache_write_tok,
+        reasoning_tokens=reasoning_tok,
         cost=pytest.approx(
-            tiered_tariff.calculate_cost(
-                in_tokens=1000,
-                out_tokens=500,
-                cached_tokens=400,
-                cache_write_tokens=200,
-                reasoning_tokens=100,
+            tariff.calculate_cost(
+                in_tokens=in_tok,
+                out_tokens=out_tok,
+                cached_tokens=cached_tok,
+                cache_write_tokens=cache_write_tok,
+                reasoning_tokens=reasoning_tok,
             )
         ),
-    )
-
-    # (D) Legacy request_tokens / response_tokens attributes are used when input_tokens / output_tokens are absent
-    legacy_resp = ModelResponse(
-        parts=[TextPart(content='ok')],
-        usage=SimpleNamespace(request_tokens=800, response_tokens=200, details={}),  # type: ignore[arg-type]
-    )
-    extracted_legacy = extract_response_usage(legacy_resp, tariff=base_tariff)
-    assert extracted_legacy == ExtractedUsage(
-        in_tokens=800,
-        out_tokens=200,
-        cached_tokens=0,
-        cache_write_tokens=0,
-        reasoning_tokens=0,
-        cost=pytest.approx(base_tariff.calculate_cost(in_tokens=800, out_tokens=200)),
     )
 
 
@@ -451,25 +435,11 @@ async def test_handle_no_progress_handoff_via_pending_retry_observation_to_valid
         expected_observation: str,
 ) -> None:
     """_handle_no_progress formats pending_retry_observation and validate_output raises ModelRetry then clears it."""
-    limits = BudgetLimits(max_steps=4, max_seconds=30.0, max_tokens=5000, max_cost=0.5)
-    task = Task(
-        system_prompt='You are a test agent.',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        budget_limits=limits,
-    )
     policy = AgentPolicy(empty_limit=2, repeat_limit=3, max_tool_calls_per_step=2)
-    dummy_model = FunctionModel(
-        lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]),
-        model_name='dummy',
-    )
+    dummy_model = make_text_model('ok', model_name='dummy', repeat_last=True)
+    deps, trace = make_run_deps(policy=policy, max_steps=4, max_tokens=5000, steps=1)
 
-    with Trace(None) as trace:
-        deps = PydanticRunDeps.create(
-            task=task,
-            trace=trace,
-            budget=Budget(limits=limits, steps=1),
-            policy=policy,
-        )
+    with trace:
         instrumented = InstrumentedModel(dummy_model, deps)
         discarded = instrumented._handle_no_progress(
             ModelResponse(parts=[TextPart(content='raw')]),
@@ -514,22 +484,13 @@ def test_handle_no_progress_mixed_empty_and_truncation_series_use_independent_co
         order: str,
 ) -> None:
     """Mixed empty*N + trunc*M and trunc*M + empty*N series keep empty_limit and truncation_limit counters independent."""
-    limits = BudgetLimits(max_steps=10, max_seconds=30.0, max_tokens=10_000, max_cost=0.5)
-    task = Task(
-        system_prompt='You are a test agent.',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        budget_limits=limits,
-    )
     policy = AgentPolicy(
         empty_limit=empty_limit,
         truncation_limit=truncation_limit,
         repeat_limit=3,
         finalize_on_max_steps=True,
     )
-    dummy_model = FunctionModel(
-        lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]),
-        model_name='dummy',
-    )
+    dummy_model = make_text_model('ok', model_name='dummy', repeat_last=True)
     raw_response = ModelResponse(parts=[TextPart(content='raw')])
     empty_reply = Reply(text='   ')
     trunc_reply = Reply(text='partial draft', incomplete_reason=IncompleteReason.MAX_OUTPUT_TOKENS)
@@ -542,15 +503,10 @@ def test_handle_no_progress_mixed_empty_and_truncation_series_use_independent_co
         expected_reason = TerminationReason.NO_PROGRESS
 
     expected_steps = empty_limit + truncation_limit + 1
+    deps, trace = make_run_deps(policy=policy, max_steps=10)
+    budget = deps.budget
 
-    with Trace(None) as trace:
-        budget = Budget(limits=limits)
-        deps = PydanticRunDeps.create(
-            task=task,
-            trace=trace,
-            budget=budget,
-            policy=policy,
-        )
+    with trace:
         instrumented = InstrumentedModel(dummy_model, deps)
 
         for idx, reply in enumerate(replies[:-1], start=1):
@@ -583,21 +539,14 @@ async def test_validate_output_async_preflight_budget_time_skips_verifier(
         return True, 'ok'
 
     monkeypatch.setattr(Budget, 'remaining_seconds', lambda self: 0.0)
-    limits = BudgetLimits(max_steps=3, max_seconds=10.0, max_tokens=5000, max_cost=0.5)
-    task = Task(
+    task = make_task(
         system_prompt='sys',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
         postcondition=_never_called,
-        budget_limits=limits,
+        budget_limits=make_budget_limits(max_steps=3, max_seconds=10.0, max_tokens=5000),
     )
+    deps, trace = make_run_deps(task=task, steps=1, empty_limit=2, repeat_limit=2)
 
-    with Trace(None) as trace:
-        deps = PydanticRunDeps.create(
-            task=task,
-            trace=trace,
-            budget=Budget(limits=limits, steps=1),
-            policy=AgentPolicy(empty_limit=2, repeat_limit=2),
-        )
+    with trace:
         with pytest.raises(_TerminationAbort) as exc_info:
             await validate_output(SimpleNamespace(deps=deps), 'candidate')  # type: ignore[arg-type]
 
@@ -607,118 +556,94 @@ async def test_validate_output_async_preflight_budget_time_skips_verifier(
     assert deps.progress.postcondition_attempts == 0
 
 
+async def _hanging_verifier(_answer: str) -> tuple[bool, str]:
+    await asyncio.sleep(5.0)
+    return True, 'unreachable'
+
+
+async def _internal_timeout_verifier(_answer: str) -> tuple[bool, str]:
+    raise TimeoutError('internal upstream timeout')
+
+
+@pytest.mark.parametrize(
+    ('case', 'verifier_fn', 'max_seconds', 'rule_name', 'spec_timeout', 'candidate', 'expected_answer', 'expected_log'),
+    [
+        ('budget_time', _hanging_verifier, 0.05, 'rule_budget', 5.0, 'candidate', None, None),
+        (
+                'spec_timeout',
+                _hanging_verifier,
+                30.0,
+                'rule_spec',
+                0.04,
+                '<think>hidden</think>candidate-spec',
+                'candidate-spec',
+                'Postcondition verification timed out.',
+        ),
+        (
+                'internal_timeout',
+                _internal_timeout_verifier,
+                30.0,
+                'rule_internal',
+                5.0,
+                'candidate-internal',
+                'candidate-internal',
+                'Postcondition verification failed.',
+        ),
+    ],
+    ids=['budget_time', 'spec_timeout', 'internal_timeout'],
+)
 async def test_validate_output_async_three_way_timeout_classification(
         trace_writer: TraceWriter,
         caplog: pytest.LogCaptureFixture,
+        case: str,
+        verifier_fn: Any,
+        max_seconds: float,
+        rule_name: str,
+        spec_timeout: float,
+        candidate: str,
+        expected_answer: str | None,
+        expected_log: str | None,
 ) -> None:
     """Nested asyncio.timeout scopes separate run budget expiry, spec.timeout_seconds expiry, and internal TimeoutError."""
-    policy = AgentPolicy(empty_limit=2, repeat_limit=2)
-
-    async def _hanging(_answer: str) -> tuple[bool, str]:
-        await asyncio.sleep(5.0)
-        return True, 'unreachable'
-
-    async def _internal_timeout(_answer: str) -> tuple[bool, str]:
-        raise TimeoutError('internal upstream timeout')
-
-    # Path 1: overall run wall-clock budget expires (even with a larger spec.timeout_seconds)
-    limits_short = BudgetLimits(max_steps=3, max_seconds=0.05, max_tokens=5000, max_cost=0.5)
-    task_budget = Task(
+    task = make_task(
         system_prompt='sys',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        postcondition=PostconditionSpec(fn=_hanging, name='rule_budget', timeout_seconds=5.0),
-        budget_limits=limits_short,
+        postcondition=PostconditionSpec(fn=verifier_fn, name=rule_name, timeout_seconds=spec_timeout),
+        budget_limits=make_budget_limits(max_steps=3, max_seconds=max_seconds, max_tokens=5000),
     )
-    with Trace(trace_writer) as tr_budget:
-        deps_budget = PydanticRunDeps.create(
-            task=task_budget,
-            trace=tr_budget,
-            budget=Budget(limits=limits_short, steps=1),
-            policy=policy,
-        )
-        with pytest.raises(_TerminationAbort) as exc_budget:
-            await validate_output(SimpleNamespace(deps=deps_budget), 'candidate')  # type: ignore[arg-type]
 
-    assert exc_budget.value.reason is TerminationReason.BUDGET_TIME
-    assert exc_budget.value.answer is None
-    assert deps_budget.progress.postcondition_attempts == 0
-    recs_budget = tr_budget.records()
-    assert any(r.get('kind') == 'budget_time' and r.get('message') == 'TimeoutError' for r in recs_budget)
-    assert not any(r.get('kind') == 'postcondition_error' for r in recs_budget)
-
-    # Path 2: individual spec.timeout_seconds expires while run budget remains alive
-    limits_long = BudgetLimits(max_steps=3, max_seconds=30.0, max_tokens=5000, max_cost=0.5)
-    task_spec = Task(
-        system_prompt='sys',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        postcondition=PostconditionSpec(fn=_hanging, name='rule_spec', timeout_seconds=0.04),
-        budget_limits=limits_long,
-    )
-    caplog.clear()
     with caplog.at_level(logging.ERROR, logger='det_spine.runtime.output'):
-        with Trace(trace_writer) as tr_spec:
-            deps_spec = PydanticRunDeps.create(
-                task=task_spec,
-                trace=tr_spec,
-                budget=Budget(limits=limits_long, steps=1),
-                policy=policy,
-            )
-            with pytest.raises(_PostconditionAbort) as exc_spec:
-                await validate_output(
-                    SimpleNamespace(deps=deps_spec),  # type: ignore[arg-type]
-                    '<think>hidden</think>candidate-spec',
-                )
+        with Trace(trace_writer) as trace:
+            deps, _ = make_run_deps(task=task, trace=trace, steps=1, empty_limit=2, repeat_limit=2)
+            if case == 'budget_time':
+                with pytest.raises(_TerminationAbort) as exc_budget:
+                    await validate_output(SimpleNamespace(deps=deps), candidate)  # type: ignore[arg-type]
+                assert exc_budget.value.reason is TerminationReason.BUDGET_TIME
+                assert exc_budget.value.answer is None
+            else:
+                with pytest.raises(_PostconditionAbort) as exc_pc:
+                    await validate_output(SimpleNamespace(deps=deps), candidate)  # type: ignore[arg-type]
+                assert exc_pc.value.answer == expected_answer
 
-    assert exc_spec.value.answer == 'candidate-spec'
-    assert deps_spec.progress.postcondition_attempts == 1
-    assert any('Postcondition verification timed out.' in r.message for r in caplog.records)
-    recs_spec = tr_spec.records()
-    pc_spec_err = [r for r in recs_spec if r.get('kind') == 'postcondition_error']
-    assert len(pc_spec_err) == 1
-    assert pc_spec_err[0]['rule'] == 'rule_spec'
-    assert pc_spec_err[0]['message'] == 'TimeoutError'
-    assert not any(r.get('kind') == 'budget_time' for r in recs_spec)
-
-    # Path 3: verifier raises its own internal TimeoutError before either timeout expires
-    task_internal = Task(
-        system_prompt='sys',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        postcondition=PostconditionSpec(fn=_internal_timeout, name='rule_internal', timeout_seconds=5.0),
-        budget_limits=limits_long,
-    )
-    caplog.clear()
-    with caplog.at_level(logging.ERROR, logger='det_spine.runtime.output'):
-        with Trace(trace_writer) as tr_internal:
-            deps_internal = PydanticRunDeps.create(
-                task=task_internal,
-                trace=tr_internal,
-                budget=Budget(limits=limits_long, steps=1),
-                policy=policy,
-            )
-            with pytest.raises(_PostconditionAbort) as exc_internal:
-                await validate_output(
-                    SimpleNamespace(deps=deps_internal),  # type: ignore[arg-type]
-                    'candidate-internal',
-                )
-
-    assert exc_internal.value.answer == 'candidate-internal'
-    assert deps_internal.progress.postcondition_attempts == 1
-    assert any('Postcondition verification failed.' in r.message for r in caplog.records)
-    recs_internal = tr_internal.records()
-    pc_internal_err = [r for r in recs_internal if r.get('kind') == 'postcondition_error']
-    assert len(pc_internal_err) == 1
-    assert pc_internal_err[0]['rule'] == 'rule_internal'
-    assert pc_internal_err[0]['message'] == 'TimeoutError'
-    assert not any(r.get('kind') == 'budget_time' for r in recs_internal)
+    records = trace.records()
+    if case == 'budget_time':
+        assert deps.progress.postcondition_attempts == 0
+        assert any(r.get('kind') == 'budget_time' and r.get('message') == 'TimeoutError' for r in records)
+        assert not any(r.get('kind') == 'postcondition_error' for r in records)
+    else:
+        assert deps.progress.postcondition_attempts == 1
+        assert expected_log is not None and any(expected_log in r.message for r in caplog.records)
+        pc_errors = [r for r in records if r.get('kind') == 'postcondition_error']
+        assert len(pc_errors) == 1
+        assert pc_errors[0]['rule'] == rule_name
+        assert pc_errors[0]['message'] == 'TimeoutError'
+        assert not any(r.get('kind') == 'budget_time' for r in records)
 
 
 async def test_validate_output_propagates_cancelled_error_and_closes_unexpected_sync_coroutine(
         trace_writer: TraceWriter,
 ) -> None:
     """External task cancellation propagates untouched, while a sync verifier returning a coroutine closes it cleanly."""
-    limits = BudgetLimits(max_steps=3, max_seconds=30.0, max_tokens=5000, max_cost=0.5)
-    policy = AgentPolicy(empty_limit=2, repeat_limit=2)
-
+    limits = make_budget_limits(max_steps=3, max_tokens=5000)
     entered = asyncio.Event()
 
     async def _blocking(_answer: str) -> tuple[bool, str]:
@@ -726,19 +651,13 @@ async def test_validate_output_propagates_cancelled_error_and_closes_unexpected_
         await asyncio.Event().wait()
         return True, 'unreachable'
 
-    task_cancel = Task(
+    task_cancel = make_task(
         system_prompt='sys',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
         postcondition=PostconditionSpec(fn=_blocking, name='rule_cancel', timeout_seconds=5.0),
         budget_limits=limits,
     )
-    with Trace(None) as tr_cancel:
-        deps_cancel = PydanticRunDeps.create(
-            task=task_cancel,
-            trace=tr_cancel,
-            budget=Budget(limits=limits, steps=1),
-            policy=policy,
-        )
+    deps_cancel, tr_cancel = make_run_deps(task=task_cancel, steps=1, empty_limit=2, repeat_limit=2)
+    with tr_cancel:
         run_task = asyncio.create_task(
             validate_output(SimpleNamespace(deps=deps_cancel), 'candidate')  # type: ignore[arg-type]
         )
@@ -750,9 +669,8 @@ async def test_validate_output_propagates_cancelled_error_and_closes_unexpected_
     def _sneaky_sync(answer: str):
         return async_verifier(answer)
 
-    task_sneaky = Task(
+    task_sneaky = make_task(
         system_prompt='sys',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
         postcondition=_sneaky_sync,  # type: ignore[arg-type]
         postcondition_name='sneaky_rule',
         budget_limits=limits,
@@ -760,12 +678,7 @@ async def test_validate_output_propagates_cancelled_error_and_closes_unexpected_
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         with Trace(trace_writer) as tr_sneaky:
-            deps_sneaky = PydanticRunDeps.create(
-                task=task_sneaky,
-                trace=tr_sneaky,
-                budget=Budget(limits=limits, steps=1),
-                policy=policy,
-            )
+            deps_sneaky, _ = make_run_deps(task=task_sneaky, trace=tr_sneaky, steps=1, empty_limit=2, repeat_limit=2)
             with pytest.raises(_PostconditionAbort) as exc_sneaky:
                 await validate_output(SimpleNamespace(deps=deps_sneaky), 'candidate-sneaky')  # type: ignore[arg-type]
         gc.collect()

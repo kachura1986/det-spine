@@ -40,13 +40,20 @@ class Task(BaseModel):
     A single agent task.
 
     CONTRACT: ``initial_messages`` is the non-empty, immutable starting conversation snapshot — validated and
-    deep-snapshotted per the :func:`validate_initial_messages` contract at construction and never mutated by the
-    runtime. ``postcondition``, when set, must be a synchronous or async callable or a
-    :class:`~det_spine.domain.PostconditionSpec` returning ``(ok, note)`` (validated fail-fast at construction while
-    preserving object identity). ``postcondition_name`` may only be set alongside ``postcondition`` and must not
-    conflict with ``PostconditionSpec.name``. ``metadata`` follows a shallow-immutability contract: the top-level
-    mapping is copied at construction and exposed to tools/resolvers via ``MappingProxyType``; host applications
-    must not mutate nested mutable objects during a run. ``metadata`` is never serialized to JSONL ``Trace`` files.
+    deep-snapshotted per :func:`validate_initial_messages` at construction and never mutated by the runtime.
+    Direct ``Task(...)`` construction (including ``Task.model_validate(...)``) invokes
+    ``validate_initial_messages(value)`` synchronously with ``max_attachment_bytes=None`` and without
+    ``asyncio.to_thread()`` offloading; do not pass large mutable binary attachments (``bytearray`` /
+    ``memoryview``) directly to ``Task(...)`` bypassing :class:`~det_spine.service.AgentService` /
+    :func:`snapshot_initial_messages_async` (or :meth:`~det_spine.service.AgentService.stream` /
+    :func:`stage_initial_messages`), as a later runner-level ``max_attachment_bytes`` check runs only after
+    direct construction has already materialized the buffers synchronously. ``postcondition``, when set, must be a
+    synchronous or async callable or a :class:`~det_spine.domain.PostconditionSpec` returning ``(ok, note)``
+    (validated fail-fast at construction while preserving object identity). ``postcondition_name`` may only be set
+    alongside ``postcondition`` and must not conflict with ``PostconditionSpec.name``. ``metadata`` follows a
+    shallow-immutability contract: the top-level mapping is copied at construction and exposed to tools/resolvers via
+    ``MappingProxyType``; host applications must not mutate nested mutable objects during a run. ``metadata`` is never
+    serialized to JSONL ``Trace`` files.
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -91,9 +98,10 @@ class Task(BaseModel):
         """
         Construct a ``Task`` from already-validated, deep-snapshotted ``initial_messages``.
 
-        CONTRACT: internal fast path for :class:`~det_spine.service.AgentService` that skips re-validating
-        and re-snapshotting ``initial_messages`` while preserving ``frozen=True``, ``extra='forbid'``, and all
-        remaining field/model validators.
+        CONTRACT: internal fast path for :class:`~det_spine.service.AgentService` that passes the module-private
+        ``_PREVALIDATED_TOKEN`` sentinel in validation context to skip re-validating and re-snapshotting
+        ``initial_messages`` while preserving ``frozen=True``, ``extra='forbid'``, and all remaining field/model
+        validators.
         """
         return cls.model_validate(
             {

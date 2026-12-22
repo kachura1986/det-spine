@@ -15,13 +15,10 @@ class TariffRates(BaseModel):
     """
     Immutable per-million token tariff schedule in a single billing currency (typically USD).
 
-    CONTRACT: ``cached_input_cost_per_million``, ``cache_write_cost_per_million``, and
-    ``reasoning_output_cost_per_million`` are optional overrides. When any of them is ``None``,
-    the corresponding token category is billed at the base rate (``input_cost_per_million`` for
-    cache read/write tokens and ``output_cost_per_million`` for reasoning tokens) without
-    double-counting. For OpenAI and Gemini, ``cache_write_cost_per_million`` can remain ``None``
-    (no-op since ``cache_write_tokens == 0``), whereas for Anthropic / AWS Bedrock it should be
-    set explicitly according to the configured cache TTL (e.g. 1.25x or 2.0x input cost).
+    CONTRACT: bills each token category at most once (no double-counting). For OpenAI and Gemini,
+    ``cache_write_cost_per_million`` can remain ``None`` (no-op since ``cache_write_tokens == 0``),
+    whereas for Anthropic / AWS Bedrock it should be set explicitly according to the configured
+    cache TTL (e.g. 1.25x or 2.0x input cost).
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -82,9 +79,8 @@ class TariffRates(BaseModel):
         """
         Calculate estimated LLM call cost for the given token breakdown without double-counting.
 
-        CONTRACT: requires all token counts to be non-negative strict ``int`` values (rejects ``bool``).
-        Clamps inconsistent gateway breakdowns so billable token counts never go negative, and falls back
-        to base input/output rates when optional cache/reasoning overrides are ``None``.
+        CONTRACT: requires all token counts to be non-negative strict ``int`` values (rejects ``bool``) and
+        clamps inconsistent gateway breakdowns so billable token counts never go negative.
 
         Raises:
             ValueError: If any token count is negative or not a strict ``int``.

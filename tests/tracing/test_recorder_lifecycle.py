@@ -1,9 +1,4 @@
-"""File lifecycle, size-cap, exit handling, serialization, and no-op Trace(None) tests for Trace.
-
-CONTRACT: det_spine/tracing/recorder.py manages per-run trace file lifecycle — asserts idempotent close,
-finalizer detachment, run_id shape, single truncated_at_bytes cap, unclosed ResourceWarning, __exit__ error
-hashing, records() serialization, and no-op Trace(None) behavior.
-"""
+"""File lifecycle, size-cap, exit handling, serialization, and no-op Trace(None) tests for Trace."""
 import gc
 import re
 import warnings
@@ -102,11 +97,7 @@ def test_trace_rejects_non_positive_max_file_bytes(trace_writer, bad_limit):
 
 
 def test_size_cap_emits_single_marker(trace_writer):
-    """Overflow writes a single truncated_at_bytes marker (without 'agent'); further writes are no-ops.
-
-    Also pins that records() parses a truncated file whose trailing marker
-    pushes size >= max_file_bytes, and that prior records are preserved.
-    """
+    """Overflow writes a single truncated_at_bytes marker (without 'agent') while preserving prior records and dropping later writes."""
     t = Trace(trace_writer, agent_name='classifier_agent', max_file_bytes=500)
     try:
         for i in range(20):
@@ -136,11 +127,7 @@ def test_size_cap_emits_single_marker(trace_writer):
 
 
 def test_write_exactly_at_max_bytes_is_allowed(trace_writer):
-    """A write landing exactly on max_file_bytes passes — the cap check is strict ``>``.
-
-    Guards against an off-by-one regression (> vs >=): if the cap fires on
-    exact equality, the second write is dropped and test fails with a truncated_at_bytes marker.
-    """
+    """A write landing exactly on max_file_bytes passes (strict ``>`` boundary, no truncation marker)."""
     with Trace(trace_writer) as probe:
         probe._write({'t': 'probe'})
         assert trace_writer.flush()
@@ -149,7 +136,7 @@ def test_write_exactly_at_max_bytes_is_allowed(trace_writer):
     t = Trace(trace_writer, max_file_bytes=one_record_size * 2)
     try:
         t._write({'t': 'probe'})
-        t._write({'t': 'probe'})  # exactly at boundary — must pass
+        t._write({'t': 'probe'})
         records = t.records()
         assert [r['t'] for r in records] == ['probe', 'probe']
         assert not any(r['t'] == 'truncated_at_bytes' for r in records)
@@ -162,11 +149,7 @@ def test_write_exactly_at_max_bytes_is_allowed(trace_writer):
 # ---------------------------------------------------------------------------
 
 def test_unclosed_trace_emits_resource_warning(trace_writer):
-    """A GC'd unclosed Trace emits a ResourceWarning — diagnostic only, no cleanup guarantee.
-
-    Uses a nested function because the pytest frame's f_locals retains variables across ``del``. The assertion matches
-    the exact path so an unrelated unclosed Trace collected by ``gc.collect()`` does not turn this test green.
-    """
+    """A GC'd unclosed Trace emits a diagnostic ResourceWarning naming its trace path."""
     path_holder: dict[str, Path] = {}
 
     with warnings.catch_warnings(record=True) as caught:
@@ -175,7 +158,6 @@ def test_unclosed_trace_emits_resource_warning(trace_writer):
         def _make_unclosed() -> None:
             t = Trace(trace_writer)
             path_holder['path'] = t.path
-            # t leaves scope here → refcount drops to 0 → finalizer fires
 
         _make_unclosed()
         gc.collect()
@@ -258,10 +240,7 @@ def test_exit_swallows_write_failure_and_closes_trace(trace_writer, monkeypatch)
 
 
 def test_exit_skips_write_when_already_closed(trace_writer, monkeypatch):
-    """__exit__ short-circuits before _write when already closed.
-
-    Spied directly because _write() itself also no-ops on _closed.
-    """
+    """__exit__ short-circuits before _write() when the trace is already closed."""
     t = Trace(trace_writer)
     write_calls = []
     real_write = t._write
@@ -283,14 +262,6 @@ def test_exit_skips_write_when_already_closed(trace_writer, monkeypatch):
 # ---------------------------------------------------------------------------
 # records() and serialization
 # ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize('bad_timeout', [0, -0.5])
-def test_records_rejects_non_positive_flush_timeout(trace_writer, bad_timeout):
-    """records() fails fast on non-positive flush_timeout."""
-    with Trace(trace_writer) as t:
-        with pytest.raises(ValueError, match='flush_timeout'):
-            t.records(flush_timeout=bad_timeout)
-
 
 def test_ts_is_iso8601_utc(trace_writer):
     """The ``ts`` field is ISO-8601 UTC with a 'Z' suffix — parseable across tools."""

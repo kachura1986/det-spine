@@ -98,8 +98,7 @@ def create_demo_db() -> sqlite3.Connection:
                (103, 2, 'paid', 4120.75),
                (104, 3, 'refunded', 390.00);
 
-        PRAGMA
-        query_only = ON;
+        PRAGMA query_only = ON;
         """
     )
     return conn

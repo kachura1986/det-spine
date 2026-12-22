@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import inspect
 import json
@@ -43,6 +44,12 @@ def get_header_ci(headers: Any, name: str) -> Any:
 def is_async_callable(fn: Any) -> bool:
     """Return True only for async def callables (rejects sync functions returning awaitables)."""
     # Sync prologues would run before asyncio.wait_for, breaking timeout/budget guarantees
+    while isinstance(fn, functools.partial):
+        fn = fn.func
+
+    if isinstance(fn, type):
+        return False
+
     if inspect.iscoroutinefunction(fn):
         return True
 

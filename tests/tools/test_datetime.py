@@ -137,7 +137,7 @@ def test_get_datetime_non_dst_zone_constant_offset():
 
 
 def test_get_datetime_fallback_to_stdlib_utc_when_tzdata_missing(monkeypatch):
-    """Default UTC path falls back to stdlib timezone.utc without tzdata, while named zones still raise."""
+    """Default UTC path falls back to stdlib datetime.UTC without tzdata, while named zones still raise."""
 
     def _raise_missing_tzdata(key: str):
         raise ZoneInfoNotFoundError(key)

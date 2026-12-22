@@ -3,7 +3,7 @@ import logging
 from pathlib import Path
 
 import pytest
-from _testing import EchoArgs, make_agent_config
+from _testing import EchoArgs, make_agent_config, make_tool
 from contract._driver import ScriptStep, run_contract_scenario
 
 from det_spine import (
@@ -16,7 +16,7 @@ from det_spine import (
 from det_spine.runtime.history import messages_to_canonical_history
 
 # ---------------------------------------------------------------------------
-# NO_PROGRESS: empty_limit, reasoning-only replies, max_output_tokens, content_filter, error, unknown
+# NO_PROGRESS (empty_limit, error, unknown), OUTPUT_TRUNCATED (truncation_limit), and CONTENT_FILTER
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
@@ -71,11 +71,6 @@ async def test_no_progress_counter_resets_after_tool_progress(
         tmp_path: Path,
 ) -> None:
     """A valid tool call resets consecutive_no_progress_steps so subsequent empty retries stay within empty_limit."""
-
-    async def _echo_fn(value: str = 'ok') -> str:
-        return value
-
-    echo_tool = Tool(name='echo', description='Echo value', fn=_echo_fn, args_model=EchoArgs)
     cfg = make_agent_config(
         budget={'max_steps': 8, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
         policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
@@ -93,7 +88,7 @@ async def test_no_progress_counter_resets_after_tool_progress(
             ScriptStep(text='completed after reset'),
         ],
         config=cfg,
-        tools=[echo_tool],
+        tools=[make_tool('echo')],
     )
 
     assert res.reason is TerminationReason.DONE_UNVERIFIED

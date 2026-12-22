@@ -5,7 +5,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _testing import assert_no_resource_warnings, make_agent_config, make_tool, read_jsonl, user_msg
+from _testing import (
+    assert_no_resource_warnings,
+    make_agent_config,
+    make_text_model,
+    make_tool,
+    read_jsonl,
+    sample_search_entries,
+    user_msg,
+)
 from pydantic_ai.messages import (
     BinaryContent,
     ImageUrl,
@@ -31,36 +39,6 @@ from det_spine.tools.search import (
     create_tool_search_toolset,
 )
 
-
-def _sample_entries() -> list[ToolSearchEntry]:
-    return [
-        ToolSearchEntry(
-            tool=make_tool('crm_get_customer', description='Fetch customer details.', concurrency_safe=True),
-            tags=('crm', 'customer'),
-            aliases=('client', 'customer'),
-        ),
-        ToolSearchEntry(
-            tool=make_tool('billing_list_invoices', description='List customer invoices.', concurrency_safe=True),
-            tags=('billing', 'invoices'),
-            aliases=('bill', 'statement', 'invoice'),
-        ),
-        ToolSearchEntry(
-            tool=make_tool(
-                'logistics_get_shipment',
-                description='Fetch warehouse shipment status.',
-                concurrency_safe=True,
-            ),
-            tags=('logistics', 'shipping'),
-            aliases=('consignment', 'delivery', 'shipment'),
-        ),
-        ToolSearchEntry(
-            tool=make_tool('inventory_check_stock', description='Check warehouse stock.', concurrency_safe=True),
-            tags=('inventory', 'warehouse'),
-            aliases=('warehouse', 'availability', 'stock'),
-        ),
-    ]
-
-
 # ---------------------------------------------------------------------------
 # Multimodal inputs: image-only skips Push; mixed text + image extracts text
 # ---------------------------------------------------------------------------
@@ -68,7 +46,7 @@ def _sample_entries() -> list[ToolSearchEntry]:
 async def test_multimodal_inputs_skip_push_without_text_and_extract_text_when_mixed() -> None:
     """Image-only inputs skip Push backend calls; mixed text + image inputs run Push on text parts only."""
     queries_seen: list[str] = []
-    entries = _sample_entries()
+    entries = sample_search_entries()
     inner = InMemoryBM25SearchBackend(entries)
 
     class _SpyBackend:
@@ -255,7 +233,7 @@ async def test_push_resolver_failures_respect_on_resolve_error_and_trace(
 
     ts = create_tool_search_toolset(
         'entities_err',
-        _sample_entries(),
+        sample_search_entries(),
         backend=_FailingBackend(),
         preselect_top_k=2,
         resolve_timeout_seconds=0.04,
@@ -318,18 +296,12 @@ async def test_push_resolver_budget_time_exhaustion_takes_priority_over_fallback
 
     ts = create_tool_search_toolset(
         'entities_slow',
-        _sample_entries(),
+        sample_search_entries(),
         backend=_SlowBackend(),
         preselect_top_k=2,
         resolve_timeout_seconds=5.0,
         on_resolve_error='fallback',
     )
-
-    def _model_factory(settings: ModelSettings) -> FunctionModel:
-        return FunctionModel(
-            lambda _msgs, _info: ModelResponse(parts=[TextPart(content='never reached')]),
-            model_name=settings.model_name,
-        )
 
     cfg = make_agent_config(
         budget={'max_steps': 3, 'max_seconds': 0.08, 'max_tokens': 5_000, 'max_cost': 0.5},
@@ -338,7 +310,7 @@ async def test_push_resolver_budget_time_exhaustion_takes_priority_over_fallback
     )
     services = build_agent_services(
         {'ag': cfg},
-        model_factory=_model_factory,
+        model_factory=lambda s: make_text_model('never reached', model_name=s.model_name),
         trace_writer=None,
         tools=[],
         toolsets=[ts],
@@ -353,7 +325,7 @@ async def test_push_resolver_budget_time_exhaustion_takes_priority_over_fallback
 async def test_search_tools_timeout_and_backend_errors_map_to_tool_error_codes(tmp_path: Path) -> None:
     """Inside search_tools, timeout/ConnectionError yield TEMPORARY_FAILURE (retryable) and RuntimeError yields EXECUTION_FAILED."""
     attempts = 0
-    entries = _sample_entries()
+    entries = sample_search_entries()
     inner = InMemoryBM25SearchBackend(entries)
 
     class _FlakyPullBackend:
@@ -598,7 +570,7 @@ async def test_multiple_dynamic_toolsets_combine_memoized_push_custom_step_resol
 
 async def test_search_tools_respects_policy_repeat_limit() -> None:
     """Identical search_tools queries trip REPEATED_ACTION past policy.repeat_limit while distinct queries succeed."""
-    entries = _sample_entries()
+    entries = sample_search_entries()
     inner = InMemoryBM25SearchBackend(entries)
     backend_calls = 0
 

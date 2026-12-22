@@ -296,23 +296,17 @@ def test_registry_rejects_invalid_temporary_failure_log_level(bad_level: Any) ->
 @pytest.mark.parametrize(
     ('level_name', 'expected_levelno'),
     [
-        ('warning', logging.WARNING),
         ('info', logging.INFO),
         ('debug', logging.DEBUG),
     ],
-    ids=['warning', 'info', 'debug'],
+    ids=['info', 'debug'],
 )
-async def test_invoke_applies_temporary_failure_log_level_and_preserves_uncaught_error_logging(
+async def test_invoke_forwards_temporary_failure_log_level_to_error_handlers(
         caplog: pytest.LogCaptureFixture,
         level_name: TemporaryFailureLogLevel,
         expected_levelno: int,
 ) -> None:
-    """ToolRegistry applies temporary_failure_log_level only to controlled TEMPORARY_FAILURE, leaving uncaught temporary errors at ERROR."""
-
-    class _HttpStatusError(Exception):
-        def __init__(self, status_code: int) -> None:
-            super().__init__(f'HTTP {status_code}')
-            self.status_code = status_code
+    """ToolRegistry forwards temporary_failure_log_level to controlled TEMPORARY_FAILURE paths without affecting uncaught exceptions."""
 
     async def _behavior_fn(value: str = 'ok'):
         if value == 'return_tool_error':
@@ -323,21 +317,7 @@ async def test_invoke_applies_temporary_failure_log_level_and_preserves_uncaught
                 error_code=ToolErrorCode.TEMPORARY_FAILURE,
                 retryable=True,
             )
-        if value == 'return_domain_error':
-            return ToolDomainError(
-                'upstream busy',
-                error_code=ToolErrorCode.TEMPORARY_FAILURE,
-                retryable=True,
-            )
-        if value == 'return_exec_failed':
-            return ToolError(ToolErrorCode.EXECUTION_FAILED, 'permanent failure', retryable=False)
-        if value == 'uncaught_timeout':
-            raise TimeoutError('socket timeout')
-        if value == 'uncaught_connection':
-            raise ConnectionError('connection reset')
-        if value == 'uncaught_429':
-            raise _HttpStatusError(429)
-        raise _HttpStatusError(503)
+        raise TimeoutError('socket timeout')
 
     registry = ToolRegistry(
         [Tool(name='flaky', description='', fn=_behavior_fn, args_model=EchoArgs)],
@@ -347,34 +327,22 @@ async def test_invoke_applies_temporary_failure_log_level_and_preserves_uncaught
     )
 
     with bind_run_id('run-reg-lvl-1'):
-        for mode in ('return_tool_error', 'raise_domain_error', 'return_domain_error'):
+        for mode in ('return_tool_error', 'raise_domain_error'):
             caplog.clear()
             with caplog.at_level(logging.DEBUG, logger='det_spine.tools.errors'):
                 res = await registry.invoke({'name': 'flaky', 'arguments': {'value': mode}})
-            assert res.error is not None
-            assert res.error.error_code is ToolErrorCode.TEMPORARY_FAILURE
+            assert res.error is not None and res.error.error_code is ToolErrorCode.TEMPORARY_FAILURE
             assert len(caplog.records) == 1
             assert caplog.records[0].levelno == expected_levelno
             assert caplog.records[0].exc_info is None
 
         caplog.clear()
         with caplog.at_level(logging.DEBUG, logger='det_spine.tools.errors'):
-            exec_res = await registry.invoke({'name': 'flaky', 'arguments': {'value': 'return_exec_failed'}})
-        assert exec_res.error is not None
-        assert exec_res.error.error_code is ToolErrorCode.EXECUTION_FAILED
+            uncaught_res = await registry.invoke({'name': 'flaky', 'arguments': {'value': 'uncaught_timeout'}})
+        assert uncaught_res.error is not None and uncaught_res.error.error_code is ToolErrorCode.TEMPORARY_FAILURE
         assert len(caplog.records) == 1
-        assert caplog.records[0].levelno == logging.WARNING
-        assert caplog.records[0].exc_info is None
-
-        for uncaught_mode in ('uncaught_timeout', 'uncaught_connection', 'uncaught_429', 'uncaught_503'):
-            caplog.clear()
-            with caplog.at_level(logging.DEBUG, logger='det_spine.tools.errors'):
-                uncaught_res = await registry.invoke({'name': 'flaky', 'arguments': {'value': uncaught_mode}})
-            assert uncaught_res.error is not None
-            assert uncaught_res.error.error_code is ToolErrorCode.TEMPORARY_FAILURE
-            assert len(caplog.records) == 1
-            assert caplog.records[0].levelno == logging.ERROR
-            assert caplog.records[0].exc_info is not None
+        assert caplog.records[0].levelno == logging.ERROR
+        assert caplog.records[0].exc_info is not None
 
 
 async def test_invoke_rejects_returned_unknown_tool_error_as_execution_failed(

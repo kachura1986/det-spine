@@ -14,17 +14,14 @@ MAX_MESSAGES = 40
 MAX_ESTIMATED_CHARS = 60_000
 RESERVED_OUTPUT_CHARS = 8_000
 
-# Only tool outputs are trimmed in place: they are the main size driver. ``str`` payloads get text truncation
-# (head 2/3 + tail 1/3, keeping first lines like call_id / exit code and the last line with the error / final value);
-# ``dict`` / ``list`` payloads get structural JSON truncation via ``truncate_for_model``. User/assistant text is
-# never split — cutting it silently destroys meaning; whole turns are dropped instead
+# Default per-tool-message character cap during history trimming: only tool outputs are trimmed in place,
+# while user/assistant text is never split (whole turns are dropped instead)
 PER_TOOL_MSG_LIMIT = 4_000
 
 # Approximate char cost of a non-text multimodal part (image, audio, ...)
 MULTIMODAL_PART_WEIGHT = 1_000
 
-# Approximate characters per token for the pre-flight cost heuristic (4.0 ≈ ASCII/English;
-# override lower, e.g. 2.5 for mixed RU/EN + JSON or 2 for Cyrillic/CJK workloads)
+# Default approximate characters per token for pre-flight cost heuristics (see ContextLimits.chars_per_token)
 CHARS_PER_TOKEN = 4.0
 
 # Default cumulative byte ceiling across all binary attachments in initial_messages for a single run
@@ -119,16 +116,11 @@ DEFAULT_CONTEXT_LIMITS: Final = ContextLimits()
 @dataclass(frozen=True)
 class AgentContextWindow:
     """
-    Canonical projection of the context prepared for a single LLM step.
+    Canonical projection of the context prepared for a single LLM call.
 
-    CONTRACT: ``messages`` is the canonical dict projection of ``trimmed_messages`` minus text answers rejected by
-    ``output_validator`` (``_is_rejected_text_response``), built in one pass by ``prepare_model_history``; it is used
-    both for pre-flight minimum input cost estimation (``_estimate_preflight_min_cost``) and to compute
-    ``window_hash`` and ``window_msgs`` in ``Trace.step`` and ``Trace.finalize``, while ``system`` holds the effective
-    system instructions and ``dropped_msgs`` counts how many canonical messages were omitted by history trimming.
-    ``window_msgs`` can differ from ``len(trimmed_messages)`` in either direction: smaller when rejected answers are
-    excluded on a postcondition retry, or larger when a single ``ModelRequest`` with multiple ``ToolReturnPart`` items
-    expands into separate canonical ``role='tool'`` entries.
+    CONTRACT: ``system`` holds the effective system instructions, ``messages`` holds the canonical dict
+    representation of the kept conversation window (used for character-based sizing, cost heuristics, and
+    trace window hashing), and ``dropped_msgs`` counts how many canonical messages were omitted by trimming.
     """
 
     system: str
@@ -140,12 +132,10 @@ class ContextOverflow(Exception):
     """
     System prompt + pinned turn or the current request alone exceed the budget.
 
-    CONTRACT: raised by context-window builders (``prepare_context``, ``trim_model_messages``, and
-    ``prepare_model_history``) when mandatory context cannot fit within the configured limits. Callers MUST catch it
-    so the run finishes cleanly: pre-flight and regular steps terminate with ``TerminationReason.CONTEXT_OVERFLOW``,
-    while ``finalize_after_max_steps`` falls back deterministically (``TerminationReason.BUDGET_STEPS`` with
-    ``message='context_overflow'``). Use ``exc.code`` for traces (machine-readable, PII-free); ``str(exc)`` carries
-    the human-readable detail for logs only.
+    CONTRACT: raised by context-window builders (such as :func:`prepare_context` and runtime history trimmers)
+    when mandatory context cannot fit within the configured :class:`ContextLimits`. Callers MUST catch it to
+    degrade or terminate the run cleanly. Use ``exc.code`` for traces (machine-readable, PII-free); ``str(exc)``
+    carries the human-readable detail for logs only.
 
     Attributes:
         code: Machine-readable, PII-free identifier of the overflow subtype.
@@ -242,16 +232,14 @@ def prepare_context(
         limits: ContextLimits = DEFAULT_CONTEXT_LIMITS,
 ) -> tuple[str, int]:
     """
-    Combine the task system prompt with an optional system suffix/anchor and compute the character budget available
+    Combine the task system prompt with an optional system suffix and compute the character budget available
     for history messages.
 
     The returned ``history_budget_chars`` is already net of ``limits.reserved_output_chars`` and the system part.
 
     Args:
         system_prompt: Task-level system prompt.
-        warning: Optional system-prompt suffix appended to system instructions (e.g. ``FINALIZE_ANCHOR``
-            in the finalizer). Runtime budget warnings go through ``tail_observation`` instead so the
-            effective system prompt — and thus ``system_hash`` / provider prefix caching — stays stable.
+        warning: Optional suffix appended to ``system_prompt`` after a blank line.
         limits: Context window limits controlling ``max_estimated_chars`` and ``reserved_output_chars``.
 
     Returns:

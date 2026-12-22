@@ -15,6 +15,7 @@ from contract._driver import (
     ScriptStep,
     assert_zero_pii,
     extract_pydantic_instructions,
+    extract_user_prompts,
     run_contract_scenario,
 )
 from pydantic_ai.messages import (
@@ -78,14 +79,7 @@ async def test_multi_turn_dialog_preserves_turns_and_system_prompt(
     first_messages = spy.messages[0]
     instructions = extract_pydantic_instructions(first_messages)
     assert any('ANSWERING' in inst for inst in instructions)
-    seen_user_parts = [
-        str(part.content)
-        for msg in first_messages
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, UserPromptPart)
-    ]
-    assert seen_user_parts == ['Capital of France?', 'And Germany?']
+    assert extract_user_prompts(first_messages) == ['Capital of France?', 'And Germany?']
 
 
 async def test_dialog_ending_with_assistant_message_succeeds(
@@ -260,16 +254,9 @@ async def test_multimodal_weight_threshold_and_finalization_system_isolation(
         for part in msg.parts
         if isinstance(part, SystemPromptPart)
     ]
-    user_parts = [
-        str(part.content)
-        for msg in final_messages
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, UserPromptPart)
-    ]
     assert any(system_prompt in inst for inst in instructions)
     assert not system_parts
-    assert all(system_prompt not in text for text in user_parts)
+    assert all(system_prompt not in text for text in extract_user_prompts(final_messages))
 
 
 async def test_system_prompt_and_soft_warning_present_once_on_active_request(
@@ -338,44 +325,25 @@ async def test_system_prompt_and_soft_warning_present_once_on_active_request(
         assert 'WARNING: more than 80%' not in active_instructions[idx]
 
     # Step 1: no soft warning anywhere in parts.
-    assert not any(
-        isinstance(part, UserPromptPart) and 'WARNING: more than 80%' in str(part.content)
-        for msg in spy.messages[0]
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-    )
+    assert not any('WARNING: more than 80%' in text for text in extract_user_prompts(spy.messages[0]))
 
     # Step 2 (after crossing 80% budget): single trailing [observation] UserPromptPart after ToolReturnPart.
     step2_req = active_requests[1]
     assert isinstance(step2_req.parts[0], ToolReturnPart)
     assert isinstance(step2_req.parts[-1], UserPromptPart)
     assert str(step2_req.parts[-1].content).startswith('[observation] WARNING: more than 80%')
-    step2_warning_parts = [
-        part
-        for msg in spy.messages[1]
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, UserPromptPart) and 'WARNING: more than 80%' in str(part.content)
-    ]
+    step2_warning_parts = [text for text in extract_user_prompts(spy.messages[1]) if 'WARNING: more than 80%' in text]
     assert len(step2_warning_parts) == 1
 
     # Step 3: one-shot policy (ephemeral observation is not re-injected or persisted into history).
-    assert not any(
-        isinstance(part, UserPromptPart) and 'WARNING: more than 80%' in str(part.content)
-        for msg in spy.messages[2]
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-    )
+    assert not any('WARNING: more than 80%' in text for text in extract_user_prompts(spy.messages[2]))
 
     # Finalizer: Task.system_prompt + single FINALIZE_ANCHOR in instructions, without soft warning.
     assert active_instructions[3].count(FINALIZE_ANCHOR) == 1
     assert 'WARNING: more than 80%' not in active_instructions[3]
     assert not any(
-        isinstance(part, UserPromptPart)
-        and ('WARNING: more than 80%' in str(part.content) or FINALIZE_ANCHOR in str(part.content))
-        for msg in spy.messages[3]
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
+        'WARNING: more than 80%' in text or FINALIZE_ANCHOR in text
+        for text in extract_user_prompts(spy.messages[3])
     )
 
     step_records = [r for r in records if r['t'] == 'step']
@@ -641,10 +609,6 @@ async def test_finalize_after_max_steps_trims_history_and_includes_anchor_and_po
 
         return FunctionModel(_handler, model_name=model_settings.model_name)
 
-    async def _echo_fn(value: str = 'ok') -> str:
-        return f'TOOL:{value}'
-
-    local_echo = Tool(name='echo', description='Echo value', fn=_echo_fn, args_model=EchoArgs)
     cfg = make_agent_config(
         system_prompt=system_prompt,
         budget={'max_steps': 2, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
@@ -665,7 +629,7 @@ async def test_finalize_after_max_steps_trims_history_and_includes_anchor_and_po
                 {'agent': cfg},
                 model_factory=_model_factory,
                 trace_writer=writer,
-                tools=[local_echo],
+                tools=[echo_tool('TOOL')],
                 max_concurrent_runs=1,
             )
             res = await services['agent'].run(
@@ -691,12 +655,7 @@ async def test_finalize_after_max_steps_trims_history_and_includes_anchor_and_po
     assert FINALIZE_ANCHOR in last_req.instructions
     retry_texts = [str(part.content) for part in last_req.parts if isinstance(part, RetryFeedbackPart)]
     assert any('Postcondition not satisfied: must start with OK:' in text for text in retry_texts)
-    assert not any(
-        isinstance(part, UserPromptPart) and FINALIZE_ANCHOR in str(part.content)
-        for msg in finalize_msgs
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-    )
+    assert not any(FINALIZE_ANCHOR in text for text in extract_user_prompts(finalize_msgs))
 
     assert res.trace_path is not None
     finalize_records = [r for r in read_jsonl(res.trace_path) if r['t'] == 'finalize']

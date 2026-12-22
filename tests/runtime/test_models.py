@@ -4,9 +4,7 @@ from typing import Any
 
 import openai
 import pytest
-from _testing import model_dict
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from _testing import make_budget_limits, make_text_model, model_dict
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles.openai import OpenAIModelProfile
@@ -15,7 +13,6 @@ from pydantic_ai.providers.openai import OpenAIProvider
 import det_spine.runtime.models as runtime_models_mod
 from det_spine import (
     Budget,
-    BudgetLimits,
     ModelSettings,
     create_openai_chat_model,
     create_openai_responses_model,
@@ -25,15 +22,6 @@ from det_spine.runtime.models import (
     infer_provider,
     resolve_configured_max_tokens,
 )
-
-
-def _make_function_model(settings: dict[str, Any] | None = None) -> FunctionModel:
-    def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del messages, info
-        return ModelResponse(parts=[TextPart(content='ok')])
-
-    return FunctionModel(_handler, model_name='fake-fn', settings=settings)  # type: ignore[arg-type]
-
 
 # ---------------------------------------------------------------------------
 # infer_provider: direct models, WrapperModel unwrapping, and cycle safety
@@ -72,7 +60,7 @@ async def test_infer_provider_recognizes_direct_and_wrapped_openai_chat_model() 
 
 def test_infer_provider_returns_none_for_unknown_and_wrapped_unknown_models() -> None:
     """Non-OpenAI models return None both directly and when wrapped in WrapperModel."""
-    fn_model = _make_function_model()
+    fn_model = make_text_model('ok', model_name='fake-fn', repeat_last=True)
 
     assert infer_provider(fn_model) is None
     assert infer_provider(WrapperModel(fn_model)) is None
@@ -81,7 +69,7 @@ def test_infer_provider_returns_none_for_unknown_and_wrapped_unknown_models() ->
 
 def test_infer_provider_terminates_cleanly_on_cyclic_wrapper_models() -> None:
     """Self-referential and mutual WrapperModel cycles terminate without infinite loops and return None."""
-    fn_model = _make_function_model()
+    fn_model = make_text_model('ok', model_name='fake-fn', repeat_last=True)
 
     self_cycle = WrapperModel(fn_model)
     self_cycle.wrapped = self_cycle
@@ -188,7 +176,7 @@ async def test_create_openai_chat_model_maps_settings_profile_and_lazy_export() 
 
 def test_resolve_configured_max_tokens_unwraps_wrappers_and_stays_cycle_safe() -> None:
     """resolve_configured_max_tokens prefers request_settings, unwraps WrapperModel, and terminates on cycles."""
-    base = _make_function_model({'max_tokens': 2048})
+    base = make_text_model('ok', model_name='fake-fn', repeat_last=True, settings={'max_tokens': 2048})
     wrapped = WrapperModel(WrapperModel(base))
 
     assert resolve_configured_max_tokens(wrapped, None) == 2048
@@ -196,7 +184,7 @@ def test_resolve_configured_max_tokens_unwraps_wrappers_and_stays_cycle_safe() -
     assert resolve_configured_max_tokens(wrapped, {'max_tokens': 0}) == 2048  # type: ignore[arg-type]
     assert resolve_configured_max_tokens(wrapped, {'max_tokens': True}) == 2048  # type: ignore[arg-type]
 
-    no_max = _make_function_model({'temperature': 0.2})
+    no_max = make_text_model('ok', model_name='fake-fn', repeat_last=True, settings={'temperature': 0.2})
     cyclic = WrapperModel(no_max)
     cyclic.wrapped = cyclic
     assert resolve_configured_max_tokens(cyclic, None) is None
@@ -204,8 +192,9 @@ def test_resolve_configured_max_tokens_unwraps_wrappers_and_stays_cycle_safe() -
 
 def test_build_effective_model_settings_clamps_max_tokens_and_preserves_other_keys() -> None:
     """build_effective_model_settings clamps max_tokens to remaining_tokens while preserving base settings."""
-    budget = Budget(limits=BudgetLimits(max_steps=3, max_seconds=30.0, max_tokens=1000, max_cost=0.5))
-    model = _make_function_model({'max_tokens': 800, 'temperature': 0.1})
+    budget = Budget(limits=make_budget_limits(max_steps=3, max_tokens=1000))
+    model = make_text_model('ok', model_name='fake-fn', repeat_last=True,
+                            settings={'max_tokens': 800, 'temperature': 0.1})
 
     # (A) remaining_tokens (1000) > configured max_tokens (800) -> keeps 800
     s_under = build_effective_model_settings(
@@ -231,7 +220,7 @@ def test_build_effective_model_settings_clamps_max_tokens_and_preserves_other_ke
     assert s_clamped['temperature'] == 0.1  # type: ignore[typeddict-item]
 
     # (C) External model with no configured max_tokens -> bounds by remaining_tokens (350)
-    unbounded_model = _make_function_model(None)
+    unbounded_model = make_text_model('ok', model_name='fake-fn', repeat_last=True)
     s_unbounded = build_effective_model_settings(
         model=unbounded_model,
         budget=budget,

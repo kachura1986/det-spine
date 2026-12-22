@@ -80,6 +80,7 @@ class ToolRunState:
     tool_call_order: dict[str, tuple[int, int]] = field(default_factory=dict)
     fallback_tool_order: int = 0
     active_tool_calls: dict[int, tuple[int, str, str, float]] = field(default_factory=dict)
+    active_tool_call_seq: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     fp_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
 
@@ -107,7 +108,8 @@ class PydanticRunDeps:
     Per-run state bundle injected via ``deps`` into a shared PydanticAI ``Agent``.
 
     CONTRACT: created fresh inside ``PydanticAgentRunner.run`` / ``run_streaming`` so a single ``Agent``
-    instance built at composition time remains safe for concurrent runs.
+    instance built at composition time remains safe for concurrent runs. Keep ``binary_hash_cache`` strictly
+    per-run (see :func:`~det_spine.runtime.history.messages_to_canonical_history` for strong-reference semantics).
     """
 
     task: Task

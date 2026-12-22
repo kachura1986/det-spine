@@ -5,10 +5,10 @@ import math
 import warnings
 
 import pytest
-from _testing import async_verifier
+from _testing import async_verifier, make_budget_limits
 from pydantic import ValidationError
 
-from det_spine import BudgetLimits, Task
+from det_spine import Task
 from det_spine.domain import (
     PostconditionSpec,
     evaluate_postcondition,
@@ -32,10 +32,6 @@ class _SyncCallableVerifier:
 class _AsyncCallableVerifier:
     async def __call__(self, answer: str) -> tuple[bool, str]:
         return bool(answer), 'ok'
-
-
-def _budget_limits() -> BudgetLimits:
-    return BudgetLimits(max_steps=3, max_seconds=30.0, max_tokens=1000, max_cost=0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -104,59 +100,26 @@ def test_postcondition_spec_rejects_invalid_fn_name_timeout_and_sync_with_timeou
 
 
 # ---------------------------------------------------------------------------
-# validate_postcondition (backward-compatible sync validator)
+# validate_postcondition (backward-compatible sync validator) & validate_postcondition_input
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize(
-    'fn',
-    [
-        _sync_verifier,
-        lambda answer: (True, answer),
-        _SyncCallableVerifier(),
-    ],
-    ids=['function', 'lambda', 'sync_callable_object'],
-)
-def test_validate_postcondition_accepts_sync_callables(fn):
-    """Synchronous functions, lambdas, and callable objects are accepted and returned by identity."""
-    assert validate_postcondition(fn) is fn
+def test_validate_postcondition_backward_compat_sync_only_contract():
+    """Backward-compatible validate_postcondition accepts sync callables by identity and rejects non-callables/async callables with rule name."""
+    for sync_fn in (_sync_verifier, lambda answer: (True, answer), _SyncCallableVerifier()):
+        assert validate_postcondition(sync_fn) is sync_fn
 
+    for bad_fn in (None, 'not-callable', 123, object()):
+        with pytest.raises(TypeError, match='postcondition must be a synchronous callable'):
+            validate_postcondition(bad_fn)
 
-@pytest.mark.parametrize(
-    'bad_fn',
-    [None, 'not-callable', 123, object()],
-    ids=['none', 'str', 'int', 'object'],
-)
-def test_validate_postcondition_rejects_non_callables(bad_fn):
-    """Non-callable values fail fast with TypeError."""
-    with pytest.raises(TypeError, match='postcondition must be a synchronous callable'):
-        validate_postcondition(bad_fn)
+    for async_fn in (async_verifier, _AsyncCallableVerifier()):
+        with pytest.raises(TypeError, match='async callable'):
+            validate_postcondition(async_fn)
 
+    for bad_named in ('not-callable', async_verifier):
+        with pytest.raises(TypeError, match="postcondition 'valid_json'"):
+            validate_postcondition(bad_named, name='valid_json')
 
-@pytest.mark.parametrize(
-    'async_fn',
-    [async_verifier, _AsyncCallableVerifier()],
-    ids=['async_function', 'async_callable_object'],
-)
-def test_validate_postcondition_rejects_async_callables(async_fn):
-    """Coroutine functions and objects with async __call__ fail fast with TypeError."""
-    with pytest.raises(TypeError, match='async callable'):
-        validate_postcondition(async_fn)
-
-
-@pytest.mark.parametrize(
-    'bad_fn',
-    ['not-callable', async_verifier],
-    ids=['non_callable', 'async_callable'],
-)
-def test_validate_postcondition_includes_rule_name_in_error(bad_fn):
-    """When ``name`` is provided, the TypeError message identifies the catalog rule."""
-    with pytest.raises(TypeError, match="postcondition 'valid_json'"):
-        validate_postcondition(bad_fn, name='valid_json')
-
-
-# ---------------------------------------------------------------------------
-# validate_postcondition_input (sync + async + PostconditionSpec)
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
     'verifier',
@@ -262,7 +225,7 @@ def test_resolve_postcondition_name_rejects_invalid_explicit_name(bad_name):
 
 
 # ---------------------------------------------------------------------------
-# evaluate_postcondition
+# evaluate_postcondition & evaluate_postcondition_async
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
@@ -352,10 +315,6 @@ def test_evaluate_postcondition_closes_unexpected_coroutine_without_runtime_warn
         evaluate_postcondition(lambda _a: _DummyAwaitable(), 'candidate')  # type: ignore[arg-type,return-value]
 
 
-# ---------------------------------------------------------------------------
-# evaluate_postcondition_async
-# ---------------------------------------------------------------------------
-
 async def test_evaluate_postcondition_async_supports_sync_async_and_spec_timeout():
     """evaluate_postcondition_async handles sync callables, async callables, and PostconditionSpec with timeout."""
     assert await evaluate_postcondition_async(_sync_verifier, 'hello') == (True, 'ok')
@@ -421,10 +380,11 @@ async def test_evaluate_postcondition_async_closes_unexpected_coroutine_and_reje
 
 def test_task_postcondition_accepts_none_sync_async_and_spec_by_identity():
     """Task accepts None, sync/async callables, and PostconditionSpec preserving exact object identity."""
+    limits = make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0)
     task_default = Task(
         system_prompt='sys',
         initial_messages=[{'role': 'user', 'content': 'hi'}],
-        budget_limits=_budget_limits(),
+        budget_limits=limits,
     )
     assert task_default.postcondition is None
     assert task_default.postcondition_name is None
@@ -434,7 +394,7 @@ def test_task_postcondition_accepts_none_sync_async_and_spec_by_identity():
         initial_messages=[{'role': 'user', 'content': 'hi'}],
         postcondition=_sync_verifier,
         postcondition_name='custom_rule',
-        budget_limits=_budget_limits(),
+        budget_limits=limits,
     )
     assert task_verified.postcondition is _sync_verifier
     assert task_verified.postcondition_name == 'custom_rule'
@@ -444,7 +404,7 @@ def test_task_postcondition_accepts_none_sync_async_and_spec_by_identity():
         system_prompt='sys',
         initial_messages=[{'role': 'user', 'content': 'hi'}],
         postcondition=async_obj,
-        budget_limits=_budget_limits(),
+        budget_limits=limits,
     )
     assert task_async.postcondition is async_obj
 
@@ -453,7 +413,7 @@ def test_task_postcondition_accepts_none_sync_async_and_spec_by_identity():
         system_prompt='sys',
         initial_messages=[{'role': 'user', 'content': 'hi'}],
         postcondition=spec,
-        budget_limits=_budget_limits(),
+        budget_limits=limits,
     )
     assert task_spec_implicit.postcondition is spec
     assert task_spec_implicit.postcondition_name is None
@@ -463,7 +423,7 @@ def test_task_postcondition_accepts_none_sync_async_and_spec_by_identity():
         initial_messages=[{'role': 'user', 'content': 'hi'}],
         postcondition=spec,
         postcondition_name='spec_rule',
-        budget_limits=_budget_limits(),
+        budget_limits=limits,
     )
     assert task_spec_matching.postcondition is spec
     assert task_spec_matching.postcondition_name == 'spec_rule'
@@ -481,7 +441,7 @@ def test_task_postcondition_rejects_invalid_inputs(bad_fn):
             system_prompt='sys',
             initial_messages=[{'role': 'user', 'content': 'hi'}],
             postcondition=bad_fn,  # type: ignore[arg-type]
-            budget_limits=_budget_limits(),
+            budget_limits=make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0),
         )
 
 
@@ -494,7 +454,7 @@ def test_task_rejects_postcondition_spec_name_conflict():
             initial_messages=[{'role': 'user', 'content': 'hi'}],
             postcondition=spec,
             postcondition_name='other_rule',
-            budget_limits=_budget_limits(),
+            budget_limits=make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0),
         )
 
 
@@ -507,7 +467,7 @@ def test_task_rejects_blank_postcondition_name(blank_name: str):
             initial_messages=[{'role': 'user', 'content': 'hi'}],
             postcondition=_sync_verifier,
             postcondition_name=blank_name,
-            budget_limits=_budget_limits(),
+            budget_limits=make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0),
         )
 
 
@@ -519,5 +479,5 @@ def test_task_rejects_postcondition_name_without_postcondition():
             initial_messages=[{'role': 'user', 'content': 'hi'}],
             postcondition=None,
             postcondition_name='orphan_rule',
-            budget_limits=_budget_limits(),
+            budget_limits=make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0),
         )

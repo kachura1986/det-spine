@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _testing import EchoArgs, huge_tool, make_agent_config, user_msg
+from _testing import EchoArgs, huge_tool, make_agent_config, make_tool, user_msg
 from contract._driver import ScriptStep, assert_zero_pii, run_contract_scenario
 from pydantic import BaseModel, ConfigDict
 
@@ -178,11 +178,6 @@ async def test_unknown_tool_recovers_on_next_step(
         configured_tools: tuple[str, ...],
 ) -> None:
     """Calling an unregistered tool (with or without registered tools) redacts its name in step/tool traces and recovers."""
-
-    async def _echo_fn(value: str = 'ok') -> str:
-        return value
-
-    echo_tool = Tool(name='echo', description='Echo value', fn=_echo_fn, args_model=EchoArgs)
     cfg = make_agent_config(
         budget={'max_steps': 4, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
         tools=configured_tools,
@@ -195,7 +190,7 @@ async def test_unknown_tool_recovers_on_next_step(
             ScriptStep(text='Recovered from unknown tool'),
         ],
         config=cfg,
-        tools=[echo_tool] if configured_tools else [],
+        tools=[make_tool('echo')] if configured_tools else [],
     )
 
     assert res.reason is TerminationReason.DONE_UNVERIFIED
@@ -257,11 +252,6 @@ async def test_repeated_unknown_tool_or_validation_error_trips_repeated_action(
         loop_call: dict[str, Any],
 ) -> None:
     """Repeating an unknown tool, invalid schema, or malformed JSON past repeat_limit stops with REPEATED_ACTION on step 3."""
-
-    async def _echo_fn(value: str = 'ok') -> str:
-        return value
-
-    echo_tool = Tool(name='echo', description='Echo value', fn=_echo_fn, args_model=EchoArgs)
     cfg = make_agent_config(
         budget={'max_steps': 6, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
         policy={'empty_limit': 2, 'repeat_limit': 2, 'finalize_on_max_steps': True},
@@ -276,7 +266,7 @@ async def test_repeated_unknown_tool_or_validation_error_trips_repeated_action(
         tmp_path=tmp_path,
         steps=steps,
         config=cfg,
-        tools=[echo_tool],
+        tools=[make_tool('echo')],
     )
 
     assert res.reason is TerminationReason.REPEATED_ACTION
@@ -294,11 +284,6 @@ async def test_malformed_tool_arguments_preserve_billing_and_recover(
         raw_args: str,
 ) -> None:
     """Syntactically broken JSON or non-object tool arguments preserve billing, trace validation error, and recover."""
-
-    async def _echo_fn(value: str = 'ok') -> str:
-        return value
-
-    echo_tool = Tool(name='echo', description='Echo value', fn=_echo_fn, args_model=EchoArgs)
     cfg = make_agent_config(
         model={'tariff': {'input_cost_per_million': 1.0, 'output_cost_per_million': 2.0}},
         budget={'max_steps': 4, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
@@ -320,7 +305,7 @@ async def test_malformed_tool_arguments_preserve_billing_and_recover(
             ),
         ],
         config=cfg,
-        tools=[echo_tool],
+        tools=[make_tool('echo')],
     )
 
     assert res.reason is TerminationReason.DONE_UNVERIFIED
@@ -343,11 +328,6 @@ async def test_malformed_tool_arguments_at_max_steps_trigger_finalization(
         tmp_path: Path,
 ) -> None:
     """A malformed JSON tool call at max_steps=1 sets has_tool_results, traces validation error, and runs finalization."""
-
-    async def _echo_fn(value: str = 'ok') -> str:
-        return value
-
-    echo_tool = Tool(name='echo', description='Echo value', fn=_echo_fn, args_model=EchoArgs)
     cfg = make_agent_config(
         budget={'max_steps': 1, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
         policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
@@ -359,7 +339,7 @@ async def test_malformed_tool_arguments_at_max_steps_trigger_finalization(
         steps=[ScriptStep(tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': '{bad-json'}])],
         finalize_step=ScriptStep(text='Synthesized after malformed args'),
         config=cfg,
-        tools=[echo_tool],
+        tools=[make_tool('echo')],
     )
 
     assert res.reason is TerminationReason.BUDGET_STEPS

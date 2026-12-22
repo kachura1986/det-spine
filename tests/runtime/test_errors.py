@@ -22,7 +22,10 @@ def _make_pydantic_exc(
         message: str = 'pydantic error',
         **attrs: Any,
 ) -> Exception:
-    """Instantiate a PydanticAI exception subclass (or monkeypatched stub if absent in this version)."""
+    """Instantiate an optional PydanticAI exception class, stubbing it when absent in pydantic-ai-slim."""
+    # det_spine.runtime.errors looks up ModelConnectionError / ModelQuotaExceededError / ModelRateLimitError
+    # via getattr(..., None) as forward/backward compatibility hooks; pydantic-ai-slim>=2.73.0 currently
+    # exposes ModelHTTPError / ModelAPIError instead, so absent hooks are monkeypatched here to cover them.
     exc_cls = getattr(pai_errors_mod, attr_name)
     if exc_cls is None:
         exc_cls = type(attr_name.lstrip('_'), (Exception,), {})
@@ -36,7 +39,7 @@ def _make_pydantic_exc(
 
 
 # ---------------------------------------------------------------------------
-# 1. PydanticAI adapter: ModelConnectionError.phase, ModelQuotaExceededError, ModelRateLimitError
+# Optional PydanticAI compatibility hooks: ModelConnectionError, ModelQuotaExceededError, ModelRateLimitError
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
@@ -53,14 +56,14 @@ def _make_pydantic_exc(
 def test_pydantic_model_connection_error_phase_classification(
         monkeypatch: pytest.MonkeyPatch, phase: str | None, expected: bool,
 ) -> None:
-    """ModelConnectionError allows retry only for phase='connect'; read/write/pool/None return False."""
+    """Optional ModelConnectionError hook allows retry only for phase='connect'; read/write/pool/None return False."""
     exc = _make_pydantic_exc(monkeypatch, '_ModelConnectionError', phase=phase)
     assert classify_pydantic_llm_error(exc, provider='openai') is expected
     assert classify_pydantic_llm_error(exc, provider=None) is expected
 
 
 def test_pydantic_model_connection_error_phase_none_defers_to_cause(monkeypatch: pytest.MonkeyPatch) -> None:
-    """ModelConnectionError(phase=None) allows retry only if its causal chain confirms ConnectError/ConnectTimeout."""
+    """Optional ModelConnectionError(phase=None) allows retry only if its causal chain confirms ConnectError/ConnectTimeout."""
     exc = with_cause(
         _make_pydantic_exc(monkeypatch, '_ModelConnectionError', phase=None),
         httpx2.ConnectError('dial failed'),
@@ -69,7 +72,7 @@ def test_pydantic_model_connection_error_phase_none_defers_to_cause(monkeypatch:
 
 
 def test_pydantic_model_quota_and_rate_limit_delegation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """ModelQuotaExceededError is always False; ModelRateLimitError delegates final verdict to provider_rules."""
+    """Optional ModelQuotaExceededError hook is always False; ModelRateLimitError delegates final verdict to provider_rules."""
     quota_exc = _make_pydantic_exc(monkeypatch, '_ModelQuotaExceededError', status_code=429)
     assert classify_pydantic_llm_error(quota_exc, provider='openai') is False
 
@@ -84,11 +87,11 @@ def test_pydantic_model_quota_and_rate_limit_delegation(monkeypatch: pytest.Monk
 
 
 # ---------------------------------------------------------------------------
-# 2. ModelHTTPError delegation smoke checks (full HTTP matrices live in providers/test_errors.py)
+# ModelHTTPError delegation smoke checks (full HTTP matrices live in providers/test_errors.py)
 # ---------------------------------------------------------------------------
 
 def test_pydantic_model_http_error_delegates_to_classify_retry() -> None:
-    """ModelHTTPError delegates status, quota body, and provider_retry_hint checks cleanly to classify_retry."""
+    """ModelHTTPError delegates status, quota body, and optional provider_retry_hint veto checks to classify_retry."""
     assert classify_pydantic_llm_error(
         ModelHTTPError(status_code=429, model_name='gpt-4o-mini', body={'error': {'type': 'rate_limit_error'}}),
         provider='openai',
@@ -110,6 +113,7 @@ def test_pydantic_model_http_error_delegates_to_classify_retry() -> None:
         provider='openai',
     ) is False
 
+    # Synthetic subclass exercising the optional provider_retry_hint=False veto attribute
     class _HintedHTTPError(ModelHTTPError):
         @property
         def provider_retry_hint(self) -> bool:
@@ -120,13 +124,13 @@ def test_pydantic_model_http_error_delegates_to_classify_retry() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Sibling branch veto from PydanticAI read phase
+# Sibling branch veto from optional PydanticAI read phase
 # ---------------------------------------------------------------------------
 
 def test_global_veto_from_pydantic_read_phase_beats_sibling_429_and_connect(
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ModelConnectionError(phase='read') in a sibling branch vetoes 429 and ConnectError."""
+    """Optional ModelConnectionError(phase='read') in a sibling branch vetoes 429 and ConnectError."""
     always_retry = {'openai': lambda _exc, _cat: RetryDecision.RETRY}
     read_phase_exc = _make_pydantic_exc(monkeypatch, '_ModelConnectionError', phase='read')
 

@@ -233,9 +233,14 @@ def domain_refusal_result(
     """
     Log a controlled domain refusal or returned :class:`ToolError` and wrap it as a user-sourced :class:`ToolResult`.
 
-    Logs at ``WARNING`` for ``EXECUTION_FAILED``, at ``temporary_failure_log_level`` (default ``'warning'``) for
-    ``TEMPORARY_FAILURE``, and at ``DEBUG`` otherwise, while forcing ``is_user_message=True`` so ``Trace.tool()``
-    hashes ``message`` (PII-minimized; no raw PII).
+    CONTRACT: forces ``is_user_message=True`` and never logs with ``exc_info`` (unlike uncaught exceptions in
+    :func:`handle_execution_exception`, which log at ``ERROR`` with traceback). Standard logging levels by
+    :class:`ToolErrorCode`:
+    - ``EXECUTION_FAILED``: ``WARNING`` on every call.
+    - ``TEMPORARY_FAILURE``: ``temporary_failure_log_level`` (``'warning'``, ``'info'``, or ``'debug'``;
+      default ``'warning'``, configurable via :class:`~det_spine.config.ToolSettings` / :class:`ToolRegistry`)
+      so flapping upstreams stay visible without ``ERROR`` tracebacks.
+    - ``DOMAIN_REFUSED`` and ``VALIDATION``: ``DEBUG``.
     """
     temp_log_level = _resolve_temporary_failure_log_level(temporary_failure_log_level)
     tool_error = (

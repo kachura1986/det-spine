@@ -287,14 +287,18 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
     """
     Validate candidate final answers against pending retry observations and ``Task.postcondition``.
 
-    CONTRACT: supports synchronous callables, async callables, and :class:`~det_spine.domain.PostconditionSpec`.
-    Async verifiers run under nested ``asyncio.timeout(budget.remaining_seconds())`` and optional
+    CONTRACT: strips reasoning tags via ``strip_reasoning_tags(answer)`` before verification and supports
+    synchronous callables, async callables, and :class:`~det_spine.domain.PostconditionSpec`. Async verifiers
+    run under nested ``asyncio.timeout(budget.remaining_seconds())`` and optional
     ``asyncio.timeout(spec.timeout_seconds)`` scopes to distinguish run wall-clock exhaustion
-    (``_TerminationAbort(TerminationReason.BUDGET_TIME)`` with ``answer=None``), individual rule timeout
-    (``_PostconditionAbort`` preserving the candidate answer), and internal ``TimeoutError`` raised by the
-    verifier itself (``_PostconditionAbort``). Preserves the candidate answer via ``_PostconditionAbort`` on
-    any verifier exception, and via ``_TerminationAbort(TerminationReason.POSTCONDITION_FAILED, answer=...)``
-    when retries exceed ``policy.postcondition_limit``.
+    (``_TerminationAbort(TerminationReason.BUDGET_TIME)`` with ``answer=None``), individual rule timeout, and
+    internal ``TimeoutError`` raised by the verifier itself. Preserves the cleaned candidate answer via
+    ``_PostconditionAbort`` on any verifier exception, invalid return shape, or rule timeout, and via
+    ``_TerminationAbort(TerminationReason.POSTCONDITION_FAILED, answer=...)`` when retries exceed
+    ``policy.postcondition_limit``. When a failed check has no remaining steps (``not budget.can_start_step()``),
+    stores the formatted observation in ``pending_postcondition_observation`` for finalization (when
+    ``not fail_closed_on_budget``, ``finalize_on_max_steps``, and ``has_tool_results`` hold) and raises
+    ``_TerminationAbort(TerminationReason.BUDGET_STEPS)`` instead of ``ModelRetry``.
     """
     deps = ctx.deps
     progress = deps.progress

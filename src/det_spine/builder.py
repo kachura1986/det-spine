@@ -431,20 +431,25 @@ def build_agent_services(
     """
     Build AgentService instances from configurations.
 
-    CONTRACT: requires ``model_factory``, explicit ``trace_writer`` (a live :class:`TraceWriter` or explicit
-    ``None``, which logs a ``WARNING`` with ``error_code='tracing_disabled'``), and exactly one of ``semaphore``
-    or ``max_concurrent_runs`` (validated fail-fast before constructing models or services). Optional per-agent
-    limits may be configured via ``AgentConfig.max_concurrent_runs`` or injected via ``agent_semaphores`` (XOR per
-    agent; distinct from the global ``semaphore``).
+    CONTRACT:
+    - Requires ``model_factory``, explicit ``trace_writer`` (a live :class:`TraceWriter` or explicit ``None``,
+      which logs a ``WARNING`` with ``error_code='tracing_disabled'``), and exactly one of ``semaphore`` or
+      ``max_concurrent_runs`` (validated fail-fast before constructing models or services). Optional per-agent
+      limits may be configured via ``AgentConfig.max_concurrent_runs`` or injected via ``agent_semaphores`` (XOR
+      per agent; distinct from the global ``semaphore``).
+    - Logs a one-shot startup ``WARNING`` per distinct unrecognized explicit ``provider`` (where HTTP 429 retries
+      are disabled; see :class:`~det_spine.config.ModelSettings` and :func:`~det_spine.runtime.models.infer_provider`).
+    - Checks catalog ``name`` uniqueness across all supplied ``tools`` and ``toolsets`` up front (intra-toolset
+      tool name uniqueness is enforced by :class:`Toolset`), while ``isinstance(..., Tool)`` and
+      ``is_async_callable(tool.fn)`` are enforced in :class:`ToolRegistry` only for tools and toolsets actually
+      selected by at least one configured agent.
 
     Args:
         configs: Mapping of agent names to their configurations.
         model_factory: Factory function to create PydanticAI ``Model`` instances for configured agents.
-        provider: Optional explicit provider identifier (e.g. ``'openai'``) for retry classification on
-            custom non-OpenAI ``Model`` implementations; ``WrapperModel`` chains around ``OpenAIResponsesModel``
-            and ``OpenAIChatModel`` are unwrapped automatically (cycle-safe) when ``None``. Per-agent
-            ``ModelSettings.provider`` takes precedence when set, and explicit values are case- and
-            whitespace-sensitive without normalization (see :class:`~det_spine.config.ModelSettings`).
+        provider: Optional explicit provider identifier (e.g. ``'openai'``) for retry classification; when
+            ``None``, inferred via :func:`~det_spine.runtime.models.infer_provider`. Overridden per agent by
+            :class:`~det_spine.config.ModelSettings` (see its docstring for sensitivity and normalization rules).
         trace_writer: Required explicit background writer for trace files. Pass ``None`` explicitly to disable
             tracing (logs a startup ``WARNING``).
         tools: Optional sequence of available native tools. Defaults to base tools.
@@ -472,11 +477,7 @@ def build_agent_services(
         TypeError: If ``trace_writer`` is not a :class:`TraceWriter` or ``None``, ``agent_semaphores`` is not a
             mapping of ``asyncio.Semaphore`` values, any selected tool is not a :class:`Tool` instance or its
             ``fn`` is not an async callable, or any postcondition is neither callable nor a
-            :class:`~det_spine.domain.PostconditionSpec`. The ``isinstance(..., Tool)`` and
-            ``is_async_callable(tool.fn)`` checks run in ``ToolRegistry`` only for tools and toolsets actually
-            selected by at least one configured agent; unselected entries in ``tools`` and unselected
-            ``Toolset`` objects in ``toolsets`` are checked only for catalog ``name`` uniqueness (tool name
-            uniqueness within each ``Toolset`` is enforced by ``Toolset.__post_init__``).
+            :class:`~det_spine.domain.PostconditionSpec`.
     """
     return _build_agent_services(
         configs,

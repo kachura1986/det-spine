@@ -534,7 +534,7 @@ def test_tool_domain_error_validation_and_conversion():
     with pytest.raises(ValueError, match='UNKNOWN_TOOL'):
         ToolDomainError('denied', error_code=ToolErrorCode.UNKNOWN_TOOL)
 
-    for bad_retry_after in (-0.1, float('nan'), float('inf'), float('-inf'), True, False, '5'):
+    for bad_retry_after in (-0.1, float('nan'), float('inf'), float('-inf'), True, False, '5', 10 ** 400):
         with pytest.raises(ValueError, match='retry_after'):
             ToolDomainError('denied', retry_after=bad_retry_after)  # type: ignore[arg-type]
 
@@ -561,7 +561,7 @@ def test_tool_error_validates_fields_in_post_init():
     with pytest.raises(TypeError, match='retryable'):
         ToolError(ToolErrorCode.VALIDATION, 'msg', retryable='no')  # type: ignore[arg-type]
 
-    for bad_retry_after in ('5', True, -1, float('nan'), float('inf'), float('-inf')):
+    for bad_retry_after in ('5', True, -1, float('nan'), float('inf'), float('-inf'), 10 ** 400):
         with pytest.raises(ValueError, match='retry_after'):
             ToolError(
                 ToolErrorCode.TEMPORARY_FAILURE,

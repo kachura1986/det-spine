@@ -60,11 +60,10 @@ def _estimate_preflight_min_cost(
     Estimate an approximate pre-flight input cost for ``context_window`` using character heuristics.
 
     CONTRACT: heuristic approximation covering only input text, multimodal weights, and recorded ``tool_calls``
-    (excludes completion tokens and tool JSON schemas). Divides estimated characters by ``limits.chars_per_token``
-    (default ``4.0``, tuned for ASCII/English) and truncates to an integer token count: underestimates token counts
-    on Cyrillic/CJK text (configure a lower ``ContextLimits.chars_per_token``, e.g. ``2.5`` for mixed prompts or
-    ``2`` for Cyrillic/CJK) and may overestimate on long repetitive ASCII sequences where BPE merges repeated
-    characters into fewer tokens.
+    (excludes completion tokens and tool JSON schemas). Divides estimated characters by
+    :attr:`~det_spine.context.ContextLimits.chars_per_token` and truncates to an integer token count (see
+    :class:`~det_spine.context.ContextLimits` for workload tuning); may overestimate on long repetitive ASCII
+    sequences where BPE merges repeated characters into fewer tokens.
     """
     estimated_chars = len(context_window.system) + sum(
         estimate_message_size(msg, limits=limits)
@@ -101,11 +100,12 @@ def _discarded_model_response(response: ModelResponse) -> ModelResponse:
 
 class InstrumentedModel(WrapperModel):
     """
-    Per-run ``WrapperModel`` enforcing ``det_spine`` budgets, retries, and PII-minimized ``Trace`` records.
+    Per-run ``WrapperModel`` enforcing ``det_spine`` budgets, retries, no-progress guards, and PII-minimized
+    ``Trace`` records.
 
-    CONTRACT: wraps a single run's ``Model`` for the duration of that run; all enforced checks are
-    documented in ``_prepare_step_context``, ``_request_with_retry``, ``_record_usage_and_trace``,
-    ``_handle_no_progress``, and ``_audit_unmanaged_tool_calls``.
+    CONTRACT: wraps a single run's ``Model`` for the duration of that run to perform pre-flight context
+    preparation and budget checks, bounded transient retries, usage accounting and tracing, incomplete/empty
+    and fan-out response guards, and unmanaged tool-call auditing.
     """
 
     def __init__(self, wrapped: Model, deps: PydanticRunDeps) -> None:

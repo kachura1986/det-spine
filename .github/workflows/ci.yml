@@ -43,7 +43,7 @@ jobs:
           enable-cache: true
       - run: uv sync --frozen --group dev
       - run: uv run --frozen pytest
-      - run: uv run --frozen --group dev --group examples pytest tests/contract/test_streaming.py -k fastapi
+      - run: uv run --frozen --group dev --group examples pytest tests/contract/test_streaming_fastapi.py
 
   package-smoke:
     if: github.event_name != 'schedule'

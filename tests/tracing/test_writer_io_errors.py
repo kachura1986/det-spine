@@ -1,8 +1,4 @@
-"""I/O error isolation and recovery tests for TraceWriter.
-
-CONTRACT: det_spine/tracing/writer.py isolates OSError failures on open(), write(), close(), and drop-marker writes
-per run without killing the background worker, and recreates a deleted runs_dir on the next open.
-"""
+"""I/O error isolation and recovery tests for TraceWriter."""
 import logging
 import shutil
 from pathlib import Path

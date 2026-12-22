@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 from _testing import EchoArgs, assert_free_slots, assert_no_resource_warnings, make_agent_config, user_msg
-from contract._driver import assert_zero_pii
+from contract._driver import assert_zero_pii, extract_user_prompts
 from pydantic_ai.exceptions import ModelHTTPError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
@@ -40,13 +40,10 @@ _EXPECTED_ATTEMPTS: dict[str, int] = {
 
 
 def _extract_req_meta(messages: list[ModelMessage]) -> tuple[str, str]:
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            for part in msg.parts:
-                if isinstance(part, UserPromptPart):
-                    match = _REQ_TAG_RE.search(str(part.content))
-                    if match:
-                        return match.group(1), match.group(2)
+    for prompt in extract_user_prompts(messages):
+        match = _REQ_TAG_RE.search(prompt)
+        if match:
+            return match.group(1), match.group(2)
     raise AssertionError('Missing [req:...|profile:...] tag in ModelRequest')
 
 

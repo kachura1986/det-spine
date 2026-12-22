@@ -1,4 +1,4 @@
-"""Contract tests for step-budget finalization, deterministic fallback, overrun handling, AgentResult/history_len contracts, and tariff billing."""
+"""Contract tests for step-budget finalization, deterministic fallback, overrun handling, and tariff billing."""
 import asyncio
 from pathlib import Path
 from typing import Any

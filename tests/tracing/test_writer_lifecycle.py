@@ -1,8 +1,4 @@
-"""Lifecycle tests for TraceWriter: FIFO ordering, flush barriers, shutdown, atexit, no-op degradation, and validation.
-
-CONTRACT: det_spine/tracing/writer.py decouples trace disk I/O behind a bounded FIFO queue — asserts FIFO ordering,
-flush barriers, repeatable/atexit shutdown, no-op degradation after close, and fail-fast argument validation.
-"""
+"""Lifecycle tests for TraceWriter: FIFO ordering, flush barriers, shutdown, atexit, no-op degradation, and validation."""
 import logging
 import threading
 import time
@@ -238,8 +234,8 @@ def test_trace_writer_write_after_close_is_noop(tmp_path):
 
 @pytest.mark.parametrize(
     'bad_size',
-    [0, -1, True, False, float('nan'), float('inf')],
-    ids=['zero', 'neg', 'bool_true', 'bool_false', 'nan', 'inf'],
+    [0, -1, 1.5, True, False, float('nan'), float('inf'), float('-inf')],
+    ids=['zero', 'neg', 'float', 'bool_true', 'bool_false', 'nan', 'inf', 'neg_inf'],
 )
 def test_trace_writer_rejects_non_positive_max_queue_size(tmp_path, bad_size):
     """TraceWriter fails fast on invalid max_queue_size."""
@@ -249,8 +245,8 @@ def test_trace_writer_rejects_non_positive_max_queue_size(tmp_path, bad_size):
 
 @pytest.mark.parametrize(
     'bad_timeout',
-    [0, -0.5, True, False, float('nan'), float('inf')],
-    ids=['zero', 'neg', 'bool_true', 'bool_false', 'nan', 'inf'],
+    [0, -0.5, True, False, float('nan'), float('inf'), float('-inf'), 10 ** 400],
+    ids=['zero', 'neg', 'bool_true', 'bool_false', 'nan', 'inf', 'neg_inf', 'overflow_int'],
 )
 def test_trace_writer_rejects_non_positive_timeouts(trace_writer, bad_timeout):
     """flush(), close(), and Trace.records() fail fast on invalid timeouts."""

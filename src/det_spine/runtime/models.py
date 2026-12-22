@@ -32,11 +32,12 @@ def iter_model_chain(model: Model) -> Iterator[Model]:
 
 def infer_provider(model: Model) -> str | None:
     """
-    Infer the provider identifier for a PydanticAI ``Model``, unwrapping ``WrapperModel`` layers.
+    Infer the provider identifier for a PydanticAI ``Model``, unwrapping ``WrapperModel`` layers cycle-safely.
 
     CONTRACT: recognizes ``OpenAIResponsesModel`` and ``OpenAIChatModel`` (returns ``'openai'``),
     including instances pointed at a third-party gateway via a custom ``base_url``; all other
-    models return ``None``, which disables 429 retries unless ``provider`` is set explicitly.
+    models return ``None``, which disables HTTP 429 retries unless ``provider`` is set explicitly
+    (see :class:`~det_spine.config.ModelSettings`).
     """
     for current in iter_model_chain(model):
         if isinstance(current, (OpenAIResponsesModel, OpenAIChatModel)):
@@ -55,7 +56,6 @@ def resolve_model_settings(model: Model) -> PydanticModelSettings | None:
     """
     for current in iter_model_chain(model):
         if isinstance(current, WrapperModel):
-            # Slot-safe access: WrapperModel.settings delegates recursively without cycle detection
             raw = getattr(current, '_settings', None)
             if isinstance(raw, Mapping):
                 return cast(PydanticModelSettings, raw)
@@ -137,14 +137,15 @@ def create_openai_responses_model(
     """
     Build a PydanticAI ``OpenAIResponsesModel`` from ``det_spine`` :class:`ModelSettings`.
 
-    CONTRACT: validates ``client`` via :func:`~det_spine.providers.validate_openai_client` so per-step deadlines
-    and retry budgets remain controlled by ``det_spine``; enforces ``openai_store=False`` so conversation payloads are
-    not persisted upstream.
+    CONTRACT: when ``client`` is an ``AsyncOpenAI`` instance, validates it via
+    :func:`~det_spine.providers.validate_openai_client` so per-step deadlines and retry budgets remain
+    controlled by ``det_spine``; enforces ``openai_store=False`` so conversation payloads are not persisted
+    upstream.
 
     Args:
         settings: Per-agent model configuration.
-        client: Pre-initialized asynchronous OpenAI-compatible client; must satisfy the
-            ``max_retries`` / timeout requirements described in CONTRACT.
+        client: Pre-initialized asynchronous OpenAI-compatible client; ``AsyncOpenAI`` instances must satisfy
+            :func:`~det_spine.providers.validate_openai_client`.
 
     Returns:
         Configured ``OpenAIResponsesModel`` instance.
@@ -170,8 +171,9 @@ def create_openai_chat_model(
     """
     Build a PydanticAI ``OpenAIChatModel`` (``/v1/chat/completions``) from ``det_spine`` :class:`ModelSettings`.
 
-    CONTRACT: validates ``client`` via :func:`~det_spine.providers.validate_openai_client` so per-step deadlines
-    and retry budgets remain controlled by ``det_spine``. Unlike :func:`create_openai_responses_model`, does NOT inject
+    CONTRACT: when ``client`` is an ``AsyncOpenAI`` instance, validates it via
+    :func:`~det_spine.providers.validate_openai_client` so per-step deadlines and retry budgets remain
+    controlled by ``det_spine``. Unlike :func:`create_openai_responses_model`, does NOT inject
     ``openai_store=False`` because Chat Completions storage defaults to disabled on OpenAI and strict third-party
     OpenAI-compatible gateways (vLLM, Ollama, TGI, Mistral) reject an unknown ``store`` field with HTTP 400.
     Pass ``profile=OpenAIModelProfile(openai_chat_supports_max_completion_tokens=False)`` for gateways that require
@@ -179,8 +181,8 @@ def create_openai_chat_model(
 
     Args:
         settings: Per-agent model configuration.
-        client: Pre-initialized asynchronous OpenAI-compatible client; must satisfy the
-            ``max_retries`` / timeout requirements described in CONTRACT.
+        client: Pre-initialized asynchronous OpenAI-compatible client; ``AsyncOpenAI`` instances must satisfy
+            :func:`~det_spine.providers.validate_openai_client`.
         profile: Optional PydanticAI model profile spec (e.g. ``OpenAIModelProfile``) forwarded to
             ``OpenAIChatModel`` to control gateway compatibility flags.
 

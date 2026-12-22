@@ -4,7 +4,14 @@ from .reason import Finalization, TerminationReason
 
 
 class AgentResult(BaseModel):
-    """Stable result of a completed agent run."""
+    """
+    Stable result of a completed agent run.
+
+    CONTRACT: cross-field invariants enforced at construction:
+    - ``verified`` is ``True`` if and only if ``reason is TerminationReason.DONE``.
+    - ``finalization is Finalization.LLM`` requires ``answer`` to be a non-empty, non-whitespace string
+      (``Finalization.NONE`` and ``Finalization.FALLBACK`` do not constrain ``answer``).
+    """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
 
@@ -20,10 +27,7 @@ class AgentResult(BaseModel):
     reason: TerminationReason
     verified: bool = Field(
         default=False,
-        description=(
-            "Whether the final answer passed the configured postcondition. "
-            "Invariant: ``verified`` is True if and only if ``reason == TerminationReason.DONE``."
-        ),
+        description="Whether the final answer passed the configured postcondition.",
     )
     answer: str | None = Field(
         default=None,
@@ -31,9 +35,8 @@ class AgentResult(BaseModel):
             "Final answer; ``None`` when no answer was produced. A budget limit does not necessarily leave this "
             "``None`` — it may still be populated via finalization/fallback on ``BUDGET_STEPS`` or when the last "
             "completed answer itself breached a budget (unless ``AgentPolicy.fail_closed_on_budget=True``). "
-            "WARNING: with a postcondition configured, a non-empty answer is verified only when "
-            "``verified is True`` (``reason == TerminationReason.DONE``); for ``BUDGET_*``, "
-            "``POSTCONDITION_FAILED``, and ``POSTCONDITION_ERROR`` the answer is unverified or rejected."
+            "WARNING: with a postcondition configured, a non-empty answer is verified only when ``verified is True``; "
+            "for ``BUDGET_*``, ``POSTCONDITION_FAILED``, and ``POSTCONDITION_ERROR`` the answer is unverified or rejected."
         ),
     )
 
@@ -64,16 +67,11 @@ class AgentResult(BaseModel):
     )
     finalization: Finalization = Field(
         default=Finalization.NONE,
-        description=(
-            "How the final answer was produced. LLM — synthesized by the model in the finalizer; "
-            "FALLBACK — deterministic fallback from the last tool result or error; "
-            "NONE — no finalization answer was produced (not attempted or fallback had no tool messages)."
-        ),
+        description="How the final answer was produced (see :class:`Finalization`).",
     )
 
     @model_validator(mode='after')
     def _check_verified_consistency(self) -> 'AgentResult':
-        """CONTRACT: ``verified`` must be True iff ``reason is TerminationReason.DONE``."""
         expected = self.reason is TerminationReason.DONE
         if self.verified is not expected:
             raise ValueError(
@@ -85,11 +83,6 @@ class AgentResult(BaseModel):
 
     @model_validator(mode='after')
     def _check_finalization_consistency(self) -> "AgentResult":
-        """
-        CONTRACT: ``Finalization.LLM`` is set exclusively by ``finalize_after_max_steps`` after a non-empty
-        ``reply.text`` is accepted; ``Finalization.NONE`` and ``Finalization.FALLBACK`` intentionally
-        do not constrain ``answer``.
-        """
         if self.finalization is Finalization.LLM and (self.answer is None or not self.answer.strip()):
             raise ValueError("Answer must be a non-empty string when finalization=LLM")
 

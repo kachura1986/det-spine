@@ -7,18 +7,16 @@ from unittest.mock import patch
 import httpx2
 import openai
 import pytest
+from _testing import make_budget_limits, make_text_model
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
 from pydantic_ai.exceptions import ModelHTTPError
-from pydantic_ai.messages import ModelResponse, TextPart
-from pydantic_ai.models.function import FunctionModel
 
 from det_spine import (
     DEFAULT_RETRY_SETTINGS,
     MIN_EXPECTED_TOKENS,
     Budget,
-    BudgetLimits,
     RetrySettings,
     TerminationReason,
 )
@@ -32,16 +30,10 @@ from det_spine.runtime.retry import (
 )
 
 
-def _dummy_model() -> FunctionModel:
-    return FunctionModel(
-        lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]),
-        model_name='dummy',
-    )
-
-
 def _make_budget(*, max_steps: int = 5, max_seconds: float = 100.0, max_tokens: int = 10_000) -> Budget:
     return Budget(
-        limits=BudgetLimits(max_steps=max_steps, max_seconds=max_seconds, max_tokens=max_tokens, max_cost=1.0))
+        limits=make_budget_limits(max_steps=max_steps, max_seconds=max_seconds, max_tokens=max_tokens, max_cost=1.0)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -204,7 +196,7 @@ async def test_execute_with_retry_max_retries_zero_disables_retry(transient_exc:
 
     outcome = await execute_with_retry(
         _op,
-        model=_dummy_model(),
+        model=make_text_model('ok', model_name='dummy', repeat_last=True),
         base_settings=None,
         budget=_make_budget(),
         retry_settings=RetrySettings(max_retries=0, backoff_seconds=0.0, min_timeout_seconds=0.01),
@@ -242,7 +234,7 @@ async def test_execute_with_retry_max_retries_two_recovers_on_third_and_stops_af
 
     ok_outcome = await execute_with_retry(
         _op_recover,
-        model=_dummy_model(),
+        model=make_text_model('ok', model_name='dummy', repeat_last=True),
         base_settings=None,
         budget=_make_budget(),
         retry_settings=retry_cfg,
@@ -272,7 +264,7 @@ async def test_execute_with_retry_max_retries_two_recovers_on_third_and_stops_af
 
     fail_outcome = await execute_with_retry(
         _op_always_429,
-        model=_dummy_model(),
+        model=make_text_model('ok', model_name='dummy', repeat_last=True),
         base_settings=None,
         budget=_make_budget(),
         retry_settings=retry_cfg,
@@ -306,7 +298,7 @@ async def test_execute_with_retry_budget_exhausted_before_attempt_and_during_bac
 
     outcome_zero = await execute_with_retry(
         _never_called,
-        model=_dummy_model(),
+        model=make_text_model('ok', model_name='dummy', repeat_last=True),
         base_settings=None,
         budget=budget_zero,
         retry_settings=RetrySettings(max_retries=1, backoff_seconds=0.01, min_timeout_seconds=0.01),
@@ -340,7 +332,7 @@ async def test_execute_with_retry_budget_exhausted_before_attempt_and_during_bac
 
     outcome_sleep = await execute_with_retry(
         _fail_once,
-        model=_dummy_model(),
+        model=make_text_model('ok', model_name='dummy', repeat_last=True),
         base_settings=None,
         budget=_make_budget(),
         retry_settings=RetrySettings(max_retries=1, backoff_seconds=0.01, min_timeout_seconds=0.01),
@@ -367,7 +359,7 @@ async def test_execute_with_retry_returns_budget_time_when_budget_expires_during
 
     outcome = await execute_with_retry(
         _expire_and_raise,
-        model=_dummy_model(),
+        model=make_text_model('ok', model_name='dummy', repeat_last=True),
         base_settings=None,
         budget=_make_budget(),
         retry_settings=RetrySettings(max_retries=1, backoff_seconds=0.0, min_timeout_seconds=0.01),
@@ -406,7 +398,7 @@ async def test_execute_with_retry_returns_llm_timeout_without_retry_when_budget_
 
     outcome = await execute_with_retry(
         _op,
-        model=_dummy_model(),
+        model=make_text_model('ok', model_name='dummy', repeat_last=True),
         base_settings=None,
         budget=_make_budget(),
         retry_settings=RetrySettings(max_retries=2, backoff_seconds=0.0, min_timeout_seconds=0.01),
@@ -439,7 +431,7 @@ async def test_execute_with_retry_can_retry_extra_false_blocks_retry() -> None:
 
     outcome = await execute_with_retry(
         _op,
-        model=_dummy_model(),
+        model=make_text_model('ok', model_name='dummy', repeat_last=True),
         base_settings=None,
         budget=_make_budget(),
         retry_settings=RetrySettings(max_retries=2, backoff_seconds=0.0, min_timeout_seconds=0.01),
@@ -468,7 +460,7 @@ async def test_execute_with_retry_propagates_runner_abort_without_retrying() -> 
     with pytest.raises(_TerminationAbort) as exc_info:
         await execute_with_retry(
             _abort_op,
-            model=_dummy_model(),
+            model=make_text_model('ok', model_name='dummy', repeat_last=True),
             base_settings=None,
             budget=_make_budget(),
             retry_settings=RetrySettings(max_retries=2, backoff_seconds=0.0, min_timeout_seconds=0.01),
@@ -576,7 +568,7 @@ def test_property_execute_with_retry_attempt_bounds_and_error_classification(
         max_seconds = 30.0
         clock = {'elapsed': max_seconds - initial_remaining}
         budget = Budget(
-            limits=BudgetLimits(
+            limits=make_budget_limits(
                 max_steps=max_steps,
                 max_seconds=max_seconds,
                 max_tokens=1_500,
@@ -623,7 +615,7 @@ def test_property_execute_with_retry_attempt_bounds_and_error_classification(
         ):
             outcome = await execute_with_retry(
                 _op,
-                model=_dummy_model(),
+                model=make_text_model('ok', model_name='dummy', repeat_last=True),
                 base_settings=None,
                 budget=budget,
                 retry_settings=retry_cfg,

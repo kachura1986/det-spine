@@ -13,11 +13,18 @@ from pydantic import BaseModel, ConfigDict
 
 from det_spine import (
     AgentConfig,
+    AgentEvent,
+    AgentPolicy,
     AgentResult,
+    Budget,
+    BudgetLimits,
+    EventSink,
     Finalization,
+    PostconditionInput,
     Task,
     TerminationReason,
     Tool,
+    ToolSearchEntry,
     ToolSelectContext,
     Trace,
 )
@@ -25,7 +32,10 @@ from det_spine import (
 if TYPE_CHECKING:
     import httpx2
     import openai
+    from pydantic_ai.messages import BinaryContent, ModelRequest, ModelResponse
     from pydantic_ai.models.function import FunctionModel
+
+    from det_spine.runtime.deps import LLMRunConfig, PydanticRunDeps, StepProgressState, ToolRunState
 
 OMIT: Any = object()
 _UNSET: Any = object()
@@ -45,7 +55,7 @@ async def failing_fn(**kwargs):
 
 
 async def async_verifier(_answer: str) -> tuple[bool, str]:
-    """Async callable used to verify fail-fast rejection of async postconditions."""
+    """Async postcondition callable returning ``(True, 'ok')``."""
     return True, "ok"
 
 
@@ -80,6 +90,48 @@ class FakeRunner:
             if res is not None:
                 return res
         return fake_result()
+
+
+class RecordingEventSink:
+    """In-memory EventSink collecting emitted AgentEvent instances in order."""
+
+    def __init__(self) -> None:
+        self.events: list[AgentEvent] = []
+
+    async def on_event(self, event: AgentEvent) -> None:
+        self.events.append(event)
+
+
+class FailingEventSink:
+    """EventSink stub that counts calls and raises RuntimeError on every event."""
+
+    def __init__(self, message: str = 'sink exploded') -> None:
+        self.calls = 0
+        self._message = message
+
+    async def on_event(self, event: AgentEvent) -> None:
+        del event
+        self.calls += 1
+        raise RuntimeError(self._message)
+
+
+class SyncEventSink:
+    """Invalid synchronous EventSink stub for fail-fast validation tests."""
+
+    def on_event(self, event: AgentEvent) -> None:
+        del event
+
+
+class SyncReturningCoroEventSink:
+    """Invalid synchronous EventSink returning a coroutine for fail-fast validation tests."""
+
+    @staticmethod
+    async def _noop() -> None:
+        return None
+
+    def on_event(self, event: AgentEvent):
+        del event
+        return self._noop()
 
 
 class _FakeAPIStatusError(Exception):
@@ -117,7 +169,12 @@ async def mock_openai_client(
         await client.close()
 
 
-def make_text_model(*texts: str, model_name: str = 'fake') -> 'FunctionModel':
+def make_text_model(
+        *texts: str,
+        model_name: str = 'fake',
+        repeat_last: bool = False,
+        settings: Any = None,
+) -> 'FunctionModel':
     """Build a FunctionModel returning canned text responses in order."""
     from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
     from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -127,12 +184,136 @@ def make_text_model(*texts: str, model_name: str = 'fake') -> 'FunctionModel':
 
     def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         del messages, info
+        content = queue[0] if (repeat_last and len(queue) == 1) else queue.pop(0)
         return ModelResponse(
-            parts=[TextPart(content=queue.pop(0))],
+            parts=[TextPart(content=content)],
             usage=RequestUsage(input_tokens=10, output_tokens=5),
         )
 
-    return FunctionModel(_handler, model_name=model_name)
+    return FunctionModel(_handler, model_name=model_name, settings=settings)
+
+
+def user_req(text: str) -> 'ModelRequest':
+    """Build a ``ModelRequest`` carrying a single text ``UserPromptPart``."""
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    return ModelRequest(parts=[UserPromptPart(content=text)])
+
+
+def assistant_resp(text: str) -> 'ModelResponse':
+    """Build a ``ModelResponse`` carrying a single ``TextPart``."""
+    from pydantic_ai.messages import ModelResponse, TextPart
+
+    return ModelResponse(parts=[TextPart(content=text)])
+
+
+def make_mutable_binary_content(
+        data: bytearray | memoryview,
+        *,
+        media_type: str = 'image/png',
+        vendor_metadata: dict[str, Any] | None = None,
+) -> 'BinaryContent':
+    """Build a ``BinaryContent`` holding a live ``bytearray`` or ``memoryview`` buffer post-init."""
+    from pydantic_ai.messages import BinaryContent
+
+    item = BinaryContent(data=b'placeholder', media_type=media_type, vendor_metadata=vendor_metadata)
+    object.__setattr__(item, 'data', data)
+    return item
+
+
+def make_budget_limits(
+        *,
+        max_steps: int = 5,
+        max_seconds: float = 30.0,
+        max_tokens: int = 10_000,
+        max_cost: float = 0.5,
+) -> BudgetLimits:
+    """Build a ``BudgetLimits`` instance with sensible test defaults."""
+    return BudgetLimits(
+        max_steps=max_steps,
+        max_seconds=max_seconds,
+        max_tokens=max_tokens,
+        max_cost=max_cost,
+    )
+
+
+def make_task(
+        *,
+        system_prompt: str = 'You are a test agent.',
+        initial_messages: list[dict[str, Any]] | None = None,
+        postcondition: PostconditionInput | None = None,
+        postcondition_name: str | None = None,
+        budget_limits: BudgetLimits | None = None,
+        metadata: dict[str, Any] | None = None,
+) -> Task:
+    """Build a ``Task`` with sensible test defaults."""
+    return Task(
+        system_prompt=system_prompt,
+        initial_messages=initial_messages if initial_messages is not None else [{'role': 'user', 'content': 'hi'}],
+        postcondition=postcondition,
+        postcondition_name=postcondition_name,
+        budget_limits=budget_limits if budget_limits is not None else make_budget_limits(),
+        metadata=metadata if metadata is not None else {},
+    )
+
+
+def make_run_deps(
+        *,
+        task: Task | None = None,
+        trace: Trace | None = None,
+        budget: Budget | None = None,
+        policy: AgentPolicy | None = None,
+        llm: 'LLMRunConfig | None' = None,
+        progress: 'StepProgressState | None' = None,
+        tools: 'ToolRunState | None' = None,
+        activatable_tools: frozenset[str] = frozenset(),
+        event_sink: EventSink | None = None,
+        max_steps: int = 5,
+        max_seconds: float = 30.0,
+        max_tokens: int = 10_000,
+        max_cost: float = 0.5,
+        steps: int = 0,
+        empty_limit: int = 2,
+        repeat_limit: int = 3,
+        max_concurrent_tools: int = 4,
+) -> tuple['PydanticRunDeps', Trace]:
+    """Build a ``(PydanticRunDeps, Trace)`` pair for isolated runtime unit tests."""
+    from det_spine.runtime.deps import PydanticRunDeps
+
+    limits = (
+        task.budget_limits
+        if task is not None
+        else make_budget_limits(
+            max_steps=max_steps,
+            max_seconds=max_seconds,
+            max_tokens=max_tokens,
+            max_cost=max_cost,
+        )
+    )
+    resolved_task = task if task is not None else make_task(budget_limits=limits)
+    resolved_trace = trace if trace is not None else Trace(None)
+    resolved_budget = budget if budget is not None else Budget(limits=limits, steps=steps)
+    resolved_policy = (
+        policy
+        if policy is not None
+        else AgentPolicy(
+            empty_limit=empty_limit,
+            repeat_limit=repeat_limit,
+            max_concurrent_tools=max_concurrent_tools,
+        )
+    )
+    deps = PydanticRunDeps.create(
+        task=resolved_task,
+        trace=resolved_trace,
+        budget=resolved_budget,
+        policy=resolved_policy,
+        llm=llm,
+        progress=progress,
+        tools=tools,
+        activatable_tools=activatable_tools,
+        event_sink=event_sink,
+    )
+    return deps, resolved_trace
 
 
 def with_cause(exc: Exception, cause: BaseException) -> Exception:
@@ -176,6 +357,36 @@ def make_tool(name: str = 'echo', **kwargs: Any) -> Tool:
     }
     defaults.update(kwargs)
     return Tool(name=name, **defaults)
+
+
+def sample_search_entries() -> list[ToolSearchEntry]:
+    """Build a 4-tool enterprise catalog for tool-search and dynamic-toolset tests."""
+    return [
+        ToolSearchEntry(
+            tool=make_tool('crm_get_customer', description='Fetch customer details.', concurrency_safe=True),
+            tags=('crm', 'customer'),
+            aliases=('client', 'customer'),
+        ),
+        ToolSearchEntry(
+            tool=make_tool('billing_list_invoices', description='List customer invoices.', concurrency_safe=True),
+            tags=('billing', 'invoices'),
+            aliases=('bill', 'statement', 'invoice'),
+        ),
+        ToolSearchEntry(
+            tool=make_tool(
+                'logistics_get_shipment',
+                description='Fetch warehouse shipment status.',
+                concurrency_safe=True,
+            ),
+            tags=('logistics', 'shipping'),
+            aliases=('consignment', 'delivery', 'shipment'),
+        ),
+        ToolSearchEntry(
+            tool=make_tool('inventory_check_stock', description='Check warehouse stock.', concurrency_safe=True),
+            tags=('inventory', 'warehouse'),
+            aliases=('warehouse', 'availability', 'stock'),
+        ),
+    ]
 
 
 def echo_tool(prefix: str = 'PAYLOAD') -> Tool:

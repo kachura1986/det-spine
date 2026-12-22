@@ -4,6 +4,7 @@ import hashlib
 from typing import Any
 
 import pytest
+from _testing import assistant_resp, make_mutable_binary_content, user_req
 from pydantic_ai.messages import (
     BinaryContent,
     ImageUrl,
@@ -29,18 +30,6 @@ from det_spine.runtime.history import (
 from det_spine.runtime.history.adaptation import _adapt_user_content_item
 
 SYSTEM = 'You are a helpful agent.'
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _user_req(text: str, *, metadata: dict[str, Any] | None = None) -> ModelRequest:
-    return ModelRequest(parts=[UserPromptPart(content=text)], metadata=metadata)
-
-
-def _assistant_resp(text: str) -> ModelResponse:
-    return ModelResponse(parts=[TextPart(content=text)])
 
 
 # ---------------------------------------------------------------------------
@@ -100,12 +89,12 @@ def test_ensure_system_instructions_checks_latest_request_not_index_zero() -> No
 def test_output_validation_retry_excludes_only_immediately_preceding_rejected_response() -> None:
     """Output-validation RetryFeedbackPart drops only the directly preceding rejected draft, keeping prior assistant turns."""
     history: list[ModelMessage] = [
-        _user_req('q0'),
-        _assistant_resp('a0'),
-        _user_req('q1'),
-        _assistant_resp('a1'),
-        _user_req('q2'),
-        _assistant_resp('rejected draft 1'),
+        user_req('q0'),
+        assistant_resp('a0'),
+        user_req('q1'),
+        assistant_resp('a1'),
+        user_req('q2'),
+        assistant_resp('rejected draft 1'),
         ModelRequest(
             parts=[
                 RetryFeedbackPart(
@@ -114,7 +103,7 @@ def test_output_validation_retry_excludes_only_immediately_preceding_rejected_re
                 )
             ]
         ),
-        _assistant_resp('rejected draft 2'),
+        assistant_resp('rejected draft 2'),
         ModelRequest(
             parts=[
                 RetryFeedbackPart(
@@ -123,7 +112,7 @@ def test_output_validation_retry_excludes_only_immediately_preceding_rejected_re
                 )
             ]
         ),
-        _assistant_resp('{"status": "ok"}'),
+        assistant_resp('{"status": "ok"}'),
     ]
 
     canonical = messages_to_canonical_history(history)
@@ -252,8 +241,7 @@ def test_canonical_history_uses_memoryview_nbytes_for_binary_content() -> None:
     assert len(mv) == 3
     assert mv.nbytes == 3 * int_arr.itemsize
 
-    mv_item = BinaryContent(data=b'x', media_type='application/octet-stream')
-    object.__setattr__(mv_item, 'data', mv)
+    mv_item = make_mutable_binary_content(mv, media_type='application/octet-stream')
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content=[mv_item])]),
     ]

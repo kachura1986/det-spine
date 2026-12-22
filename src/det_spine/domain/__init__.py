@@ -1,3 +1,21 @@
+"""Domain models, contracts, and integration helpers for ``det_spine``.
+
+Serves as the extended domain facade for custom :class:`~det_spine.runner.AgentRunner` implementations,
+validators, adapters, and ``det_spine.runtime``. Standard application-facing domain types and policies are
+also re-exported from the root :mod:`det_spine` package.
+
+Facade boundary with :mod:`det_spine`:
+- Exported only from ``det_spine.domain`` (intentionally omitted from the root ``det_spine`` facade):
+  ``validate_initial_messages``, ``emit_agent_event``, ``resolve_postcondition_name``,
+  ``validate_event_sink``, ``unpack_postcondition``, ``stage_initial_messages``,
+  ``StagedMessagesSnapshot``, ``parse_user_content_mapping``, ``LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``,
+  the low-level synchronous postcondition evaluator ``evaluate_postcondition``, and the sync-only
+  postcondition validator ``validate_postcondition``.
+- Conversely, ``UNSET``, ``Unset``, ``MessageContent``, and ``MultimodalContentItem`` live in
+  ``det_spine.domain.types`` and are re-exported from the root :mod:`det_spine` package rather than
+  ``det_spine.domain``.
+"""
+
 from .budget import MIN_EXPECTED_TOKENS, Budget, BudgetLimits, TariffRates
 from .events import (
     AgentEvent,

@@ -18,14 +18,15 @@ from .domain import (
     FinishedEvent,
     PostconditionInput,
     RunStartedEvent,
+    StagedMessagesSnapshot,
     Task,
     emit_agent_event,
     resolve_postcondition_name,
     snapshot_initial_messages_async,
+    stage_initial_messages,
     validate_event_sink,
     validate_postcondition_input,
 )
-from .domain.task import StagedMessagesSnapshot, stage_initial_messages
 from .domain.types import UNSET, MessageContent, Unset
 from .runner import AgentRunner, StreamingAgentRunner
 from .tracing import Trace, TraceWriter
@@ -104,7 +105,7 @@ class _StreamState:
     """Shared outcome holder letting the background producer avoid strong references to ``AgentEventStream``."""
 
     result: AgentResult | None = None
-    error: Exception | None = None
+    error: BaseException | None = None
 
 
 async def _run_stream_producer(
@@ -121,7 +122,9 @@ async def _run_stream_producer(
             prepared,
             event_sink=sink,
         )
-    except Exception as exc:  # noqa: BLE001
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:  # noqa: BLE001
         state.error = exc
     finally:
         if not sink.closed:
@@ -631,11 +634,11 @@ class AgentService:
         """
         Shared resource-management execution core for :meth:`run` and :class:`AgentEventStream`.
 
-        CONTRACT: completes any deferred worker-thread buffer freezing before slot acquisition, acquires
-        concurrency slots, creates ``Trace``, binds ``run_id`` strictly inside the executing task's
-        ``ContextVar`` scope, opens ``with trace:``, and delegates to ``run_streaming()`` for
-        :class:`StreamingAgentRunner` implementations (or ``run()`` with service-level lifecycle events
-        for plain :class:`AgentRunner` implementations).
+        CONTRACT: completes any deferred buffer freezing from :func:`~det_spine.domain.stage_initial_messages`
+        before slot acquisition, acquires concurrency slots, creates ``Trace``, binds ``run_id`` strictly inside
+        the executing task's ``ContextVar`` scope, opens ``with trace:``, and delegates to ``run_streaming()`` for
+        :class:`StreamingAgentRunner` implementations (or ``run()`` with service-level lifecycle events for plain
+        :class:`AgentRunner` implementations).
         """
         if prepared.history is not None:
             history = prepared.history
@@ -714,16 +717,13 @@ class AgentService:
         Execute the configured runner for the conversation history.
 
         CONTRACT:
-        - Validates ``event_sink``, ``messages`` (including multimodal ``content`` and optional
-          ``max_attachment_bytes``), ``postcondition``, ``postcondition_name``, and ``metadata``;
-          deep-snapshots ``messages`` (including nested multimodal mappings, lists, ``vendor_metadata``,
-          and mutable binary buffers via :func:`~det_spine.domain.snapshot_initial_messages_async`,
-          offloading all mutable buffer copies to a worker thread once their cumulative size reaches
-          ``LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``) and shallow-snapshots ``metadata``
-          before acquiring concurrency slots, so a queue wait never wastes a slot and caller mutation
-          while queued cannot affect the run. Callers must not mutate source ``bytearray`` /
-          ``memoryview`` buffers concurrently while snapshotting is in progress. ``metadata`` is never
-          serialized into JSONL ``Trace`` files.
+        - Validates ``event_sink``, ``messages`` (including multimodal ``content`` and effective
+          ``max_attachment_bytes``), ``postcondition``, ``postcondition_name``, and ``metadata``,
+          deep-snapshots ``messages`` asynchronously via
+          :func:`~det_spine.domain.snapshot_initial_messages_async` (see its docstring for offloading
+          thresholds, GIL caveats, and buffer-ownership rules), and shallow-snapshots ``metadata`` before
+          acquiring concurrency slots, so a queue wait never wastes a slot and caller mutation while queued
+          cannot affect the run. ``metadata`` is never serialized into JSONL ``Trace`` files.
         - When ``event_sink`` is provided, pushes lifecycle :data:`~det_spine.domain.AgentEvent`
           notifications via ``runner.run_streaming()`` if ``runner`` implements
           :class:`~det_spine.runner.StreamingAgentRunner`, or emits service-level ``RunStartedEvent`` /
@@ -759,9 +759,11 @@ class AgentService:
             Stable result of the agent run.
 
         Raises:
-            ValueError: If ``messages`` is empty, fails validation or exceeds ``max_attachment_bytes`` per ``Task`` /
-                :func:`~det_spine.domain.validate_initial_messages`, or ``postcondition_name`` is blank,
-                passed without an explicit ``postcondition`` override, or conflicts with ``PostconditionSpec.name``.
+            ValueError: If ``messages`` is empty, fails structural validation per
+                :func:`~det_spine.domain.validate_initial_messages` or exceeds ``max_attachment_bytes`` (enforced via
+                :func:`~det_spine.domain.snapshot_initial_messages_async` using the effective service/runner cap), or
+                ``postcondition_name`` is blank, passed without an explicit ``postcondition`` override, or conflicts
+                with ``PostconditionSpec.name``.
             TypeError: If ``postcondition`` is provided (not ``UNSET``/``None``) and is neither callable nor a
                 :class:`~det_spine.domain.PostconditionSpec`, ``metadata`` is provided and is not a ``Mapping``,
                 or ``event_sink`` does not expose an async callable ``on_event`` method.
@@ -790,14 +792,12 @@ class AgentService:
         Create a bounded async lifecycle event stream for a single agent run.
 
         CONTRACT:
-        - Synchronously validates ``max_queue_size``, ``messages`` (including ``max_attachment_bytes``),
-          ``postcondition``, ``postcondition_name``, and ``metadata``, deep-snapshots all non-binary message
-          structures, and shallow-copies ``dict(metadata)`` before returning :class:`AgentEventStream`.
-          When the cumulative size of all mutable ``bytearray`` / ``memoryview`` buffers in ``messages`` is
-          below ``LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``, all mutable buffers are frozen synchronously too;
-          once the cumulative size reaches ``LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``, ``asyncio.to_thread()``
-          materialization of all mutable buffers is deferred until stream iteration starts (callers must not
-          concurrently mutate those source buffers until iteration begins and snapshotting finishes).
+        - Synchronously validates ``max_queue_size``, ``messages`` (including effective ``max_attachment_bytes``),
+          ``postcondition``, ``postcondition_name``, and ``metadata``, stages ``messages`` via
+          :func:`~det_spine.domain.stage_initial_messages` (completing any deferred buffer freezing when stream
+          iteration starts, before slot acquisition; see :func:`~det_spine.domain.stage_initial_messages` for
+          offloading thresholds and buffer-ownership rules), and shallow-copies ``dict(metadata)`` before
+          returning :class:`AgentEventStream`.
         - Shares :meth:`_execute_prepared_run` with :meth:`run` inside a dedicated background ``asyncio.Task``,
           binding ``run_id`` strictly in that task's ``ContextVar`` scope. Always consume with
           ``async with service.stream(...) as stream:`` or ``contextlib.aclosing(...)`` so early exit cancels

@@ -1,3 +1,18 @@
+"""Public top-level facade for ``det_spine``.
+
+Exposes the primary application-facing API: composition helpers, YAML/Pydantic configuration,
+:class:`AgentService`, :class:`AgentEventStream`, :class:`Task`, :class:`AgentResult`, runner protocols,
+tools/toolsets, tracing, and lazy re-exports from ``det_spine.runtime`` via ``__getattr__``
+(``PydanticAgentRunner``, ``build_pydantic_runner``, ``create_openai_chat_model``,
+``create_openai_responses_model``).
+
+Facade boundary with :mod:`det_spine.domain`:
+- Lower-level domain and integration helpers are exported only from :mod:`det_spine.domain` rather than the
+  root facade; see :mod:`det_spine.domain` for the authoritative list.
+- Conversely, ``UNSET``, ``Unset``, ``MessageContent``, and ``MultimodalContentItem`` are re-exported here
+  directly from ``det_spine.domain.types`` and are not part of ``det_spine.domain.__all__``.
+"""
+
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -88,7 +103,7 @@ if TYPE_CHECKING:
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 
-__version__ = '0.10.1'
+__version__ = '0.10.2'
 
 __all__ = [
     '__version__',

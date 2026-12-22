@@ -1,4 +1,5 @@
 """Unit tests for shared internal helpers in det_spine._utils."""
+import functools
 import re
 from collections.abc import Iterator, Mapping
 
@@ -6,6 +7,7 @@ import pytest
 
 from det_spine._utils import (
     get_header_ci,
+    is_async_callable,
     stable_hash,
     strip_reasoning_tags,
     truncate_text,
@@ -71,16 +73,64 @@ def test_strip_reasoning_tags_normalizes_whitespace_and_strips_tags(raw: str, ex
 
 
 # ---------------------------------------------------------------------------
+# is_async_callable
+# ---------------------------------------------------------------------------
+
+def test_is_async_callable_unwraps_partials_and_rejects_sync_or_classes() -> None:
+    """is_async_callable accepts async functions, async callable instances, and partial chains over them while rejecting sync callables and uninstantiated classes."""
+
+    async def _async_fn(a: int, b: int = 0) -> int:
+        return a + b
+
+    def _sync_fn(a: int, b: int = 0) -> int:
+        return a + b
+
+    def _sync_returning_coro(a: int):
+        return _async_fn(a)
+
+    class _AsyncCallableObj:
+        async def __call__(self, a: int, b: int = 0) -> int:
+            return a + b
+
+    class _SyncCallableObj:
+        def __call__(self, a: int, b: int = 0) -> int:
+            return a + b
+
+    async_obj = _AsyncCallableObj()
+    sync_obj = _SyncCallableObj()
+
+    assert is_async_callable(_async_fn) is True
+    assert is_async_callable(async_obj) is True
+    assert is_async_callable(functools.partial(_async_fn, 1)) is True
+    assert is_async_callable(functools.partial(functools.partial(_async_fn, 1), b=2)) is True
+    assert is_async_callable(functools.partial(async_obj, 1)) is True
+    assert is_async_callable(functools.partial(functools.partial(async_obj, 1), b=2)) is True
+
+    assert is_async_callable(_sync_fn) is False
+    assert is_async_callable(_sync_returning_coro) is False
+    assert is_async_callable(sync_obj) is False
+    assert is_async_callable(functools.partial(_sync_fn, 1)) is False
+    assert is_async_callable(functools.partial(sync_obj, 1)) is False
+    assert is_async_callable(functools.partial(functools.partial(sync_obj, 1), b=2)) is False
+    assert is_async_callable(_AsyncCallableObj) is False
+    assert is_async_callable(functools.partial(_AsyncCallableObj)) is False
+    assert is_async_callable(_SyncCallableObj) is False
+    assert is_async_callable(functools.partial(_SyncCallableObj)) is False
+    assert is_async_callable(None) is False
+    assert is_async_callable(123) is False
+
+
+# ---------------------------------------------------------------------------
 # Positive and non-negative limit validators
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
     "bad_value",
-    [0, -1.0, float("nan"), float("inf"), float("-inf"), True, False],
-    ids=["zero", "neg", "nan", "inf", "neg_inf", "bool_true", "bool_false"],
+    [0, -1.0, float("nan"), float("inf"), float("-inf"), True, False, 10 ** 400],
+    ids=["zero", "neg", "nan", "inf", "neg_inf", "bool_true", "bool_false", "overflow_int"],
 )
 def test_validate_positive_finite_number_rejects_invalid_values(bad_value):
-    """validate_positive_finite_number rejects zero, negative, non-finite, and bool values."""
+    """validate_positive_finite_number rejects zero, negative, non-finite, bool, and overflowing int values."""
     with pytest.raises(ValueError, match="limit"):
         validate_positive_finite_number(bad_value, label="limit")
 

@@ -1,14 +1,21 @@
 """Unit tests for lifecycle AgentEvent models, validate_event_sink, emit_agent_event, and StreamingAgentRunner protocol."""
 import asyncio
+import functools
 import logging
 from dataclasses import FrozenInstanceError
 from typing import Any
 
 import pytest
-from _testing import FakeRunner, fake_result
+from _testing import (
+    FailingEventSink,
+    FakeRunner,
+    RecordingEventSink,
+    SyncEventSink,
+    SyncReturningCoroEventSink,
+    fake_result,
+    make_text_model,
+)
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelResponse, TextPart
-from pydantic_ai.models.function import FunctionModel
 
 from det_spine import AgentResult, PydanticAgentRunner, Task, Trace
 from det_spine._context import bind_run_id
@@ -147,27 +154,32 @@ def test_finished_event_rejects_invalid_status_invariants(kwargs: dict[str, Any]
 # ---------------------------------------------------------------------------
 
 def test_validate_event_sink_accepts_async_sinks_and_optional_none() -> None:
-    """validate_event_sink returns valid async EventSink objects by identity and handles allow_none."""
-
-    class _AsyncMethodSink:
-        async def on_event(self, event: AgentEvent) -> None:
-            del event
+    """validate_event_sink returns valid async EventSink objects (including partial-wrapped async callables) by identity and handles allow_none."""
 
     class _AsyncCallableHandler:
-        async def __call__(self, event: AgentEvent) -> None:
-            del event
+        async def __call__(self, event: AgentEvent, *, tag: str = '') -> None:
+            del event, tag
 
     class _AsyncAttrSink:
         def __init__(self) -> None:
             self.on_event = _AsyncCallableHandler()
 
-    method_sink = _AsyncMethodSink()
-    attr_sink = _AsyncAttrSink()
+    class _AsyncPartialAttrSink:
+        def __init__(self) -> None:
+            self.on_event = functools.partial(_AsyncCallableHandler(), tag='v1')
 
-    assert validate_event_sink(method_sink) is method_sink
-    assert validate_event_sink(method_sink, allow_none=True) is method_sink
-    assert validate_event_sink(attr_sink) is attr_sink
-    assert validate_event_sink(attr_sink, allow_none=True) is attr_sink
+    class _AsyncNestedPartialAttrSink:
+        def __init__(self) -> None:
+            self.on_event = functools.partial(functools.partial(_AsyncCallableHandler(), tag='v1'))
+
+    for sink in (
+            RecordingEventSink(),
+            _AsyncAttrSink(),
+            _AsyncPartialAttrSink(),
+            _AsyncNestedPartialAttrSink(),
+    ):
+        assert validate_event_sink(sink) is sink
+        assert validate_event_sink(sink, allow_none=True) is sink
     assert validate_event_sink(None, allow_none=True) is None
 
     with pytest.raises(TypeError, match='event_sink must implement async on_event'):
@@ -175,39 +187,46 @@ def test_validate_event_sink_accepts_async_sinks_and_optional_none() -> None:
 
 
 def test_validate_event_sink_rejects_missing_non_callable_and_sync_on_event() -> None:
-    """validate_event_sink rejects missing, non-callable, and synchronous on_event (including sync returning awaitable)."""
+    """validate_event_sink rejects missing, non-callable, uninstantiated-class, and synchronous on_event (including partial wrappers and sync returning awaitable)."""
 
     class _NonCallableAttrSink:
         on_event = 'not-callable'
 
-    class _SyncMethodSink:
-        def on_event(self, event: AgentEvent) -> None:
-            del event
-
-    async def _noop_coro() -> None:
-        return None
-
-    class _SyncReturningCoroSink:
-        def on_event(self, event: AgentEvent):
-            del event
-            return _noop_coro()
-
     class _SyncCallableHandler:
-        def __call__(self, event: AgentEvent) -> None:
+        def __call__(self, event: AgentEvent, *, tag: str = '') -> None:
+            del event, tag
+
+    class _AsyncCallableHandler:
+        async def __call__(self, event: AgentEvent) -> None:
             del event
 
     class _SyncCallableAttrSink:
         def __init__(self) -> None:
             self.on_event = _SyncCallableHandler()
 
+    class _SyncPartialAttrSink:
+        def __init__(self) -> None:
+            self.on_event = functools.partial(_SyncCallableHandler(), tag='v1')
+
+    class _UninstantiatedAsyncClassAttrSink:
+        def __init__(self) -> None:
+            self.on_event = _AsyncCallableHandler
+
+    class _PartialUninstantiatedAsyncClassAttrSink:
+        def __init__(self) -> None:
+            self.on_event = functools.partial(_AsyncCallableHandler)
+
     bad_sinks: list[Any] = [
         'not-a-sink',
         123,
         object(),
         _NonCallableAttrSink(),
-        _SyncMethodSink(),
-        _SyncReturningCoroSink(),
+        SyncEventSink(),
+        SyncReturningCoroEventSink(),
         _SyncCallableAttrSink(),
+        _SyncPartialAttrSink(),
+        _UninstantiatedAsyncClassAttrSink(),
+        _PartialUninstantiatedAsyncClassAttrSink(),
     ]
 
     for bad_sink in bad_sinks:
@@ -231,25 +250,16 @@ async def test_emit_agent_event_noop_delivery_fail_open_and_cancellation(
     await emit_agent_event(None, event)
 
     # (B) Normal sink receives events in order
-    received: list[AgentEvent] = []
-
-    class _RecordingSink:
-        async def on_event(self, ev: AgentEvent) -> None:
-            received.append(ev)
-
-    await emit_agent_event(_RecordingSink(), event)
-    assert received == [event]
+    sink = RecordingEventSink()
+    await emit_agent_event(sink, event)
+    assert sink.events == [event]
 
     # (C) Failing sink is fail-open and logs WARNING with error_code='event_sink_error'
-    class _ExplodingSink:
-        async def on_event(self, ev: AgentEvent) -> None:
-            del ev
-            raise RuntimeError('sink crashed')
-
+    exploding = FailingEventSink('sink crashed')
     with caplog.at_level(logging.WARNING, logger='det_spine.domain.events'):
-        await emit_agent_event(_ExplodingSink(), event)
+        await emit_agent_event(exploding, event)
         with bind_run_id('bound-run-id'):
-            await emit_agent_event(_ExplodingSink(), event)
+            await emit_agent_event(exploding, event)
 
     warnings_logged = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings_logged) == 2
@@ -279,10 +289,7 @@ def test_streaming_agent_runner_runtime_checkable_distinguishes_plain_and_stream
     """isinstance(..., StreamingAgentRunner) is False for FakeRunner and True for PydanticAgentRunner and streaming runners."""
     assert isinstance(FakeRunner(), StreamingAgentRunner) is False
 
-    agent: Agent[Any, str] = Agent(
-        FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]), model_name='fake'),
-        output_type=str,
-    )
+    agent: Agent[Any, str] = Agent(make_text_model('ok', repeat_last=True), output_type=str)
     pydantic_runner = PydanticAgentRunner(agent)
     assert isinstance(pydantic_runner, StreamingAgentRunner) is True
 

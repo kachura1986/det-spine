@@ -2,6 +2,7 @@
 import ast
 import importlib.metadata
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 
 import det_spine
+import det_spine.domain
 
 SOURCE_ROOT = Path(det_spine.__file__).resolve().parent.parent
 
@@ -19,12 +21,6 @@ GLOBAL_DENYLIST = frozenset({
     'pydantic_settings',
     'uvicorn',
     'structlog',
-    'dependencies',
-    'main',
-    'api',
-    'core',
-    'services',
-    'use_cases',
     'langgraph',
     'langchain',
     'langsmith',
@@ -124,7 +120,7 @@ def test_package_version_matches_pyproject_and_metadata() -> None:
     """det_spine.__version__ is exported in __all__ and matches pyproject.toml and installed package metadata."""
     assert '__version__' in det_spine.__all__
     assert isinstance(det_spine.__version__, str)
-    assert det_spine.__version__ == '0.10.1'
+    assert re.fullmatch(r'\d+\.\d+\.\d+(?:[a-zA-Z0-9.+-]*)?', det_spine.__version__)
 
     pyproject_path = Path(__file__).resolve().parent.parent / 'pyproject.toml'
     pyproject = tomllib.loads(pyproject_path.read_text(encoding='utf-8'))
@@ -132,11 +128,11 @@ def test_package_version_matches_pyproject_and_metadata() -> None:
     assert det_spine.__version__ == importlib.metadata.version('det-spine')
 
 
-def test_public_exports_include_0_10_0_symbols_without_duplicates() -> None:
-    """det_spine.__all__ has no duplicates and exposes all 0.10.0 public symbols."""
+def test_public_exports_include_0_10_x_symbols_without_duplicates() -> None:
+    """det_spine.__all__ and det_spine.domain.__all__ have no duplicates and expose all 0.10.x public symbols."""
     assert len(det_spine.__all__) == len(set(det_spine.__all__))
 
-    expected_0_10_0_exports = {
+    expected_root_exports = {
         # Streaming & events
         'AgentEvent',
         'AgentEventStream',
@@ -162,11 +158,30 @@ def test_public_exports_include_0_10_0_symbols_without_duplicates() -> None:
         'TemporaryFailureLogLevel',
         'snapshot_initial_messages_async',
     }
-    missing = expected_0_10_0_exports - set(det_spine.__all__)
-    assert not missing, f'Missing 0.10.0 exports in det_spine.__all__: {sorted(missing)}'
+    missing_root = expected_root_exports - set(det_spine.__all__)
+    assert not missing_root, f'Missing 0.10.x exports in det_spine.__all__: {sorted(missing_root)}'
 
-    for name in expected_0_10_0_exports:
+    for name in expected_root_exports:
         assert hasattr(det_spine, name), f'det_spine.{name} could not be resolved'
+
+    assert len(det_spine.domain.__all__) == len(set(det_spine.domain.__all__))
+
+    expected_domain_exports = {
+        'LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES',
+        'StagedMessagesSnapshot',
+        'emit_agent_event',
+        'parse_user_content_mapping',
+        'resolve_postcondition_name',
+        'stage_initial_messages',
+        'unpack_postcondition',
+        'validate_event_sink',
+        'validate_initial_messages',
+    }
+    missing_domain = expected_domain_exports - set(det_spine.domain.__all__)
+    assert not missing_domain, f'Missing exports in det_spine.domain.__all__: {sorted(missing_domain)}'
+
+    for name in det_spine.domain.__all__:
+        assert hasattr(det_spine.domain, name), f'det_spine.domain.{name} could not be resolved'
 
 
 # ---------------------------------------------------------------------------
@@ -210,19 +225,17 @@ for mod_info in pkgutil.walk_packages(det_spine.__path__, prefix='det_spine.'):
     importlib.import_module(mod_info.name)
 
 forbidden_loaded = {
-    'core', 'core.config', 'api', 'dependencies', 'main',
     'fastapi', 'starlette', 'pydantic_settings', 'uvicorn', 'structlog',
-    'services', 'use_cases',
     'langgraph', 'langchain', 'langsmith',
 }
 leaked = sorted(
     m for m in sys.modules
     if m in forbidden_loaded or m.startswith((
-        'core.', 'api.', 'services.', 'use_cases.', 'structlog.',
+        'fastapi.', 'starlette.', 'pydantic_settings.', 'uvicorn.', 'structlog.',
         'langgraph.', 'langchain.', 'langsmith.',
     ))
 )
-assert not leaked, f'Wrapper or legacy modules leaked into sys.modules: {leaked}'
+assert not leaked, f'Forbidden third-party modules leaked into sys.modules: {leaked}'
 
 from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel

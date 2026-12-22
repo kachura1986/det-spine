@@ -12,35 +12,29 @@ from _testing import (
     assert_no_resource_warnings,
     echo_tool,
     make_agent_config,
+    make_budget_limits,
+    make_task,
+    make_text_model,
     read_jsonl,
     user_msg,
     write_agents_yaml,
 )
-from contract._driver import ScriptStep, run_contract_scenario
+from contract._driver import ScriptStep, extract_user_prompts, run_contract_scenario
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelHTTPError
-from pydantic_ai.messages import (
-    ModelMessage,
-    ModelRequest,
-    ModelResponse,
-    TextPart,
-    ToolCallPart,
-    UserPromptPart,
-)
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
 from det_spine import (
     AgentPolicy,
     Budget,
-    BudgetLimits,
     Finalization,
     ModelSettings,
     PydanticAgentRunner,
     RetrySettings,
-    Task,
     TerminationReason,
     Tool,
     Trace,
@@ -52,6 +46,9 @@ from det_spine import (
 from det_spine._context import bind_run_id
 from det_spine.domain import StepStartedEvent, ToolStartedEvent
 from det_spine.runtime.retry import execute_with_retry
+
+type _CancelMode = Literal['run', 'stream_cancel', 'stream_break']
+
 
 # ---------------------------------------------------------------------------
 # Per-call request timeout (ModelSettings, ad-hoc runner, YAML finalizer)
@@ -103,10 +100,9 @@ async def test_per_call_default_timeout_yields_llm_timeout_not_budget_time(
         policy=AgentPolicy(empty_limit=2, repeat_limit=2),
         request_timeout_seconds=0.08,
     )
-    direct_task = Task(
-        system_prompt='You are a test agent.',
+    direct_task = make_task(
         initial_messages=[{'role': 'user', 'content': 'ping'}],
-        budget_limits=BudgetLimits(max_steps=4, max_seconds=30.0, max_tokens=10_000, max_cost=0.5),
+        budget_limits=make_budget_limits(max_steps=4),
     )
 
     with assert_no_resource_warnings():
@@ -182,7 +178,8 @@ async def test_yaml_request_timeout_seconds_enforced_in_finalizer(tmp_path: Path
 # ---------------------------------------------------------------------------
 
 async def test_max_seconds_expiry_during_retry_backoff_skips_second_call(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """TOCTOU guard: if max_seconds expires during retry backoff sleep, the second model call is skipped with BUDGET_TIME."""
     clock = {'elapsed': 0.0}
@@ -244,13 +241,8 @@ async def test_execute_with_retry_cancellation_during_backoff_sleep_propagates_w
 
     monkeypatch.setattr('det_spine.runtime.retry.asyncio.sleep', _blocking_backoff_sleep)
 
-    budget = Budget(
-        limits=BudgetLimits(max_steps=4, max_seconds=30.0, max_tokens=10_000, max_cost=0.5),
-    )
-    model = FunctionModel(
-        lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]),
-        model_name='dummy',
-    )
+    budget = Budget(limits=make_budget_limits(max_steps=4))
+    model = make_text_model('ok', model_name='dummy', repeat_last=True)
 
     def _before_attempt() -> None:
         nonlocal attempts
@@ -293,27 +285,19 @@ async def test_execute_with_retry_cancellation_during_backoff_sleep_propagates_w
 
 
 # ---------------------------------------------------------------------------
-# External task cancellation (asyncio.CancelledError) across queue, LLM, and tool phases
+# External task cancellation across queue, LLM, and tool phases (run & stream)
 # ---------------------------------------------------------------------------
-
-def _extract_phase(messages: list[ModelMessage]) -> str:
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            for part in msg.parts:
-                if isinstance(part, UserPromptPart):
-                    return str(part.content)
-    raise AssertionError('Missing UserPromptPart in ModelRequest')
-
 
 async def _run_cancellation_phases(
         *,
         agent_cap: int,
         global_cap: int,
         outer_run_id: str | None,
+        mode: _CancelMode,
         phases: list[str],
         trace_writer: TraceWriter | None,
 ) -> None:
-    """Execute a cancellation sequence across queue, LLM, and tool phases and verify semaphore, ContextVar, and Trace invariants."""
+    """Execute a run/stream cancellation sequence across queue, LLM, and tool phases and verify resource invariants."""
     agent_sem = asyncio.Semaphore(agent_cap)
     global_sem = asyncio.Semaphore(global_cap)
     phase_entered: asyncio.Event | None = None
@@ -336,7 +320,9 @@ async def _run_cancellation_phases(
     def _model_factory(settings: ModelSettings) -> FunctionModel:
         async def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             del info
-            phase = _extract_phase(messages)
+            prompts = extract_user_prompts(messages)
+            assert prompts, 'Missing UserPromptPart in ModelRequest'
+            phase = prompts[0]
             observed_run_ids.append(get_current_run_id())
             if phase == 'llm':
                 assert phase_entered is not None
@@ -368,6 +354,14 @@ async def _run_cancellation_phases(
         )
         svc = services['cancel_agent']
 
+        async def _invoke(prompt_phase: str) -> Any:
+            if mode == 'run':
+                return await svc.run([user_msg(prompt_phase)])
+            async with svc.stream([user_msg(prompt_phase)], max_queue_size=1) as stream:
+                async for _ in stream:
+                    pass
+            return stream.result
+
         for phase in phases:
             observed_run_ids.clear()
             phase_entered = asyncio.Event()
@@ -376,9 +370,9 @@ async def _run_cancellation_phases(
                 for _ in range(agent_cap):
                     await agent_sem.acquire()
                 try:
-                    task = asyncio.create_task(svc.run([user_msg('agent_queue')]))
-                    await asyncio.sleep(0)
-                    await asyncio.sleep(0)
+                    task = asyncio.create_task(_invoke('agent_queue'))
+                    for _ in range(3):
+                        await asyncio.sleep(0)
                     assert not task.done()
                     await assert_free_slots(global_sem, global_cap)
                     task.cancel()
@@ -391,9 +385,9 @@ async def _run_cancellation_phases(
                 for _ in range(global_cap):
                     await global_sem.acquire()
                 try:
-                    task = asyncio.create_task(svc.run([user_msg('global_queue')]))
-                    await asyncio.sleep(0)
-                    await asyncio.sleep(0)
+                    task = asyncio.create_task(_invoke('global_queue'))
+                    for _ in range(3):
+                        await asyncio.sleep(0)
                     assert not task.done()
                     await assert_free_slots(agent_sem, agent_cap - 1)
                     task.cancel()
@@ -403,18 +397,33 @@ async def _run_cancellation_phases(
                     for _ in range(global_cap):
                         global_sem.release()
             elif phase in ('llm', 'tool'):
-                task = asyncio.create_task(svc.run([user_msg(phase)]))
-                await asyncio.wait_for(phase_entered.wait(), timeout=2.0)
-                await assert_free_slots(agent_sem, agent_cap - 1)
-                await assert_free_slots(global_sem, global_cap - 1)
-                assert observed_run_ids
-                assert all(rid is not None and rid != outer_run_id for rid in observed_run_ids)
-                assert len(set(observed_run_ids)) == 1
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
+                if mode == 'stream_break':
+                    async with svc.stream([user_msg(phase)], max_queue_size=1) as stream:
+                        async for ev in stream:
+                            if phase == 'llm' and isinstance(ev, StepStartedEvent):
+                                await asyncio.wait_for(phase_entered.wait(), timeout=2.0)
+                                break
+                            if phase == 'tool' and isinstance(ev, ToolStartedEvent):
+                                await asyncio.wait_for(phase_entered.wait(), timeout=2.0)
+                                break
+                    assert stream.closed is True
+                    assert observed_run_ids
+                    assert all(rid is not None and rid != outer_run_id for rid in observed_run_ids)
+                    assert len(set(observed_run_ids)) == 1
+                else:
+                    task = asyncio.create_task(_invoke(phase))
+                    await asyncio.wait_for(phase_entered.wait(), timeout=2.0)
+                    await assert_free_slots(agent_sem, agent_cap - 1)
+                    await assert_free_slots(global_sem, global_cap - 1)
+                    assert observed_run_ids
+                    assert all(rid is not None and rid != outer_run_id for rid in observed_run_ids)
+                    assert len(set(observed_run_ids)) == 1
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
             else:
-                res = await svc.run([user_msg('none')])
+                res = await _invoke('none')
+                assert res is not None
                 assert res.reason is TerminationReason.DONE_UNVERIFIED
                 assert res.answer == 'ok'
                 assert observed_run_ids == [res.run_id]
@@ -431,250 +440,52 @@ async def _run_cancellation_phases(
     assert get_current_run_id() is None
 
 
-async def test_service_run_cancellation_closes_trace_across_all_phases(tmp_path: Path) -> None:
-    """Cancelling AgentService.run across queue, LLM, and tool phases closes Trace/TraceWriter without ResourceWarning."""
+@pytest.mark.parametrize('mode', ['run', 'stream_cancel', 'stream_break'])
+async def test_service_cancellation_closes_trace_across_all_phases(
+        tmp_path: Path,
+        mode: _CancelMode,
+) -> None:
+    """Cancelling AgentService.run/stream across queue, LLM, and tool phases closes Trace without ResourceWarning."""
     with assert_no_resource_warnings():
-        with TraceWriter(tmp_path / 'runs_cancel_phases') as writer:
+        with TraceWriter(tmp_path / f'runs_cancel_{mode}') as writer:
             await _run_cancellation_phases(
                 agent_cap=1,
                 global_cap=2,
-                outer_run_id='outer-cancel-run-id',
+                outer_run_id=f'outer-cancel-{mode}-id',
+                mode=mode,
                 phases=['agent_queue', 'global_queue', 'llm', 'tool', 'none'],
                 trace_writer=writer,
             )
 
 
 @pytest.mark.invariant
-@settings(max_examples=30, deadline=5000)
+@settings(max_examples=40, deadline=5000)
 @given(
     agent_cap=st.integers(min_value=1, max_value=2),
     global_cap=st.integers(min_value=1, max_value=3),
     outer_run_id=st.sampled_from([None, 'outer-prop-run-id']),
+    mode=st.sampled_from(['run', 'stream_cancel', 'stream_break']),
     phases=st.lists(
         st.sampled_from(['agent_queue', 'global_queue', 'llm', 'tool', 'none']),
         min_size=1,
         max_size=5,
     ),
 )
-def test_property_service_run_cancellation_across_phases_preserves_invariants(
+def test_property_service_cancellation_across_phases_preserves_invariants(
         agent_cap: int,
         global_cap: int,
         outer_run_id: str | None,
+        mode: _CancelMode,
         phases: list[str],
 ) -> None:
-    """Cancelling AgentService.run across arbitrary queue, LLM, and tool phases preserves semaphore balance and ContextVar."""
+    """Cancelling AgentService.run/stream across arbitrary queue, LLM, and tool phases preserves semaphore balance and ContextVar."""
     # Append a trailing 'none' probe to verify liveness after arbitrary cancellation sequences
     asyncio.run(
         _run_cancellation_phases(
             agent_cap=agent_cap,
             global_cap=global_cap,
             outer_run_id=outer_run_id,
-            phases=[*phases, 'none'],
-            trace_writer=None,
-        )
-    )
-
-
-# ---------------------------------------------------------------------------
-# AgentService.stream() cancellation matrix across queue, LLM, and tool phases
-# ---------------------------------------------------------------------------
-
-async def _run_stream_cancellation_phases(
-        *,
-        agent_cap: int,
-        global_cap: int,
-        outer_run_id: str | None,
-        cancel_mode: Literal['consumer_cancel', 'early_break'],
-        phases: list[str],
-        trace_writer: TraceWriter | None,
-) -> None:
-    """Execute a stream cancellation sequence across queue, LLM, and tool phases and verify resource invariants."""
-    agent_sem = asyncio.Semaphore(agent_cap)
-    global_sem = asyncio.Semaphore(global_cap)
-    phase_entered: asyncio.Event | None = None
-    observed_run_ids: list[str | None] = []
-
-    async def _blocking_tool_fn(value: str = 'ok') -> str:
-        del value
-        observed_run_ids.append(get_current_run_id())
-        assert phase_entered is not None
-        phase_entered.set()
-        await asyncio.Event().wait()
-        return 'unreachable'
-
-    blocking_tool = Tool(name='blocker', description='Blocks forever', fn=_blocking_tool_fn, args_model=EchoArgs)
-    cfg = make_agent_config(
-        budget={'max_steps': 4, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
-        tools=['blocker'],
-    )
-
-    def _model_factory(settings: ModelSettings) -> FunctionModel:
-        async def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            del info
-            phase = _extract_phase(messages)
-            observed_run_ids.append(get_current_run_id())
-            if phase == 'llm':
-                assert phase_entered is not None
-                phase_entered.set()
-                await asyncio.Event().wait()
-            if phase == 'tool':
-                return ModelResponse(
-                    parts=[ToolCallPart(tool_name='blocker', args={'value': 'x'}, tool_call_id='c1')],
-                    usage=RequestUsage(input_tokens=10, output_tokens=5),
-                )
-            return ModelResponse(
-                parts=[TextPart(content='ok')],
-                usage=RequestUsage(input_tokens=10, output_tokens=5),
-            )
-
-        return FunctionModel(_handler, model_name=settings.model_name)
-
-    assert get_current_run_id() is None
-    outer_ctx = bind_run_id(outer_run_id) if outer_run_id is not None else nullcontext()
-
-    with outer_ctx:
-        services = build_agent_services(
-            {'cancel_stream_agent': cfg},
-            model_factory=_model_factory,
-            trace_writer=trace_writer,
-            tools=[blocking_tool],
-            semaphore=global_sem,
-            agent_semaphores={'cancel_stream_agent': agent_sem},
-        )
-        svc = services['cancel_stream_agent']
-
-        async def _consume_all(prompt_phase: str) -> None:
-            async with svc.stream([user_msg(prompt_phase)], max_queue_size=1) as stream:
-                async for _ in stream:
-                    pass
-
-        for phase in phases:
-            observed_run_ids.clear()
-            phase_entered = asyncio.Event()
-
-            if phase == 'agent_queue':
-                for _ in range(agent_cap):
-                    await agent_sem.acquire()
-                try:
-                    task = asyncio.create_task(_consume_all('agent_queue'))
-                    await asyncio.sleep(0)
-                    await asyncio.sleep(0)
-                    await asyncio.sleep(0)
-                    assert not task.done()
-                    await assert_free_slots(global_sem, global_cap)
-                    task.cancel()
-                    with pytest.raises(asyncio.CancelledError):
-                        await task
-                finally:
-                    for _ in range(agent_cap):
-                        agent_sem.release()
-            elif phase == 'global_queue':
-                for _ in range(global_cap):
-                    await global_sem.acquire()
-                try:
-                    task = asyncio.create_task(_consume_all('global_queue'))
-                    await asyncio.sleep(0)
-                    await asyncio.sleep(0)
-                    await asyncio.sleep(0)
-                    assert not task.done()
-                    await assert_free_slots(agent_sem, agent_cap - 1)
-                    task.cancel()
-                    with pytest.raises(asyncio.CancelledError):
-                        await task
-                finally:
-                    for _ in range(global_cap):
-                        global_sem.release()
-            elif phase in ('llm', 'tool'):
-                if cancel_mode == 'early_break':
-                    async with svc.stream([user_msg(phase)], max_queue_size=1) as stream:
-                        async for ev in stream:
-                            if phase == 'llm' and isinstance(ev, StepStartedEvent):
-                                await asyncio.wait_for(phase_entered.wait(), timeout=2.0)
-                                break
-                            if phase == 'tool' and isinstance(ev, ToolStartedEvent):
-                                await asyncio.wait_for(phase_entered.wait(), timeout=2.0)
-                                break
-                    assert stream.closed is True
-                    assert observed_run_ids
-                    assert all(rid is not None and rid != outer_run_id for rid in observed_run_ids)
-                    assert len(set(observed_run_ids)) == 1
-                else:
-                    task = asyncio.create_task(_consume_all(phase))
-                    await asyncio.wait_for(phase_entered.wait(), timeout=2.0)
-                    await assert_free_slots(agent_sem, agent_cap - 1)
-                    await assert_free_slots(global_sem, global_cap - 1)
-                    assert observed_run_ids
-                    assert all(rid is not None and rid != outer_run_id for rid in observed_run_ids)
-                    assert len(set(observed_run_ids)) == 1
-                    task.cancel()
-                    with pytest.raises(asyncio.CancelledError):
-                        await task
-            else:
-                async with svc.stream([user_msg('none')], max_queue_size=1) as stream:
-                    async for _ in stream:
-                        pass
-                assert stream.result is not None
-                assert stream.result.reason is TerminationReason.DONE_UNVERIFIED
-                assert stream.result.answer == 'ok'
-                assert observed_run_ids == [stream.result.run_id]
-
-            await assert_free_slots(agent_sem, agent_cap)
-            await assert_free_slots(global_sem, global_cap)
-            assert get_current_run_id() == outer_run_id
-            if trace_writer is not None:
-                assert trace_writer.flush()
-                assert not trace_writer._active_runs
-
-        assert get_current_run_id() == outer_run_id
-
-    assert get_current_run_id() is None
-
-
-@pytest.mark.parametrize('cancel_mode', ['consumer_cancel', 'early_break'])
-async def test_service_stream_cancellation_closes_trace_across_all_phases(
-        tmp_path: Path,
-        cancel_mode: Literal['consumer_cancel', 'early_break'],
-) -> None:
-    """Cancelling or exiting AgentService.stream() across queue, LLM, and tool phases closes Trace without ResourceWarning."""
-    with assert_no_resource_warnings():
-        with TraceWriter(tmp_path / f'runs_stream_cancel_{cancel_mode}') as writer:
-            await _run_stream_cancellation_phases(
-                agent_cap=1,
-                global_cap=2,
-                outer_run_id='outer-stream-cancel-id',
-                cancel_mode=cancel_mode,
-                phases=['agent_queue', 'global_queue', 'llm', 'tool', 'none'],
-                trace_writer=writer,
-            )
-
-
-@pytest.mark.invariant
-@settings(max_examples=25, deadline=5000)
-@given(
-    agent_cap=st.integers(min_value=1, max_value=2),
-    global_cap=st.integers(min_value=1, max_value=3),
-    outer_run_id=st.sampled_from([None, 'outer-stream-prop-id']),
-    cancel_mode=st.sampled_from(['consumer_cancel', 'early_break']),
-    phases=st.lists(
-        st.sampled_from(['agent_queue', 'global_queue', 'llm', 'tool', 'none']),
-        min_size=1,
-        max_size=5,
-    ),
-)
-def test_property_service_stream_cancellation_across_phases_preserves_invariants(
-        agent_cap: int,
-        global_cap: int,
-        outer_run_id: str | None,
-        cancel_mode: Literal['consumer_cancel', 'early_break'],
-        phases: list[str],
-) -> None:
-    """Cancelling AgentService.stream() across arbitrary queue, LLM, and tool phases preserves semaphore balance and ContextVar."""
-    asyncio.run(
-        _run_stream_cancellation_phases(
-            agent_cap=agent_cap,
-            global_cap=global_cap,
-            outer_run_id=outer_run_id,
-            cancel_mode=cancel_mode,
+            mode=mode,
             phases=[*phases, 'none'],
             trace_writer=None,
         )

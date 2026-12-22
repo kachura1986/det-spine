@@ -6,14 +6,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _testing import make_budget_limits
 
-from det_spine import Budget, BudgetLimits, Finalization, Reply, TerminationReason, Trace
+from det_spine import Budget, Finalization, Reply, TerminationReason, Trace
 from det_spine.tools import ToolResult, ToolStatus
 
 
 def emit_all_trace_events(trace: Trace) -> None:
     """Invoke every public Trace recording method once with minimal valid payloads."""
-    budget = Budget(limits=BudgetLimits(max_steps=5, max_seconds=60.0, max_tokens=1000, max_cost=1.0))
+    budget = Budget(limits=make_budget_limits(max_seconds=60.0, max_tokens=1000, max_cost=1.0))
     rep = Reply(text='ok', model='gpt-4o-mini', in_tokens=1, out_tokens=1, cost=0.0)
 
     trace.step(1, [{'role': 'user', 'content': 'hi'}], rep, budget, 10, system_prompt='sys')

@@ -65,8 +65,10 @@ def validate_postcondition(fn: Any, *, name: str | None = None) -> Postcondition
     """
     Validate that ``fn`` is a synchronous callable suitable for synchronous postcondition evaluation.
 
-    CONTRACT: rejects non-callables and ``async def`` callables fail-fast so an unawaited coroutine never
-    slips through to a synchronous verification step. Preserved for backward compatibility with sync callers.
+    CONTRACT: strict sync-only validator for callers that disallow ``async def`` callables and
+    :class:`PostconditionSpec` (use :func:`validate_postcondition_input` for the general case). Rejects
+    non-callables and async callables fail-fast so an unawaited coroutine never slips through to a
+    synchronous verification step.
 
     Args:
         fn: Candidate synchronous postcondition verifier.

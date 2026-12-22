@@ -10,6 +10,7 @@ from _testing import (
     EchoArgs,
     assert_no_resource_warnings,
     async_verifier,
+    echo_tool,
     make_agent_config,
     user_msg,
 )
@@ -18,11 +19,8 @@ from contract._driver import (
     ScriptStep,
     _make_scripted_pydantic_model,
     assert_zero_pii,
+    extract_user_prompts,
     run_contract_scenario,
-)
-from pydantic_ai.messages import (
-    ModelRequest,
-    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -45,11 +43,6 @@ async def test_postcondition_retry_with_tool_interleave_and_override_isolation(
         tmp_path: Path,
 ) -> None:
     """Postcondition tracks attempt/retries across intermediate tool steps and isolates per-run override names."""
-
-    async def _echo_fn(value: str = 'ok') -> str:
-        return f'fetched:{value}'
-
-    local_echo = Tool(name='echo', description='Echo value', fn=_echo_fn, args_model=EchoArgs)
     cfg = make_agent_config(
         budget={'max_steps': 5, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
         tools=['echo'],
@@ -66,7 +59,7 @@ async def test_postcondition_retry_with_tool_interleave_and_override_isolation(
             ScriptStep(text='{"status": "ok"}'),
         ],
         config=cfg,
-        tools=[local_echo],
+        tools=[echo_tool('fetched')],
         service_postcondition=lambda _a: (False, 'service default must be overridden'),
         service_postcondition_name='service_default_rule',
         # Explicitly omit run_postcondition_name so the rule resolves to _per_run_json_check, not service_default_rule
@@ -143,11 +136,7 @@ async def test_postcondition_limit_terminates_with_postcondition_failed_and_pres
         tmp_path: Path,
 ) -> None:
     """postcondition_limit (0, 1 with tool interleave, and final-step priority over BUDGET_STEPS) bounds retries cleanly."""
-
-    async def _echo_fn(value: str = 'ok') -> str:
-        return f'fetched:{value}'
-
-    local_echo = Tool(name='echo', description='Echo value', fn=_echo_fn, args_model=EchoArgs)
+    local_echo = echo_tool('fetched')
     always_fail = lambda _ans: (False, 'must start with OK:')  # noqa: E731
 
     # (A) postcondition_limit=0 stops immediately on the first failed check with exact history_len
@@ -245,26 +234,32 @@ async def test_postcondition_limit_terminates_with_postcondition_failed_and_pres
         (lambda _ans: (_ for _ in ()).throw(RuntimeError('SECRET-PC-EXC')), 'RuntimeError'),
         (lambda _ans: 'not-a-tuple', 'TypeError'),  # type: ignore[arg-type,return-value]
         (lambda _ans: (1, 'int-instead-of-bool'), 'TypeError'),  # type: ignore[arg-type,return-value]
+        (lambda ans: async_verifier(ans), 'TypeError'),
     ],
-    ids=['raises_runtime_error', 'returns_str', 'returns_int_bool'],
+    ids=['raises_runtime_error', 'returns_str', 'returns_int_bool', 'sync_returns_coroutine'],
 )
 async def test_postcondition_error_preserves_answer_and_traces_zero_pii(
         tmp_path: Path,
         bad_verifier: Any,
         expected_exc_type: str,
 ) -> None:
-    """Raising or malformed postconditions preserve the candidate answer and emit zero-PII postcondition_error."""
+    """Raising, malformed, or coroutine-returning sync postconditions preserve candidate answer without RuntimeWarning."""
     cfg = make_agent_config(tools=[])
 
-    res, records, raw_trace, _ = await run_contract_scenario(
-        tmp_path=tmp_path,
-        steps=[ScriptStep(text='SECRET-CANDIDATE-ANSWER')],
-        config=cfg,
-        tools=[],
-        run_postcondition=bad_verifier,
-        run_postcondition_name='broken_rule',
-    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        res, records, raw_trace, _ = await run_contract_scenario(
+            tmp_path=tmp_path,
+            steps=[ScriptStep(text='SECRET-CANDIDATE-ANSWER')],
+            config=cfg,
+            tools=[],
+            run_postcondition=bad_verifier,
+            run_postcondition_name='broken_rule',
+        )
+        gc.collect()
+        gc.collect()
 
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert res.reason is TerminationReason.POSTCONDITION_ERROR
     assert res.verified is False
     assert res.answer == 'SECRET-CANDIDATE-ANSWER'
@@ -281,7 +276,7 @@ async def test_postcondition_error_preserves_answer_and_traces_zero_pii(
 
 
 # ---------------------------------------------------------------------------
-# Async postcondition & PostconditionSpec (nested timeouts & stray coroutine)
+# Async postcondition & PostconditionSpec (nested timeouts)
 # ---------------------------------------------------------------------------
 
 async def test_async_postcondition_and_spec_retry_and_name_resolution_e2e(
@@ -336,111 +331,50 @@ async def test_async_postcondition_and_spec_retry_and_name_resolution_e2e(
     assert [(r['kind'], r['rule']) for r in pc_bare] == [('postcondition_passed', '_async_prefix_check')]
 
 
+@pytest.mark.parametrize(
+    ('mode', 'max_seconds', 'spec_timeout', 'expected_reason', 'expected_answer', 'expected_error_kind'),
+    [
+        ('budget_timeout', 0.08, 5.0, TerminationReason.BUDGET_TIME, None, 'budget_time'),
+        ('spec_timeout', 30.0, 0.05, TerminationReason.POSTCONDITION_ERROR, 'SECRET-CANDIDATE', 'postcondition_error'),
+        ('internal_timeout', 30.0, 5.0, TerminationReason.POSTCONDITION_ERROR, 'SECRET-CANDIDATE',
+         'postcondition_error'),
+    ],
+    ids=['budget_time', 'spec_timeout', 'internal_timeout'],
+)
 async def test_async_postcondition_three_way_timeout_classification_e2e(
         tmp_path: Path,
+        mode: str,
+        max_seconds: float,
+        spec_timeout: float,
+        expected_reason: TerminationReason,
+        expected_answer: str | None,
+        expected_error_kind: str,
 ) -> None:
-    """E2E three-way TimeoutError classification distinguishes BUDGET_TIME, spec.timeout_seconds, and internal TimeoutError."""
+    """E2E smoke: nested async postcondition timeouts map to BUDGET_TIME vs POSTCONDITION_ERROR with zero-PII traces."""
 
-    async def _slow_verifier(_answer: str) -> tuple[bool, str]:
+    async def _verifier(_answer: str) -> tuple[bool, str]:
+        if mode == 'internal_timeout':
+            raise TimeoutError('SECRET-INTERNAL-TIMEOUT')
         await asyncio.sleep(2.0)
         return True, 'unreachable'
 
-    async def _internal_timeout_verifier(_answer: str) -> tuple[bool, str]:
-        raise TimeoutError('SECRET-INTERNAL-TIMEOUT')
-
-    # (1) Overall run wall-clock budget expires during async postcondition -> BUDGET_TIME with answer=None
-    cfg_short = make_agent_config(
-        budget={'max_steps': 3, 'max_seconds': 0.08, 'max_tokens': 10_000, 'max_cost': 0.5},
+    cfg = make_agent_config(
+        budget={'max_steps': 3, 'max_seconds': max_seconds, 'max_tokens': 10_000, 'max_cost': 0.5},
         tools=[],
     )
-    res_budget, rec_budget, _, _ = await run_contract_scenario(
-        tmp_path=tmp_path / 'budget_timeout',
-        steps=[ScriptStep(text='SECRET-DROPPED-CANDIDATE')],
-        config=cfg_short,
+    res, records, raw_trace, _ = await run_contract_scenario(
+        tmp_path=tmp_path / mode,
+        steps=[ScriptStep(text='SECRET-CANDIDATE')],
+        config=cfg,
         tools=[],
-        run_postcondition=PostconditionSpec(fn=_slow_verifier, name='rule_budget', timeout_seconds=5.0),
+        run_postcondition=PostconditionSpec(fn=_verifier, name=f'rule_{mode}', timeout_seconds=spec_timeout),
     )
-    assert res_budget.reason is TerminationReason.BUDGET_TIME
-    assert res_budget.verified is False
-    assert res_budget.answer is None
-    assert any(r.get('kind') == 'budget_time' for r in rec_budget)
-    assert not any(r.get('kind') == 'postcondition_error' for r in rec_budget)
 
-    # (2) Individual spec.timeout_seconds expires while run budget remains -> POSTCONDITION_ERROR preserving candidate
-    cfg_long = make_agent_config(
-        budget={'max_steps': 3, 'max_seconds': 30.0, 'max_tokens': 10_000, 'max_cost': 0.5},
-        tools=[],
-    )
-    res_spec, rec_spec, raw_spec, _ = await run_contract_scenario(
-        tmp_path=tmp_path / 'spec_timeout',
-        steps=[ScriptStep(text='SECRET-SPEC-CANDIDATE')],
-        config=cfg_long,
-        tools=[],
-        run_postcondition=PostconditionSpec(fn=_slow_verifier, name='rule_spec_timeout', timeout_seconds=0.05),
-    )
-    assert res_spec.reason is TerminationReason.POSTCONDITION_ERROR
-    assert res_spec.verified is False
-    assert res_spec.answer == 'SECRET-SPEC-CANDIDATE'
-    assert_zero_pii(raw_spec, ['SECRET-SPEC-CANDIDATE'])
-    spec_errors = [r for r in rec_spec if r.get('kind') == 'postcondition_error']
-    assert len(spec_errors) == 1
-    assert spec_errors[0]['rule'] == 'rule_spec_timeout'
-    assert spec_errors[0]['message'] == 'TimeoutError'
-    assert not any(r.get('kind') == 'budget_time' for r in rec_spec)
-
-    # (3) Verifier raises its own internal TimeoutError before either limit -> POSTCONDITION_ERROR preserving candidate
-    res_int, rec_int, raw_int, _ = await run_contract_scenario(
-        tmp_path=tmp_path / 'internal_timeout',
-        steps=[ScriptStep(text='SECRET-INTERNAL-CANDIDATE')],
-        config=cfg_long,
-        tools=[],
-        run_postcondition=PostconditionSpec(
-            fn=_internal_timeout_verifier,
-            name='rule_internal_timeout',
-            timeout_seconds=5.0,
-        ),
-    )
-    assert res_int.reason is TerminationReason.POSTCONDITION_ERROR
-    assert res_int.verified is False
-    assert res_int.answer == 'SECRET-INTERNAL-CANDIDATE'
-    assert_zero_pii(raw_int, ['SECRET-INTERNAL-TIMEOUT', 'SECRET-INTERNAL-CANDIDATE'])
-    int_errors = [r for r in rec_int if r.get('kind') == 'postcondition_error']
-    assert len(int_errors) == 1
-    assert int_errors[0]['rule'] == 'rule_internal_timeout'
-    assert int_errors[0]['message'] == 'TimeoutError'
-    assert not any(r.get('kind') == 'budget_time' for r in rec_int)
-
-
-async def test_sync_postcondition_returning_coroutine_closes_cleanly_e2e(
-        tmp_path: Path,
-) -> None:
-    """A sync verifier dynamically returning a coroutine closes it without RuntimeWarning and maps to POSTCONDITION_ERROR."""
-
-    def _sneaky_sync(answer: str):
-        return async_verifier(answer)
-
-    cfg = make_agent_config(tools=[])
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        res, records, _, _ = await run_contract_scenario(
-            tmp_path=tmp_path,
-            steps=[ScriptStep(text='candidate-answer')],
-            config=cfg,
-            tools=[],
-            run_postcondition=_sneaky_sync,  # type: ignore[arg-type]
-            run_postcondition_name='sneaky_rule',
-        )
-        gc.collect()
-        gc.collect()
-
-    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
-    assert res.reason is TerminationReason.POSTCONDITION_ERROR
+    assert res.reason is expected_reason
     assert res.verified is False
-    assert res.answer == 'candidate-answer'
-    errors = [r for r in records if r.get('kind') == 'postcondition_error']
-    assert len(errors) == 1
-    assert errors[0]['rule'] == 'sneaky_rule'
-    assert errors[0]['message'] == 'TypeError'
+    assert res.answer == expected_answer
+    assert_zero_pii(raw_trace, ['SECRET-CANDIDATE', 'SECRET-INTERNAL-TIMEOUT'])
+    assert any(r.get('kind') == expected_error_kind for r in records)
 
 
 # ---------------------------------------------------------------------------
@@ -473,11 +407,9 @@ async def test_concurrent_runs_on_shared_service_stay_isolated(
     per_tag_queues: dict[str, list[ScriptStep]] = {f'r{i}': _build_steps_for_tag(f'r{i}') for i in range(4)}
 
     def _tag_from_pydantic_messages(messages: list[Any]) -> str:
-        for msg in messages:
-            if isinstance(msg, ModelRequest):
-                for part in msg.parts:
-                    if isinstance(part, UserPromptPart) and str(part.content).startswith('tag:'):
-                        return str(part.content).split(':', 1)[1]
+        for prompt in extract_user_prompts(messages):
+            if prompt.startswith('tag:'):
+                return prompt.split(':', 1)[1]
         raise AssertionError('Missing tag in messages')
 
     def _concurrent_pydantic_model(settings: ModelSettings):

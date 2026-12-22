@@ -10,6 +10,7 @@ from det_spine.tools import (
     ToolRegistry,
     ToolStatus,
 )
+from det_spine.tools.tool import normalize_strict_json_schema
 
 
 class _EmptyStrictArgs(BaseModel):
@@ -55,6 +56,18 @@ class _StrictWithFreeDictArgs(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     payload: dict[str, Any]
+
+
+class _StrictTupleArgs(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    pair: tuple[_StrictNestedItem, str]
+
+
+class _StrictWithLooseTupleItemArgs(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    pair: tuple[dict[str, Any], str]
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +279,134 @@ def test_tool_rejects_incompatible_strict_schemas(args_model: type[BaseModel], e
     """Tool(strict=True) fails fast on OpenAI-incompatible JSON schemas."""
     with pytest.raises(ValueError, match=expected_match):
         Tool(name="bad_schema", description="", fn=echo_fn, args_model=args_model, strict=True)
+
+
+def test_tool_strict_walks_prefix_items_and_draft7_definitions():
+    """Tool(strict=True) and normalize_strict_json_schema traverse tuple prefixItems and JSON Schema draft-7 definitions."""
+    # (A) Valid tuple[...] schema with prefixItems
+    valid_tuple_schema = _StrictTupleArgs.model_json_schema()
+    assert "prefixItems" in valid_tuple_schema["properties"]["pair"]
+    valid_tuple_tool = Tool(
+        name="strict_tuple",
+        description="",
+        fn=echo_fn,
+        args_model=_StrictTupleArgs,
+        strict=True,
+    )
+    assert valid_tuple_tool.strict is True
+
+    # (B) Inline non-strict object directly inside prefixItems[0] is rejected by _walk_json_schema
+    loose_tuple_schema = _StrictWithLooseTupleItemArgs.model_json_schema()
+    assert "prefixItems" in loose_tuple_schema["properties"]["pair"]
+    assert "$defs" not in loose_tuple_schema
+    with pytest.raises(ValueError, match=r"prefixItems\[0\].*additionalProperties=false"):
+        Tool(
+            name="bad_tuple",
+            description="",
+            fn=echo_fn,
+            args_model=_StrictWithLooseTupleItemArgs,
+            strict=True,
+        )
+
+    # (C) JSON Schema draft-7 'definitions' (valid, missing additionalProperties, and missing required)
+    class _Draft7ValidDefinitionsArgs(BaseModel):
+        @classmethod
+        def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            del args, kwargs
+            return {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "pair": {
+                        "type": "array",
+                        "prefixItems": [
+                            {"type": "object", "additionalProperties": False, "properties": {}},
+                            {"$ref": "#/definitions/StrictItem"},
+                        ],
+                    },
+                },
+                "required": ["pair"],
+                "definitions": {
+                    "StrictItem": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"code": {"type": "string"}},
+                        "required": ["code"],
+                    },
+                    "EmptyDef": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {},
+                    },
+                },
+            }
+
+    class _Draft7LooseDefinitionsArgs(BaseModel):
+        @classmethod
+        def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            del args, kwargs
+            return {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {"item": {"$ref": "#/definitions/LooseItem"}},
+                "required": ["item"],
+                "definitions": {
+                    "LooseItem": {
+                        "type": "object",
+                        "properties": {"code": {"type": "string"}},
+                        "required": ["code"],
+                    },
+                },
+            }
+
+    class _Draft7OptionalDefinitionsArgs(BaseModel):
+        @classmethod
+        def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            del args, kwargs
+            return {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {"item": {"$ref": "#/definitions/OptItem"}},
+                "required": ["item"],
+                "definitions": {
+                    "OptItem": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"code": {"type": "string"}},
+                    },
+                },
+            }
+
+    draft7_tool = Tool(
+        name="draft7_valid",
+        description="",
+        fn=echo_fn,
+        args_model=_Draft7ValidDefinitionsArgs,
+        strict=True,
+    )
+    raw_draft7 = draft7_tool.parameters
+    normalized_draft7 = normalize_strict_json_schema(raw_draft7)
+    assert normalized_draft7["properties"]["pair"]["prefixItems"][0]["required"] == []
+    assert normalized_draft7["definitions"]["EmptyDef"]["required"] == []
+    assert "required" not in raw_draft7["definitions"]["EmptyDef"]
+
+    with pytest.raises(ValueError, match=r"definitions\.LooseItem.*additionalProperties=false"):
+        Tool(
+            name="draft7_loose",
+            description="",
+            fn=echo_fn,
+            args_model=_Draft7LooseDefinitionsArgs,
+            strict=True,
+        )
+
+    with pytest.raises(ValueError, match=r"definitions\.OptItem.*optional properties not listed in 'required'"):
+        Tool(
+            name="draft7_optional",
+            description="",
+            fn=echo_fn,
+            args_model=_Draft7OptionalDefinitionsArgs,
+            strict=True,
+        )
 
 
 def test_registry_rejects_duplicate_tool_names_and_preserves_order():

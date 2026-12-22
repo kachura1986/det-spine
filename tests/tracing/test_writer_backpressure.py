@@ -1,9 +1,5 @@
-"""Backpressure and deferred-close tests for TraceWriter under queue saturation.
-
-CONTRACT: det_spine/tracing/writer.py handles bounded-queue saturation gracefully — asserts in-band records_dropped
-and latched truncated_at_bytes markers, _CloseCmd bypassing data caps, deferred closes without descriptor leaks,
-and no-op degradation when open is dropped on a full queue.
-"""
+"""Backpressure and deferred-close tests for TraceWriter under queue saturation."""
+import json
 import logging
 import threading
 from pathlib import Path
@@ -121,12 +117,110 @@ def test_size_cap_under_queue_saturation_latches_truncation_marker_and_ignores_r
         assert writer.close()
 
 
+def test_idle_open_run_drains_truncated_marker_immediately_under_foreign_queue_saturation(
+        tmp_path, install_write_gate,
+):
+    """An idle open run (_inflight_counts == 0) drains records_dropped and truncated_at_bytes immediately without close()/flush() and blocks later direct writes."""
+    writes_lock = threading.Lock()
+    written_events: list[tuple[Path, str, int | None, int | None]] = []
+
+    def _record_write(path: Path, data: str) -> None:
+        rec = json.loads(data)
+        with writes_lock:
+            written_events.append((path, rec['t'], rec.get('dropped_count'), rec.get('limit_bytes')))
+
+    gate = install_write_gate(tmp_path, once=True, armed=False, on_write=_record_write)
+
+    writer = TraceWriter(tmp_path, max_queue_size=1)
+    t_other: Trace | None = None
+    t_idle: Trace | None = None
+    try:
+        t_other = Trace(writer, agent_name='other', max_file_bytes=400)
+        assert writer.flush()
+        t_idle = Trace(writer, agent_name='idle', max_file_bytes=200)
+        assert writer.flush()
+        assert t_other.path is not None
+        assert t_idle.path is not None
+
+        gate.arm()
+        t_other._write({'t': 'other_1', 'pad': 'x' * 20})  # blocks inside worker
+        assert gate.entered.wait(timeout=5.0)
+        t_other._write({'t': 'other_2', 'pad': 'y' * 20})  # fills the single queue slot (_data_count == 1)
+
+        # Truncate t_other first (inflight == 2 > 0) so _next_cmd() must skip it without busy-spin
+        t_other._write({'t': 'other_oversized', 'pad': 'z' * 250})
+        assert t_other._capped is True
+
+        # t_idle has _inflight_counts == 0 while the queue is saturated by t_other
+        t_idle._write({'t': 'idle_drop_1'})
+        t_idle._write({'t': 'idle_drop_2'})
+        t_idle._write({'t': 'idle_oversized', 'pad': 'w' * 250})
+        assert t_idle._capped is True
+
+        with writer._lock:
+            assert writer._inflight_counts.get(t_idle.run_id, 0) == 0
+            assert writer._inflight_counts.get(t_other.run_id, 0) == 2
+            assert t_idle.run_id in writer._truncated_runs
+            assert t_idle.run_id in writer._truncated_markers
+            assert writer._dropped_counts[t_idle.run_id] == 2
+
+        # Release other_1 without calling close() or flush(): t_idle drains ahead of other_2
+        gate.disarm()
+
+        def _all_five_written() -> bool:
+            with writes_lock:
+                return len(written_events) >= 5
+
+        _wait_until(_all_five_written, message='Timed out waiting for idle truncation drain')
+
+        with writes_lock:
+            snapshot = list(written_events)
+
+        assert snapshot == [
+            (t_other.path, 'other_1', None, None),
+            (t_idle.path, 'records_dropped', 2, None),
+            (t_idle.path, 'truncated_at_bytes', None, 200),
+            (t_other.path, 'other_2', None, None),
+            (t_other.path, 'truncated_at_bytes', None, 400),
+        ]
+
+        # Both runs remain open, yet direct writer._write() / writer._truncate() stay blocked until _close()
+        assert t_idle.closed is False
+        assert writer._write(t_idle.run_id, '{"t": "late_direct_write"}\n') is False
+        writer._truncate(t_idle.run_id, '{"t": "duplicate_trunc"}\n')
+        with writer._lock:
+            assert t_idle.run_id in writer._truncated_runs
+            assert t_idle.run_id not in writer._truncated_markers
+            assert t_idle.run_id not in writer._dropped_counts
+
+        t_idle.close()
+        t_other.close()
+        with writer._lock:
+            assert t_idle.run_id not in writer._truncated_runs
+            assert t_other.run_id not in writer._truncated_runs
+
+        assert [(r['t'], r.get('dropped_count'), r.get('limit_bytes')) for r in t_idle.records()] == [
+            ('records_dropped', 2, None),
+            ('truncated_at_bytes', None, 200),
+        ]
+        assert [(r['t'], r.get('dropped_count'), r.get('limit_bytes')) for r in t_other.records()] == [
+            ('other_1', None, None),
+            ('other_2', None, None),
+            ('truncated_at_bytes', None, 400),
+        ]
+    finally:
+        gate.disarm()
+        if t_idle is not None:
+            t_idle.close()
+        if t_other is not None:
+            t_other.close()
+        assert writer.close()
+
+
 def test_trace_writer_close_cmd_bypasses_data_cap_and_defers_when_close_cap_is_full(
         tmp_path, monkeypatch, caplog,
 ):
-    """_CloseCmd bypasses a saturated data queue, and when close queue is also full both inflight>0 and inflight==0
-    runs defer closing cleanly without leaking descriptors or losing records_dropped markers.
-    """
+    """_CloseCmd bypasses a saturated data queue and defers closing cleanly for both inflight and idle runs when full."""
     close_entered = threading.Event()
     release_close = threading.Event()
     closed_paths: list[Path] = []

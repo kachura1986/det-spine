@@ -131,7 +131,7 @@ def _httpx_status_error(
 
 
 # ---------------------------------------------------------------------------
-# 1-3. Post-connect transport, protocol, and socket tear-down errors -> False
+# Post-connect transport, protocol, and socket tear-down errors -> False
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
@@ -176,7 +176,7 @@ def test_post_connect_transport_and_protocol_errors_never_retry(exc_factory) -> 
 
 
 # ---------------------------------------------------------------------------
-# 4. Positive connect-phase signals (httpx2 and httpx)
+# Positive connect-phase signals (httpx2 and httpx)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
@@ -218,7 +218,7 @@ def test_confirmed_connect_phase_errors_allow_retry(exc_factory) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Bare broad base classes without confirmed connect cause -> False
+# Bare broad base classes without confirmed connect cause -> False
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
@@ -248,7 +248,7 @@ def test_broad_base_connection_and_transport_classes_do_not_retry_without_confir
 
 
 # ---------------------------------------------------------------------------
-# 6. APITimeoutError deferred verdict
+# APITimeoutError deferred verdict
 # ---------------------------------------------------------------------------
 
 def test_api_timeout_error_requires_confirmed_connect_timeout_cause() -> None:
@@ -271,7 +271,7 @@ def test_api_timeout_error_requires_confirmed_connect_timeout_cause() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. HTTP statuses, quota/billing 429s, retry hints, 500, and 502/503/504
+# HTTP statuses, quota/billing 429s, retry hints, 500, and 502/503/504
 # ---------------------------------------------------------------------------
 
 def test_openai_429_rate_limit_is_retryable_across_sdk_and_http_wrappers() -> None:
@@ -342,7 +342,7 @@ def test_non_integer_and_bool_status_codes_are_ignored(bad_status: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 8. Absolute priority of global veto across sibling branches and custom rules
+# Absolute priority of global veto across sibling branches and custom rules
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
@@ -410,7 +410,7 @@ def test_connect_timeout_itself_cannot_bypass_global_metadata_veto() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 9. Cyclic exception graphs
+# Cyclic exception graphs
 # ---------------------------------------------------------------------------
 
 def test_cyclic_exception_graphs_terminate_cleanly() -> None:
@@ -433,7 +433,7 @@ def test_cyclic_exception_graphs_terminate_cleanly() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 10. Unknown provider and unknown exceptions -> False
+# Unknown provider and unknown exceptions -> False
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize('provider', [None, '', 'unknown_provider'])
@@ -474,7 +474,7 @@ def test_custom_provider_rule_receives_category_and_decides_retry() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 11. Optional httpx import
+# Optional httpx import
 # ---------------------------------------------------------------------------
 
 def test_errors_module_imports_and_classifies_httpx2_without_httpx(
@@ -500,7 +500,7 @@ def test_errors_module_imports_and_classifies_httpx2_without_httpx(
 
 
 # ---------------------------------------------------------------------------
-# 12. is_timeout_error
+# is_timeout_error
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(

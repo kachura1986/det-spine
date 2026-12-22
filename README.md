@@ -239,7 +239,7 @@ ops_assistant:
 <a id="examples"></a>
 ## Examples
 
-See [`examples/README.md`](./examples/README.md) for 7 runnable end-to-end scripts covering strict JSON classification (`01`), tool validation/truncation/anti-loop guards (`02`), 80% budget warnings and `Finalization.LLM` / `FALLBACK` (`03`), read-only NL2SQL with PII-minimized trace verification (`04`), multi-agent YAML + multi-turn history (`05`), hybrid Push + Pull BM25 tool search across 25 enterprise tools (`06`), and FastAPI HTTP + `/chat/stream` SSE integration with lifespan management, client-disconnect cancellation, `RunIdLogFilter` correlation, and `503` backpressure (`07`).
+See [`examples/README.md`](./examples/README.md) for runnable end-to-end scripts covering strict JSON classification, tool validation and resilience guards, budget warnings and finalization, read-only NL2SQL with PII-minimized trace auditing, multi-agent YAML configuration, hybrid dynamic tool search, FastAPI HTTP and SSE integration, cancellation-safe idempotent side effects, and local decision-model postconditions via Ollama.
 
 ---
 
@@ -260,11 +260,20 @@ See [`examples/README.md`](./examples/README.md) for 7 runnable end-to-end scrip
 From the repository root (via `uv`):
 
 ```bash
-# Default suite: unit, contract, property-based (Hypothesis), and AST architecture isolation
+# Default suite: unit, contract, property-based (Hypothesis), stress, and AST architecture isolation
 uv run pytest
 
-# Opt-in ToolSearch scalability & memoization benchmarks (100 / 1,000 / 10,000 tools)
+# Property-based and fuzz invariant tests (Hypothesis) — included in default `uv run pytest`
+uv run pytest -m invariant
+
+# High-concurrency stress tests (semaphores, ToolConcurrencyGate, TraceWriter) — included in default `uv run pytest`
+uv run pytest -m stress
+
+# Opt-in ToolSearch scalability & memoization benchmarks (100 / 1,000 / 10,000 tools) — excluded from default via `-m "not benchmark"`
 uv run pytest -m benchmark -s
+
+# FastAPI SSE integration tests (skipped by default without the `examples` dependency group)
+uv run --group dev --group examples pytest tests/contract/test_streaming_fastapi.py
 ```
 
 ---

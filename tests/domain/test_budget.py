@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _testing import make_budget_limits
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
@@ -18,22 +19,6 @@ from det_spine import (
     TariffRates,
     TerminationReason,
 )
-
-
-def _limits(
-        *,
-        max_steps: int = 10,
-        max_seconds: float = 60.0,
-        max_tokens: int = 1000,
-        max_cost: float = 1.0,
-) -> BudgetLimits:
-    return BudgetLimits(
-        max_steps=max_steps,
-        max_seconds=max_seconds,
-        max_tokens=max_tokens,
-        max_cost=max_cost,
-    )
-
 
 # ---------------------------------------------------------------------------
 # TariffRates validation & cost calculation
@@ -183,10 +168,10 @@ def test_budget_limits_rejects_non_finite_floats(field: str, non_finite: float):
 
 def test_budget_limits_allows_zero_cost_for_free_models():
     """max_cost=0 is valid for free models alongside finite positive limits."""
-    limits = _limits(max_cost=0.0)
+    limits = make_budget_limits(max_cost=0.0)
     assert limits.max_cost == 0.0
 
-    paid_limits = _limits(max_steps=5, max_seconds=12.5, max_tokens=2000, max_cost=1.25)
+    paid_limits = make_budget_limits(max_steps=5, max_seconds=12.5, max_tokens=2000, max_cost=1.25)
     assert paid_limits.max_seconds == 12.5
     assert paid_limits.max_cost == 1.25
 
@@ -319,12 +304,12 @@ def test_agent_policy_rejects_out_of_range_bounds(overrides: dict):
 
 def test_remaining_cost_free_vs_paid_tariff():
     """max_cost=0 yields math.inf; paid tariffs return remaining balance clamped at 0.0."""
-    free_budget = Budget(limits=_limits(max_cost=0.0))
+    free_budget = Budget(limits=make_budget_limits(max_cost=0.0))
     assert free_budget.remaining_cost() is math.inf
     free_budget.cost = 0.01
     assert free_budget.remaining_cost() is math.inf
 
-    paid_budget = Budget(limits=_limits(max_cost=0.50))
+    paid_budget = Budget(limits=make_budget_limits(max_cost=0.50))
     assert paid_budget.remaining_cost() == pytest.approx(0.50)
     paid_budget.cost = 0.75
     assert paid_budget.remaining_cost() == 0.0
@@ -333,7 +318,7 @@ def test_remaining_cost_free_vs_paid_tariff():
 def test_remaining_steps_tokens_and_seconds_clamp_at_zero(monkeypatch):
     """Remaining counters clamp at 0 when usage meets or exceeds configured limits."""
     monkeypatch.setattr(Budget, 'elapsed', lambda self: 75.0)
-    budget = Budget(limits=_limits(max_steps=3, max_seconds=60.0, max_tokens=500))
+    budget = Budget(limits=make_budget_limits(max_steps=3, max_seconds=60.0, max_tokens=500))
 
     assert budget.can_start_step() is True
     assert budget.remaining_steps() == 3
@@ -353,7 +338,7 @@ def test_remaining_steps_tokens_and_seconds_clamp_at_zero(monkeypatch):
 
 def test_exceeded_without_steps_free_model_semantics():
     """Free model (max_cost=0) passes at cost=0 and stops immediately on any positive cost."""
-    budget = Budget(limits=_limits(max_cost=0.0))
+    budget = Budget(limits=make_budget_limits(max_cost=0.0))
     assert budget.exceeded_without_steps() is None
 
     budget.cost = 0.000001
@@ -362,7 +347,7 @@ def test_exceeded_without_steps_free_model_semantics():
 
 def test_exceeded_without_steps_paid_model_boundary():
     """Paid model stops when cost >= max_cost and ignores exhausted steps."""
-    budget = Budget(limits=_limits(max_steps=1, max_cost=0.50))
+    budget = Budget(limits=make_budget_limits(max_steps=1, max_cost=0.50))
     budget.steps = 1  # steps exhausted — must NOT trigger here
     budget.cost = 0.4999
     assert budget.exceeded_without_steps() is None
@@ -373,7 +358,7 @@ def test_exceeded_without_steps_paid_model_boundary():
 
 def test_exceeded_without_steps_checks_time_then_tokens_then_cost(monkeypatch):
     """Check precedence is strictly time -> tokens -> cost."""
-    budget = Budget(limits=_limits(max_seconds=10.0, max_tokens=100, max_cost=1.0))
+    budget = Budget(limits=make_budget_limits(max_seconds=10.0, max_tokens=100, max_cost=1.0))
     budget.tokens = 200
     budget.cost = 5.0
 
@@ -398,7 +383,7 @@ def test_ratios_overrun_and_zero_max_cost_guard(monkeypatch):
     """ratios() exceeds 1.0 on overrun and avoids ZeroDivisionError when max_cost=0."""
     monkeypatch.setattr(Budget, 'elapsed', lambda self: 30.0)
 
-    free_budget = Budget(limits=_limits(max_steps=10, max_seconds=60.0, max_tokens=1000, max_cost=0.0))
+    free_budget = Budget(limits=make_budget_limits(max_steps=10, max_seconds=60.0, max_tokens=1000, max_cost=0.0))
     free_budget.steps = 12
     free_budget.tokens = 1500
 
@@ -421,7 +406,7 @@ def test_soft_warning_triggers_at_80_percent_on_any_dimension(
     """soft_warning emits once any single utilization dimension reaches 0.8 (80%)."""
     elapsed = 0.0
     monkeypatch.setattr(Budget, 'elapsed', lambda self: elapsed)
-    budget = Budget(limits=_limits(max_steps=10, max_seconds=100.0, max_tokens=1000, max_cost=1.0))
+    budget = Budget(limits=make_budget_limits(max_steps=10, max_seconds=100.0, max_tokens=1000, max_cost=1.0))
 
     if dimension == 'time':
         elapsed = below_value
@@ -441,7 +426,7 @@ def test_soft_warning_triggers_at_80_percent_on_any_dimension(
 def test_snapshot_format(monkeypatch):
     """snapshot returns human-readable usage/limit strings for all four dimensions."""
     monkeypatch.setattr(Budget, 'elapsed', lambda self: 12.34)
-    budget = Budget(limits=_limits(max_steps=12, max_seconds=60.0, max_tokens=2000, max_cost=0.25))
+    budget = Budget(limits=make_budget_limits(max_steps=12, max_seconds=60.0, max_tokens=2000, max_cost=0.25))
     budget.steps = 3
     budget.tokens = 450
     budget.cost = 0.01234
@@ -464,7 +449,7 @@ def test_snapshot_honors_explicit_elapsed_seconds_and_rejects_invalid_values(mon
         return 99.9
 
     monkeypatch.setattr(Budget, 'elapsed', _counting_elapsed)
-    budget = Budget(limits=_limits(max_seconds=60.0))
+    budget = Budget(limits=make_budget_limits(max_seconds=60.0))
 
     assert budget.snapshot(elapsed_seconds=0)['seconds'] == '0.0/60.0'
     assert budget.snapshot(elapsed_seconds=1.24)['seconds'] == '1.2/60.0'
@@ -480,7 +465,7 @@ def test_snapshot_honors_explicit_elapsed_seconds_and_rejects_invalid_values(mon
 
 def test_record_llm_accumulates_and_rejects_invalid_values():
     """record_llm accumulates usage and raises ValidationError on negative, non-strict, or non-finite values."""
-    budget = Budget(limits=_limits())
+    budget = Budget(limits=make_budget_limits())
     budget.record_llm(in_tokens=100, out_tokens=50, cost=0.01)
     budget.record_llm(in_tokens=200, out_tokens=25, cost=0.02)
 
@@ -509,7 +494,7 @@ def test_record_llm_accumulates_and_rejects_invalid_values():
 
 def test_elapsed_uses_monotonic_clock():
     """elapsed() reflects wall-clock progression relative to Budget.started."""
-    budget = Budget(limits=_limits())
+    budget = Budget(limits=make_budget_limits())
     budget.started = time.monotonic() - 2.5
     assert budget.elapsed() >= 2.5
 
@@ -617,7 +602,7 @@ def test_property_budget_exceeded_without_steps_enforces_time_tokens_cost_preced
 ) -> None:
     """exceeded_without_steps follows strict time -> tokens -> cost precedence, ignores steps, and clamps remaining_*."""
     budget = Budget(
-        limits=_limits(
+        limits=make_budget_limits(
             max_steps=max_steps,
             max_seconds=max_seconds,
             max_tokens=max_tokens,
@@ -681,7 +666,7 @@ def test_property_budget_soft_warning_threshold_and_monotonicity(
         d_cost: float,
 ) -> None:
     """soft_warning triggers strictly at >= 0.8 utilization and stays monotonic under non-negative usage increments."""
-    limits = _limits(
+    limits = make_budget_limits(
         max_steps=max_steps,
         max_seconds=max_seconds,
         max_tokens=max_tokens,

@@ -1,4 +1,5 @@
 """Unit tests for ToolSearchEntry, InMemoryBM25SearchBackend, and create_tool_search_toolset."""
+import asyncio
 import hashlib
 import json
 from collections import OrderedDict
@@ -345,12 +346,9 @@ async def test_preselect_resolver_memoizes_per_run_and_query_with_bounded_lru_an
         preselect_top_k=2,
         resolve_timeout_seconds=1.0,
     )
-    assert ts.resolver is not None
-    preselect_cache = next(
-        cell.cell_contents
-        for cell in (ts.resolver.__closure__ or ())
-        if isinstance(cell.cell_contents, OrderedDict)
-    )
+    assert isinstance(ts.resolver, search_mod._PreselectResolver)
+    preselect_cache = ts.resolver._cache
+    assert isinstance(preselect_cache, OrderedDict)
 
     # Steps 1..3 within the same run_id and same (whitespace-normalized) query hit the backend once
     r1 = await ts.resolver(make_select_ctx('  find entity  ', run_id='run-1', step=1))
@@ -392,6 +390,70 @@ async def test_preselect_resolver_memoizes_per_run_and_query_with_bounded_lru_an
     recovered = await ts.resolver(make_select_ctx('flaky query', run_id='run-err', step=2))
     assert list(recovered) == ['entity_a']
     assert len(seen_queries) == 6
+
+
+async def test_preselect_resolver_concurrent_cache_miss_updates_lru_via_move_to_end(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When two coroutines miss on the same (run_id, query_digest), the later completion moves the key to MRU."""
+    monkeypatch.setattr(search_mod, '_PRESELECT_CACHE_MAX_SIZE', 2)
+
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    calls: list[str] = []
+
+    class _ConcurrentBackend:
+        async def search(self, query: str, *, limit: int) -> Sequence[str]:
+            del limit
+            calls.append(query)
+            if query == 'query a' and len(calls) == 1:
+                first_entered.set()
+                await release_first.wait()
+            return ['entity_a'] if query == 'query a' else ['entity_b']
+
+    ts = create_tool_search_toolset(
+        'entities',
+        [make_tool('entity_a'), make_tool('entity_b')],
+        backend=_ConcurrentBackend(),
+        preselect_top_k=2,
+        resolve_timeout_seconds=1.0,
+    )
+    assert isinstance(ts.resolver, search_mod._PreselectResolver)
+
+    # Coroutine 1 misses on 'query a' and pauses inside backend.search
+    task1 = asyncio.create_task(ts.resolver(make_select_ctx('query a', run_id='run-1', step=1)))
+    await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+
+    # Coroutine 2 concurrently misses on the same key and populates cache: [A]
+    res2 = await ts.resolver(make_select_ctx('query a', run_id='run-1', step=2))
+    assert list(res2) == ['entity_a']
+
+    # Query B populates cache: [A, B] (A is currently LRU)
+    res_b = await ts.resolver(make_select_ctx('query b', run_id='run-1', step=3))
+    assert list(res_b) == ['entity_b']
+
+    # Coroutine 1 finishes and rewrites A -> move_to_end must refresh order to [B, A]
+    release_first.set()
+    res1 = await asyncio.wait_for(task1, timeout=2.0)
+    assert list(res1) == ['entity_a']
+
+    # Query C evicts B (not A), leaving [A, C]
+    res_c = await ts.resolver(make_select_ctx('query c', run_id='run-1', step=4))
+    assert list(res_c) == ['entity_b']
+
+    key_a = ('run-1', hashlib.sha256(b'query a').hexdigest())
+    key_b = ('run-1', hashlib.sha256(b'query b').hexdigest())
+    key_c = ('run-1', hashlib.sha256(b'query c').hexdigest())
+
+    assert list(ts.resolver._cache) == [key_a, key_c]
+    assert key_b not in ts.resolver._cache
+    assert len(calls) == 4
+
+    # A is still cached; B was evicted and hits the backend again
+    await ts.resolver(make_select_ctx('query a', run_id='run-1', step=5))
+    assert len(calls) == 4
+    await ts.resolver(make_select_ctx('query b', run_id='run-1', step=6))
+    assert len(calls) == 5
 
 
 def test_create_tool_search_toolset_pure_pull_mode_disables_resolver() -> None:

@@ -19,8 +19,7 @@ from pydantic_ai.messages import (
 )
 
 from ..._utils import stable_hash
-from ...domain import ToolCall, validate_initial_messages
-from ...domain.task import parse_user_content_mapping
+from ...domain import ToolCall, parse_user_content_mapping, validate_initial_messages
 from .._internal import _DISCARDED_RESPONSE_FLAG
 
 
@@ -112,12 +111,12 @@ def adapt_initial_messages(
     CONTRACT: when ``validate=True`` (default), validates message structure fail-fast via
     :func:`~det_spine.domain.validate_initial_messages` with ``snapshot=False`` (non-empty history,
     ``'user'`` / ``'assistant'`` roles, valid multimodal user content) without deep-snapshotting, because this
-    function allocates new PydanticAI message objects and never mutates input containers. Internal callers that
-    have already validated ``initial_messages`` (such as ``PydanticAgentRunner._run_impl``) may pass
-    ``validate=False`` to avoid a redundant O(n) pass. Multimodal list payloads in user messages are converted
-    into valid PydanticAI ``UserContent`` items. When the final message has ``role == 'user'``, it is detached
-    as ``user_prompt`` so ``Agent.run`` appends it once without duplicating the trailing turn; when the history
-    ends with ``'assistant'``, ``user_prompt`` is ``None`` and the entire sequence is passed via ``message_history``.
+    function allocates new PydanticAI message objects and never mutates input containers. Callers that have
+    already validated ``initial_messages`` may pass ``validate=False`` to avoid a redundant O(n) pass.
+    Multimodal list payloads in user messages are converted into valid PydanticAI ``UserContent`` items. When
+    the final message has ``role == 'user'``, it is detached as ``user_prompt`` so ``Agent.run`` appends it
+    once without duplicating the trailing turn; when the history ends with ``'assistant'``, ``user_prompt`` is
+    ``None`` and the entire sequence is passed via ``message_history``.
 
     Args:
         initial_messages: Starting conversation history from ``Task.initial_messages``.
@@ -250,8 +249,12 @@ def messages_to_canonical_history(
     CONTRACT: used for context-budget size estimation, PII-minimized ``Trace.step`` / ``Trace.finalize`` window hashing,
     and ``deterministic_fallback`` inspection. System prompts, discarded placeholder responses, and text responses
     rejected by output validation are excluded from the canonical history. When ``binary_hash_cache`` is supplied,
-    SHA-256 digests of immutable ``bytes`` payloads inside ``BinaryContent`` are memoized by object identity for the
-    lifetime of the cache to avoid re-hashing large attachments on every step.
+    SHA-256 digests of exact immutable ``bytes`` payloads (``type(raw_bytes) is bytes``, excluding ``bytearray``,
+    ``memoryview``, and subclasses) inside ``BinaryContent`` are memoized by ``id()`` to avoid re-hashing large
+    attachments on every step. Each cache entry retains a strong reference to the original ``bytes`` object for the
+    lifetime of the run/cache (verified via ``is``), preventing garbage collection and ``id()`` reuse collisions;
+    callers must keep ``binary_hash_cache`` strictly per-run (never shared across runs) so binary attachments are not
+    pinned in memory after the run completes.
     """
     canonical: list[dict[str, Any]] = []
 

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from _testing import echo_tool
+from _testing import assistant_resp, echo_tool, make_budget_limits, make_task, user_req
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic_ai.messages import (
@@ -25,10 +25,8 @@ import det_spine.context.context_window as cw_mod
 import det_spine.runtime.history.adaptation as adaptation_mod
 from det_spine import (
     AgentPolicy,
-    BudgetLimits,
     ContextLimits,
     ContextOverflow,
-    Task,
     TerminationReason,
     Trace,
 )
@@ -42,18 +40,6 @@ from det_spine.runtime.instrumentation import _discarded_model_response
 from det_spine.tools import ToolRegistry
 
 SYSTEM = 'You are a helpful agent.'
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _user_req(text: str, *, metadata: dict[str, Any] | None = None) -> ModelRequest:
-    return ModelRequest(parts=[UserPromptPart(content=text)], metadata=metadata)
-
-
-def _assistant_resp(text: str) -> ModelResponse:
-    return ModelResponse(parts=[TextPart(content=text)])
 
 
 def _collect_tool_ids(messages: list[ModelMessage]) -> tuple[set[str], set[str]]:
@@ -80,10 +66,10 @@ def _collect_tool_ids(messages: list[ModelMessage]) -> tuple[set[str], set[str]]
 def test_multi_tool_calls_and_retries_stay_indivisible_across_non_adjacent_messages() -> None:
     """Multiple ToolCallPart <-> ToolReturnPart (including retried outcomes) sharing tool_call_id are never split."""
     history: list[ModelMessage] = [
-        _user_req('q0'),
-        _assistant_resp('a0'),
+        user_req('q0'),
+        assistant_resp('a0'),
         # Middle turn with multiple tool calls, split across requests with an intervening user message
-        _user_req('q1-tool-batch'),
+        user_req('q1-tool-batch'),
         ModelResponse(parts=[
             ToolCallPart(tool_name='echo', args={'value': '1'}, tool_call_id='call_a'),
             ToolCallPart(tool_name='echo', args={'value': '2'}, tool_call_id='call_b'),
@@ -91,13 +77,13 @@ def test_multi_tool_calls_and_retries_stay_indivisible_across_non_adjacent_messa
         ModelRequest(parts=[
             ToolReturnPart(tool_name='echo', content='res_a', tool_call_id='call_a'),
         ]),
-        _user_req('q2-interleaved'),
+        user_req('q2-interleaved'),
         ModelRequest(parts=[
             ToolReturnPart(tool_name='echo', content='fix args', tool_call_id='call_b', outcome='retried'),
         ]),
         ModelResponse(parts=[TextPart(content='done with batch')]),
         # Trailing turn
-        _user_req('q_last'),
+        user_req('q_last'),
     ]
 
     # Budget too tight to fit the whole indivisible middle span (6 canonical msgs), so the entire span drops
@@ -117,14 +103,14 @@ def test_multi_tool_calls_and_retries_stay_indivisible_across_non_adjacent_messa
 def test_active_incomplete_tool_turn_is_preserved_when_middle_turns_drop() -> None:
     """An active trailing turn ending in ToolReturnPart (ok or retried) stays pinned and intact."""
     history: list[ModelMessage] = [
-        _user_req('q0'),
-        _assistant_resp('a0'),
-        _user_req('q1-middle'),
-        _assistant_resp('a1-middle'),
-        _user_req('q2-middle'),
-        _assistant_resp('a2-middle'),
+        user_req('q0'),
+        assistant_resp('a0'),
+        user_req('q1-middle'),
+        assistant_resp('a1-middle'),
+        user_req('q2-middle'),
+        assistant_resp('a2-middle'),
         # Active incomplete turn: user -> multi-tool call -> tool return + retried tool return, no final text yet
-        _user_req('q_active'),
+        user_req('q_active'),
         ModelResponse(parts=[
             ToolCallPart(tool_name='echo', args={'value': 'x'}, tool_call_id='active_1'),
             ToolCallPart(tool_name='echo', args={'value': 'y'}, tool_call_id='active_2'),
@@ -151,23 +137,23 @@ def test_prepare_model_history_tracks_dropped_msgs_across_trimming_cases() -> No
     assert win_empty.dropped_msgs == 0
 
     # (B) Untrimmed history (even with discarded placeholder filtered out) -> dropped_msgs == 0
-    discarded = _discarded_model_response(_assistant_resp('ignored'))
-    short_history: list[ModelMessage] = [_user_req('q0'), discarded, _assistant_resp('a0')]
+    discarded = _discarded_model_response(assistant_resp('ignored'))
+    short_history: list[ModelMessage] = [user_req('q0'), discarded, assistant_resp('a0')]
     _, win_short = prepare_model_history(short_history, system_prompt=SYSTEM)
     assert len(win_short.messages) == 2
     assert win_short.dropped_msgs == 0
 
     # (C) Dropping a middle tool group (4 canonical msgs) + plain middle turn (2 canonical msgs) -> dropped_msgs == 6
     multi_turn: list[ModelMessage] = [
-        _user_req('q0'),
-        _assistant_resp('a0'),
-        _user_req('q1-tools'),
+        user_req('q0'),
+        assistant_resp('a0'),
+        user_req('q1-tools'),
         ModelResponse(parts=[ToolCallPart(tool_name='echo', args={'value': '1'}, tool_call_id='c1')]),
         ModelRequest(parts=[ToolReturnPart(tool_name='echo', content='out1', tool_call_id='c1')]),
-        _assistant_resp('a1-tools'),
-        _user_req('q2-plain'),
-        _assistant_resp('a2-plain'),
-        _user_req('q_last'),
+        assistant_resp('a1-tools'),
+        user_req('q2-plain'),
+        assistant_resp('a2-plain'),
+        user_req('q_last'),
     ]
     limits_drop_mid = ContextLimits(max_messages=4)
     trimmed_mid, win_mid = prepare_model_history(multi_turn, system_prompt=SYSTEM, limits=limits_drop_mid)
@@ -181,10 +167,10 @@ def test_prepare_model_history_tracks_dropped_msgs_across_trimming_cases() -> No
 
     # (D) Soft-pinned group 0 dropped -> dropped_msgs counts group 0's canonical messages (2)
     soft_pin_history: list[ModelMessage] = [
-        _user_req('q0'),
-        _assistant_resp('a0'),
-        _user_req('q_last'),
-        _assistant_resp('a_last'),
+        user_req('q0'),
+        assistant_resp('a0'),
+        user_req('q_last'),
+        assistant_resp('a_last'),
     ]
     trimmed_g0, win_g0 = prepare_model_history(
         soft_pin_history,
@@ -203,8 +189,8 @@ async def test_prepare_model_history_and_multistep_run_hash_binary_content_once(
     binary_item = BinaryContent(data=payload, media_type='image/png')
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content=['describe', binary_item])]),
-        _assistant_resp('looks good'),
-        _user_req('follow up'),
+        assistant_resp('looks good'),
+        user_req('follow up'),
     ]
 
     payload_hash_calls = 0
@@ -249,10 +235,10 @@ async def test_prepare_model_history_and_multistep_run_hash_binary_content_once(
         policy=AgentPolicy(empty_limit=2, repeat_limit=3),
         max_steps=4,
     )
-    task = Task(
+    task = make_task(
         system_prompt=SYSTEM,
         initial_messages=[{'role': 'user', 'content': ['describe', binary_item]}],
-        budget_limits=BudgetLimits(max_steps=4, max_seconds=30.0, max_tokens=10_000, max_cost=0.5),
+        budget_limits=make_budget_limits(max_steps=4),
     )
 
     with Trace(None) as trace:
@@ -274,9 +260,9 @@ def test_context_overflow_on_oversized_last_or_pinned_turn() -> None:
     limits_small = ContextLimits(max_estimated_chars=cw_mod.RESERVED_OUTPUT_CHARS + 500)
 
     oversized_last: list[ModelMessage] = [
-        _user_req('q0'),
-        _assistant_resp('a0'),
-        _user_req('X' * 600),
+        user_req('q0'),
+        assistant_resp('a0'),
+        user_req('X' * 600),
     ]
     with pytest.raises(ContextOverflow) as exc_chars:
         prepare_model_history(oversized_last, system_prompt=SYSTEM, limits=limits_small)
@@ -284,7 +270,7 @@ def test_context_overflow_on_oversized_last_or_pinned_turn() -> None:
 
     limits_large = ContextLimits(max_messages=3, max_estimated_chars=cw_mod.RESERVED_OUTPUT_CHARS + 10_000)
     many_pinned_active: list[ModelMessage] = [
-        _user_req('q_active'),
+        user_req('q_active'),
         ModelResponse(parts=[
             ToolCallPart(tool_name='echo', args={'value': '1'}, tool_call_id='c1'),
             ToolCallPart(tool_name='echo', args={'value': '2'}, tool_call_id='c2'),
@@ -304,10 +290,10 @@ def test_soft_pin_drops_group_zero_before_context_overflow_and_stays_idempotent(
     # (A) Message limit: group 0 (2 msgs) + active turn (2 msgs) > max_messages=3 -> drop group 0, keep active
     limits_msgs = ContextLimits(max_messages=3, max_estimated_chars=cw_mod.RESERVED_OUTPUT_CHARS + 10_000)
     history_msgs: list[ModelMessage] = [
-        _user_req('q0'),
-        _assistant_resp('a0'),
-        _user_req('q_last'),
-        _assistant_resp('a_last'),
+        user_req('q0'),
+        assistant_resp('a0'),
+        user_req('q_last'),
+        assistant_resp('a_last'),
     ]
     trimmed_msgs = trim_model_messages(history_msgs, system_prompt=SYSTEM, limits=limits_msgs)
     assert trimmed_msgs == [history_msgs[2], history_msgs[3]]
@@ -316,13 +302,13 @@ def test_soft_pin_drops_group_zero_before_context_overflow_and_stays_idempotent(
     # (B) Char budget: heavy group 0 (with SystemPromptPart) dropped so active turn + recent middle turn fit
     sys_part = SystemPromptPart(content='base system')
     limits_tight = ContextLimits(max_estimated_chars=cw_mod.RESERVED_OUTPUT_CHARS + len(SYSTEM) + 600)
-    mid_req = _user_req('q1-mid')
+    mid_req = user_req('q1-mid')
     history_chars: list[ModelMessage] = [
         ModelRequest(parts=[sys_part, UserPromptPart(content='0' * 400)]),
-        _assistant_resp('a0'),
+        assistant_resp('a0'),
         mid_req,
-        _assistant_resp('a1-mid'),
-        _user_req('L' * 500),
+        assistant_resp('a1-mid'),
+        user_req('L' * 500),
     ]
     trimmed_chars = trim_model_messages(history_chars, system_prompt=SYSTEM, limits=limits_tight)
     assert len(trimmed_chars) == 3
@@ -336,11 +322,11 @@ def test_soft_pin_drops_group_zero_before_context_overflow_and_stays_idempotent(
     # (C) When budget fits group 0 + active turn (but not middle turn), soft-pin keeps group 0 ahead of middle turn
     limits_prefer_g0 = ContextLimits(max_estimated_chars=cw_mod.RESERVED_OUTPUT_CHARS + len(SYSTEM) + 1_000)
     history_prefer_g0: list[ModelMessage] = [
-        _user_req('0' * 400),
-        _assistant_resp('a0'),
-        _user_req('M' * 200),
-        _assistant_resp('a1'),
-        _user_req('L' * 500),
+        user_req('0' * 400),
+        assistant_resp('a0'),
+        user_req('M' * 200),
+        assistant_resp('a1'),
+        user_req('L' * 500),
     ]
     trimmed_prefer_g0 = trim_model_messages(history_prefer_g0, system_prompt=SYSTEM, limits=limits_prefer_g0)
     assert trimmed_prefer_g0 == [history_prefer_g0[0], history_prefer_g0[1], history_prefer_g0[4]]
@@ -353,16 +339,16 @@ def test_trim_accounts_for_tool_call_arguments_weight() -> None:
 
     # Middle turn whose canonical assistant message has content=None and a 500+ char JSON argument payload is dropped
     history_middle_heavy: list[ModelMessage] = [
-        _user_req('q0'),
-        _assistant_resp('a0'),
-        _user_req('q1'),
+        user_req('q0'),
+        assistant_resp('a0'),
+        user_req('q1'),
         ModelResponse(parts=[
             ToolCallPart(tool_name='write_doc', args={'body': 'x' * 500}, tool_call_id='tc_big'),
         ]),
         ModelRequest(parts=[
             ToolReturnPart(tool_name='write_doc', content='ok', tool_call_id='tc_big'),
         ]),
-        _user_req('q_last'),
+        user_req('q_last'),
     ]
     trimmed = trim_model_messages(history_middle_heavy, system_prompt=SYSTEM, limits=limits)
     assert trimmed == [history_middle_heavy[0], history_middle_heavy[1], history_middle_heavy[-1]]
@@ -370,7 +356,7 @@ def test_trim_accounts_for_tool_call_arguments_weight() -> None:
 
     # Active turn with oversized ToolCallPart arguments exceeds budget and triggers pinned_turns_too_large
     history_active_heavy: list[ModelMessage] = [
-        _user_req('q_active'),
+        user_req('q_active'),
         ModelResponse(parts=[
             ToolCallPart(tool_name='write_doc', args={'body': 'x' * 500}, tool_call_id='tc_active'),
         ]),
@@ -392,9 +378,9 @@ def test_tail_observation_attaches_to_active_group_without_mutating_and_stays_id
         ToolReturnPart(tool_name='echo', content='ok_1', tool_call_id='c1'),
     ])
     history_tool: list[ModelMessage] = [
-        _user_req('q0'),
-        _assistant_resp('a0'),
-        _user_req('q_active'),
+        user_req('q0'),
+        assistant_resp('a0'),
+        user_req('q_active'),
         ModelResponse(parts=[ToolCallPart(tool_name='echo', args={'value': '1'}, tool_call_id='c1')]),
         orig_tool_req,
     ]
@@ -429,8 +415,8 @@ def test_tail_observation_attaches_to_active_group_without_mutating_and_stays_id
 
     # (B) History ending in ModelResponse appends a trailing ModelRequest carrying the observation
     history_resp: list[ModelMessage] = [
-        _user_req('q0'),
-        _assistant_resp('a0'),
+        user_req('q0'),
+        assistant_resp('a0'),
     ]
     trimmed_resp, window_resp = prepare_model_history(
         history_resp,
@@ -458,21 +444,21 @@ def test_trim_is_idempotent_after_tool_steps() -> None:
 
     history: list[ModelMessage] = [
         ModelRequest(parts=[SystemPromptPart(content=SYSTEM), UserPromptPart(content='q0')]),
-        _assistant_resp('a0'),
+        assistant_resp('a0'),
     ]
     for i in range(1, 8):
         history.extend([
-            _user_req(f'q{i}-' + 'x' * 250),
+            user_req(f'q{i}-' + 'x' * 250),
             ModelResponse(parts=[
                 ToolCallPart(tool_name='echo', args={'value': f'v{i}'}, tool_call_id=f'c_{i}'),
             ]),
             ModelRequest(parts=[
                 ToolReturnPart(tool_name='echo', content=f'out_{i}-' + 'y' * 250, tool_call_id=f'c_{i}'),
             ]),
-            _assistant_resp(f'a{i}'),
+            assistant_resp(f'a{i}'),
         ])
     history.extend([
-        _user_req('q_active'),
+        user_req('q_active'),
         ModelResponse(parts=[
             ToolCallPart(tool_name='echo', args={'value': 'live'}, tool_call_id='c_live'),
         ]),
@@ -500,13 +486,13 @@ def _pydantic_tool_histories(draw: st.DrawFn) -> list[ModelMessage]:
         if turn_idx == 0 and draw(st.booleans()):
             messages.append(ModelRequest(parts=[SystemPromptPart(content=SYSTEM), UserPromptPart(content=user_text)]))
         else:
-            messages.append(_user_req(user_text))
+            messages.append(user_req(user_text))
 
         is_last = turn_idx == num_turns - 1
         kind = draw(st.sampled_from(['user_only', 'text', 'tools_done', 'tools_active']))
 
         if kind == 'text':
-            messages.append(_assistant_resp(draw(st.text(max_size=80))))
+            messages.append(assistant_resp(draw(st.text(max_size=80))))
         elif kind in ('tools_done', 'tools_active'):
             num_calls = draw(st.integers(min_value=1, max_value=3))
             call_parts: list[Any] = []
@@ -532,7 +518,7 @@ def _pydantic_tool_histories(draw: st.DrawFn) -> list[ModelMessage]:
             if not (is_last and kind == 'tools_active' and draw(st.booleans())):
                 messages.append(ModelRequest(parts=return_parts))
                 if kind == 'tools_done':
-                    messages.append(_assistant_resp(draw(st.text(max_size=80))))
+                    messages.append(assistant_resp(draw(st.text(max_size=80))))
 
     return messages
 
@@ -593,9 +579,9 @@ def test_system_prompt_parts_are_preserved_without_multiplying_copies() -> None:
     # (A) Duplicate copies across kept turns collapse to a single copy per key
     duplicated: list[ModelMessage] = [
         ModelRequest(parts=[sys_a, UserPromptPart(content='q0')]),
-        _assistant_resp('a0'),
+        assistant_resp('a0'),
         ModelRequest(parts=[sys_a, sys_b, UserPromptPart(content='q1')]),
-        _assistant_resp('a1'),
+        assistant_resp('a1'),
     ]
     limits_10 = ContextLimits(max_messages=10)
     trimmed_dup = trim_model_messages(duplicated, system_prompt=SYSTEM, limits=limits_10)
@@ -611,11 +597,11 @@ def test_system_prompt_parts_are_preserved_without_multiplying_copies() -> None:
 
     # (B) SystemPromptPart living only in a dropped middle turn is attached once to the first kept ModelRequest
     middle_only: list[ModelMessage] = [
-        _user_req('q0'),
-        _assistant_resp('a0'),
+        user_req('q0'),
+        assistant_resp('a0'),
         ModelRequest(parts=[sys_a, UserPromptPart(content='q1-dropped')]),
-        _assistant_resp('a1-dropped'),
-        _user_req('q_last'),
+        assistant_resp('a1-dropped'),
+        user_req('q_last'),
     ]
     limits_3 = ContextLimits(max_messages=3)
     trimmed_mid = trim_model_messages(middle_only, system_prompt=SYSTEM, limits=limits_3)
@@ -651,9 +637,9 @@ def test_tool_return_part_truncates_oversized_string_without_mutating_input() ->
         ToolReturnPart(tool_name='echo', content=oversized_list, tool_call_id='c_over_list'),
     ])
     history: list[ModelMessage] = [
-        _user_req(long_user),
-        _assistant_resp(long_assistant),
-        _user_req('run tools'),
+        user_req(long_user),
+        assistant_resp(long_assistant),
+        user_req('run tools'),
         ModelResponse(parts=[
             ToolCallPart(tool_name='echo', args={}, tool_call_id='c_over'),
             ToolCallPart(tool_name='echo', args={}, tool_call_id='c_exact'),
@@ -708,7 +694,7 @@ def test_tool_return_truncation_is_idempotent_and_matches_context_window() -> No
     """prepare_model_history reflects truncated ToolReturnPart in AgentContextWindow and re-trimming is idempotent."""
     oversized_payload = 'HEAD-' + ('m' * (cw_mod.PER_TOOL_MSG_LIMIT + 2_000)) + '-TAIL'
     history: list[ModelMessage] = [
-        _user_req('q0'),
+        user_req('q0'),
         ModelResponse(parts=[ToolCallPart(tool_name='echo', args={}, tool_call_id='c1')]),
         ModelRequest(parts=[ToolReturnPart(tool_name='echo', content=oversized_payload, tool_call_id='c1')]),
     ]
@@ -737,7 +723,7 @@ def test_tool_return_truncation_prevents_false_pinned_turn_context_overflow() ->
     limits = ContextLimits(max_estimated_chars=cw_mod.RESERVED_OUTPUT_CHARS + len(SYSTEM) + limit * 2 + 500)
 
     history: list[ModelMessage] = [
-        _user_req('q_active'),
+        user_req('q_active'),
         ModelResponse(parts=[
             ToolCallPart(tool_name='echo', args={}, tool_call_id='c1'),
             ToolCallPart(tool_name='echo', args={}, tool_call_id='c2'),
@@ -782,7 +768,7 @@ def test_tool_return_part_subclass_truncates_str_and_structured_payloads() -> No
         extra_tag='tag_dict',
     )
     history: list[ModelMessage] = [
-        _user_req('run subclass tools'),
+        user_req('run subclass tools'),
         ModelResponse(parts=[
             ToolCallPart(tool_name='echo', args={}, tool_call_id='sub_str'),
             ToolCallPart(tool_name='echo', args={}, tool_call_id='sub_dict'),

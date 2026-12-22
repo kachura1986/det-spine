@@ -42,15 +42,11 @@ class ModelSettings(BaseModel):
     """
     Per-agent LLM model settings.
 
-    CONTRACT: billing rates are configured via the nested :class:`~det_spine.domain.TariffRates` schedule on ``tariff``
-    (``model.tariff.*`` in YAML); see :class:`~det_spine.domain.TariffRates` for optional cache and reasoning override
-    fallback semantics. Setting ``strict_usage=True`` enables fail-closed accounting when a model or proxy omits token
-    usage statistics (terminating regular steps with ``TerminationReason.LLM_ERROR`` and falling back with
-    ``accounting_failed`` in the finalizer).
-
-    ``provider`` is not normalized (``.strip()``/``.lower()`` are not applied) and not validated
-    against supported providers: any value other than ``'openai'`` disables 429 retries
-    (``build_agent_services`` logs a one-shot WARNING per distinct unrecognized explicit provider).
+    CONTRACT: ``provider`` is not normalized (``.strip()`` / ``.lower()`` are not applied) and is not validated
+    against supported providers — per-agent ``provider`` takes precedence over the global ``provider`` passed to
+    :func:`~det_spine.builder.build_agent_services`, and any value other than ``'openai'`` disables HTTP 429
+    retries (see :func:`~det_spine.builder.build_agent_services` for startup warning behavior and
+    :func:`~det_spine.runtime.output.extract_response_usage` for ``strict_usage`` fail-closed semantics).
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -92,8 +88,8 @@ class ModelSettings(BaseModel):
     strict_usage: bool = Field(
         default=False,
         description=(
-            "When True, fail closed if the model or gateway omits token usage statistics "
-            "(missing usage object, missing input/output token counts, or both equal to 0)."
+            "When True, fail closed if the model or gateway omits valid token usage statistics "
+            "(see :func:`~det_spine.runtime.output.extract_response_usage`)."
         ),
     )
     request_timeout_seconds: float = Field(
@@ -139,8 +135,8 @@ class ToolSettings(BaseModel):
     temporary_failure_log_level: TemporaryFailureLogLevel = Field(
         default='warning',
         description=(
-            "Standard logging level applied when a tool returns ToolError or raises/returns "
-            "ToolDomainError with ToolErrorCode.TEMPORARY_FAILURE. Does not affect uncaught exceptions."
+            "Standard logging level for controlled ToolErrorCode.TEMPORARY_FAILURE tool errors "
+            "(see :func:`~det_spine.tools.errors.domain_refusal_result`). Does not affect uncaught exceptions."
         ),
     )
 

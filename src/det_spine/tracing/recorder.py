@@ -34,8 +34,9 @@ class Trace:
         - PII-minimized, pseudonymized tracing (no raw PII) applies to JSONL trace files only; full exception
           details (``exc_info``) go to standard ``logging``, whose PII redaction, ACLs, and retention are the
           host application's responsibility.
-        - Performs no synchronous filesystem I/O: records are serialized in memory and written asynchronously via
-          :class:`TraceWriter` over a bounded queue (unflushed tail records may be lost on ``SIGKILL``/OOM).
+        - Recording methods and :meth:`close` perform no synchronous filesystem I/O: records are serialized in memory
+          and written asynchronously via :class:`TraceWriter` over a bounded queue (unflushed tail records may be lost
+          on ``SIGKILL``/OOM); the post-mortem helper :meth:`records` is synchronous and blocking.
         - Per-file size is bounded by ``max_file_bytes`` (defaults to ``MAX_FILE_BYTES``); once exceeded,
           further records are dropped after a single ``truncated_at_bytes`` marker. Directory retention is
           managed by :class:`TraceWriter` (or out-of-band via :func:`prune_old_runs` when disabled).
@@ -195,7 +196,6 @@ class Trace:
         ]
 
     def __enter__(self) -> 'Trace':
-        """Enter the context manager; returns self."""
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -251,8 +251,9 @@ class Trace:
         line = json.dumps(rec, ensure_ascii=False, default=str) + '\n'
         line_bytes = len(line.encode())
 
-        # Hard size cap: once exceeded, drop records and emit a single marker directly via the writer —
-        # it bypasses the 'agent' field injection and the _bytes_written accounting above
+        # Hard size cap: once exceeded, discard the serialized record above and emit a separate
+        # truncated_at_bytes marker (without the 'agent' field) via _writer._truncate(...) without
+        # accounting for it in self._bytes_written below
         if self._bytes_written + line_bytes > self._max_file_bytes:
             self._capped = True
             marker = {
@@ -342,9 +343,7 @@ class Trace:
 
         Args:
             n: Step number.
-            window: Canonical context-window projection; stored as ``window_hash`` + ``window_msgs``
-                (text answers rejected by ``output_validator`` are excluded, as in
-                :class:`~det_spine.context.context_window.AgentContextWindow` / ``prepare_model_history``).
+            window: Canonical context-window projection; stored as ``window_hash`` + ``window_msgs``.
             reply: Model reply (tokens, cost, tool calls).
             budget: Budget snapshot after the call.
             latency_ms: Call latency in milliseconds.
@@ -387,7 +386,7 @@ class Trace:
         Record the finalization call (tagged ``t='finalize'`` to separate it from decision steps in post-mortem).
 
         Same signature as :meth:`step`; ``known_tools`` is normally ``()`` because finalization runs with tools
-        disabled. ``window`` is the canonical context-window projection described in :meth:`step`.
+        disabled.
 
         Raises:
             ValueError: If ``dropped_msgs`` is negative or not a strict ``int``.

@@ -37,26 +37,27 @@ def get_datetime(timezone: str | None = None, *, _now: datetime | None = None) -
     """
     Return the current date and time in the given IANA timezone (UTC by default) as a JSON-encoded string.
 
-    CONTRACT: `timezone` is assumed already validated by GetDatetimeArgs (None or a valid IANA name); `timezone=""`
-    is treated as UTC, while unvalidated invalid keys raise `ZoneInfoNotFoundError` or `ValueError` (malformed
-    `ZoneInfo` key syntax). Without `tzdata` the default UTC path still works via stdlib `timezone.utc`, while
-    non-UTC requests are rejected at validation time. `_now` is a test-only injection point — see Args.
+    CONTRACT: ``timezone`` is assumed already validated by ``GetDatetimeArgs`` (``None`` or a valid IANA name);
+    ``timezone=""`` is treated as UTC, while unvalidated invalid keys raise ``ZoneInfoNotFoundError`` or
+    ``ValueError`` (malformed ``ZoneInfo`` key syntax). Without ``tzdata`` the default UTC path still works via
+    stdlib ``datetime.UTC``, while non-UTC requests are rejected at validation time. ``_now`` is a test-only
+    injection point — see Args.
 
     Args:
-        timezone: IANA timezone name, or None / `""` for UTC (ignored for conversion when `_now` is provided).
+        timezone: IANA timezone name, or ``None`` / ``""`` for UTC (ignored for conversion when ``_now`` is provided).
         _now: Test-only injection point. If provided, must be an aware datetime; it is used as-is instead of
-            `datetime.now(tz)` without converting it to `timezone`. Production callers must not pass this.
+            ``datetime.now(tz)`` without converting it to ``timezone``. Production callers must not pass this.
 
     Returns:
         JSON-encoded object with the following fields:
             - datetime: ISO-8601 timestamp with offset (second precision)
-            - timezone: resolved tzinfo name (as `str(now.tzinfo)`; UTC-equivalent aliases are not normalized)
+            - timezone: resolved tzinfo name (as ``str(now.tzinfo)``; UTC-equivalent aliases are not normalized)
             - utc_offset: numeric offset '+HHMM' / '-HHMM'
             - date: 'YYYY-MM-DD'
             - time: 'HH:MM:SS'
             - day_of_week: English weekday name (Monday..Sunday)
             - iso_weekday: 1 (Monday) .. 7 (Sunday)
-            - unix_timestamp: integer epoch seconds (exact, matches `datetime`)
+            - unix_timestamp: integer epoch seconds (exact, matches ``datetime``)
     """
     if timezone:
         tz: tzinfo = ZoneInfo(timezone)
@@ -64,13 +65,13 @@ def get_datetime(timezone: str | None = None, *, _now: datetime | None = None) -
         try:
             tz = ZoneInfo("UTC")
         except ZoneInfoNotFoundError:
-            # `tzdata` is missing, but UTC is representable via the stdlib alone, so the default case still works;
+            # ``tzdata`` is missing, but UTC is representable via stdlib datetime.UTC, so the default case still works;
             # non-UTC requests need tzdata and are rejected at validation time with a clear error
             tz = UTC
 
     source = _now if _now is not None else datetime.now(tz)
     now = source.replace(microsecond=0)
-    # Integer arithmetic: `datetime.timestamp()` returns a float, which is
+    # Integer arithmetic: ``datetime.timestamp()`` returns a float, which is
     # exact for dates near the epoch but can lose a second far from it
     delta = now - _EPOCH
     unix_timestamp = delta.days * 86400 + delta.seconds

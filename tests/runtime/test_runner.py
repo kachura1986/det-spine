@@ -4,17 +4,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from _testing import make_budget_limits, make_task, make_text_model
 from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.exceptions import AgentRunError, ModelHTTPError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from det_spine import (
     AgentPolicy,
-    BudgetLimits,
     RetrySettings,
     TariffRates,
-    Task,
     TerminationReason,
     Trace,
 )
@@ -157,7 +154,7 @@ def test_runner_and_deps_reject_invalid_tariff_type_fail_fast(
 ) -> None:
     """Non-TariffRates values for tariff fail fast with TypeError in Runner and LLMRunConfig before mutating Agent."""
     agent: Agent[Any, str] = Agent(
-        FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]), model_name='fake'),
+        make_text_model('ok', repeat_last=True),
         output_type=str,
     )
     with pytest.raises(TypeError, match='tariff'):
@@ -179,7 +176,7 @@ def test_runner_and_deps_reject_invalid_strict_usage_type_fail_fast(
 ) -> None:
     """Non-bool values for strict_usage fail fast with TypeError in Runner and LLMRunConfig before mutating Agent."""
     agent: Agent[Any, str] = Agent(
-        FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]), model_name='fake'),
+        make_text_model('ok', repeat_last=True),
         output_type=str,
     )
     with pytest.raises(TypeError, match='strict_usage'):
@@ -203,7 +200,7 @@ def test_runner_and_deps_reject_invalid_strict_usage_type_fail_fast(
 def test_runner_and_deps_reject_invalid_request_timeout_seconds_fail_fast(bad_timeout: Any) -> None:
     """Non-positive, non-finite, bool, or None request_timeout_seconds fails fast before mutating Agent."""
     agent: Agent[Any, str] = Agent(
-        FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]), model_name='fake'),
+        make_text_model('ok', repeat_last=True),
         output_type=str,
     )
     with pytest.raises(ValueError, match='request_timeout_seconds'):
@@ -236,7 +233,7 @@ def test_runner_and_deps_reject_invalid_request_timeout_seconds_fail_fast(bad_ti
 def test_runner_and_deps_accept_valid_tariff_configurations(tariff: TariffRates | None) -> None:
     """TariffRates instances (including 0.0 and tiered overrides), None, and strict_usage bool wire into runner._llm_config."""
     agent: Agent[Any, str] = Agent(
-        FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart(content='ok')]), model_name='fake'),
+        make_text_model('ok', repeat_last=True),
         output_type=str,
     )
     runner = PydanticAgentRunner(
@@ -259,12 +256,7 @@ async def test_pydantic_runner_unwraps_higher_priority_abort_from_exception_grou
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PydanticAgentRunner.run maps BaseExceptionGroup([TimeoutError, _TerminationAbort]) to the abort reason."""
-
-    def _unused_handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del messages, info
-        return ModelResponse(parts=[TextPart(content='unused')])
-
-    agent: Agent[Any, str] = Agent(FunctionModel(_unused_handler, model_name='fake'), output_type=str)
+    agent: Agent[Any, str] = Agent(make_text_model('unused', repeat_last=True), output_type=str)
     runner = PydanticAgentRunner(agent, policy=AgentPolicy(empty_limit=2, repeat_limit=2))
 
     async def _raise_group(*args: Any, **kwargs: Any) -> Any:
@@ -279,11 +271,7 @@ async def test_pydantic_runner_unwraps_higher_priority_abort_from_exception_grou
 
     monkeypatch.setattr(agent, 'run', _raise_group)
 
-    task = Task(
-        system_prompt='You are a test agent.',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        budget_limits=BudgetLimits(max_steps=3, max_seconds=30.0, max_tokens=5000, max_cost=0.5),
-    )
+    task = make_task(budget_limits=make_budget_limits(max_steps=3, max_tokens=5000))
 
     with Trace(None) as trace:
         result = await runner.run(task, trace=trace)
@@ -302,11 +290,7 @@ async def test_pydantic_runner_passes_defense_in_depth_usage_limits(
     """PydanticAgentRunner.run sets UsageLimits(request_limit=max_steps * (max_retries + 1) + 3, total_tokens_limit=None)."""
     seen_limits: list[UsageLimits] = []
 
-    def _unused_handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del messages, info
-        return ModelResponse(parts=[TextPart(content='unused')])
-
-    agent: Agent[Any, str] = Agent(FunctionModel(_unused_handler, model_name='fake'), output_type=str)
+    agent: Agent[Any, str] = Agent(make_text_model('unused', repeat_last=True), output_type=str)
     runner = PydanticAgentRunner(
         agent,
         policy=AgentPolicy(empty_limit=2, repeat_limit=2),
@@ -320,11 +304,7 @@ async def test_pydantic_runner_passes_defense_in_depth_usage_limits(
 
     monkeypatch.setattr(agent, 'run', _spy_run)
 
-    task = Task(
-        system_prompt='You are a test agent.',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        budget_limits=BudgetLimits(max_steps=max_steps, max_seconds=30.0, max_tokens=5000, max_cost=0.5),
-    )
+    task = make_task(budget_limits=make_budget_limits(max_steps=max_steps, max_tokens=5000))
 
     with Trace(None) as trace:
         result = await runner.run(task, trace=trace)

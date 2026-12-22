@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from det_spine.tools.truncation import MAX_DEPTH, TRUNCATED_FIELDS_KEY, TRUNCATED_LIST_KEY, truncate_for_model
 
 # ---------------------------------------------------------------------------
-# Basic: passthrough
+# Passthrough & lists
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("value,expected", [
@@ -40,10 +40,6 @@ def test_none_max_chars_disables_truncation():
     assert not truncated
     assert json.loads(content) == data
 
-
-# ---------------------------------------------------------------------------
-# Lists
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
     "items,max_chars,expected_total,expected_first",
@@ -92,7 +88,7 @@ def test_truncated_total_preserved_on_reduction():
 
 
 # ---------------------------------------------------------------------------
-# Dictionaries: nested containers
+# Dictionaries, markers & termination regressions
 # ---------------------------------------------------------------------------
 
 def test_dict_with_nested_list_truncated():
@@ -130,10 +126,6 @@ def test_nested_list_preserves_type():
     assert isinstance(parsed["items"], list)
 
 
-# ---------------------------------------------------------------------------
-# Dictionaries: long strings
-# ---------------------------------------------------------------------------
-
 def test_dict_with_long_string_truncated():
     """Long string values are shortened while scalar fields survive."""
     data = {"id": 1, "description": "x" * 5000, "price": 99.5}
@@ -145,10 +137,6 @@ def test_dict_with_long_string_truncated():
     assert parsed["price"] == 99.5
     assert "truncated" in parsed["description"]
 
-
-# ---------------------------------------------------------------------------
-# Dictionaries: field dropping
-# ---------------------------------------------------------------------------
 
 def test_dict_fields_dropped():
     """Fields are dropped and recorded in `_truncated_fields` when needed."""
@@ -169,10 +157,6 @@ def test_dict_all_fields_dropped_when_tiny_budget():
     assert len(content) <= 60
     json.loads(content)
 
-
-# ---------------------------------------------------------------------------
-# Collision of `_truncated_fields` with input data
-# ---------------------------------------------------------------------------
 
 def test_marker_key_collision_with_non_list_value():
     """A non-list `_truncated_fields` value in input data is not overwritten by the marker."""
@@ -199,10 +183,6 @@ def test_marker_key_append_to_existing_list():
     assert "prior" in parsed[TRUNCATED_FIELDS_KEY]
 
 
-# ---------------------------------------------------------------------------
-# Regression: previously caused an infinite loop
-# ---------------------------------------------------------------------------
-
 def test_many_small_fields_do_not_hang():
     """Regression: many small fields must not cause an infinite loop."""
     data = {f"k{i}": "v" * 50 for i in range(30)}
@@ -222,10 +202,6 @@ def test_single_field_string_does_not_hang():
     assert "only" in parsed or TRUNCATED_FIELDS_KEY in parsed
 
 
-# ---------------------------------------------------------------------------
-# Compression of an overgrown `_truncated_fields`
-# ---------------------------------------------------------------------------
-
 def test_truncated_fields_compressed():
     """An overgrown `_truncated_fields` marker is compressed to fit the budget."""
     data = {f"k{i}": "v" * 30 for i in range(50)}
@@ -238,7 +214,7 @@ def test_truncated_fields_compressed():
 
 
 # ---------------------------------------------------------------------------
-# Non-standard JSON types (Pydantic, dataclass, Decimal, NaN/Inf, bytes/set/tuple)
+# Non-standard types, cycles & budget boundaries
 # ---------------------------------------------------------------------------
 
 class _Product(BaseModel):
@@ -280,10 +256,6 @@ def test_non_standard_types_serialized_to_json(obj, expected):
     assert json.loads(content) == expected
 
 
-# ---------------------------------------------------------------------------
-# Cycles / depth
-# ---------------------------------------------------------------------------
-
 def test_cycle_handling():
     """Dictionary and list cycles are replaced with a cycle marker."""
     cyclic_dict: dict = {}
@@ -308,10 +280,6 @@ def test_deeply_nested_depth_marker():
     assert "<max-depth>" in content
 
 
-# ---------------------------------------------------------------------------
-# Scalars too large for the budget
-# ---------------------------------------------------------------------------
-
 def test_huge_int_returns_valid_fallback():
     """A huge integer returns a valid fallback when it cannot fit."""
     big = 10 ** 2000
@@ -328,10 +296,6 @@ def test_bool_cannot_be_partially_truncated():
     assert len(content) <= 3
     json.loads(content)
 
-
-# ---------------------------------------------------------------------------
-# JSON validity across a reasonable range of budgets
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("max_chars", [50, 100, 200, 500, 1000, 5000])
 def test_always_valid_json_for_reasonable_limits(max_chars):

@@ -1,10 +1,19 @@
 """End-to-end integration tests for hybrid Push + Pull tool search lifecycle, history trimming, and Unicode BM25."""
+import dataclasses
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
-from _testing import EchoArgs, assert_no_resource_warnings, make_agent_config, make_tool, read_jsonl, user_msg
+from _testing import (
+    EchoArgs,
+    assert_no_resource_warnings,
+    make_agent_config,
+    make_tool,
+    read_jsonl,
+    sample_search_entries,
+    user_msg,
+)
 from contract._driver import assert_zero_pii
 from pydantic_ai.messages import (
     ModelMessage,
@@ -55,31 +64,15 @@ async def test_hybrid_push_pull_lifecycle_survives_history_trimming(tmp_path: Pa
         invoked_tools.append(f'inventory:{value}')
         return f'STOCK-OK:{value}'
 
+    handlers = {
+        'crm_get_customer': _crm_fn,
+        'billing_list_invoices': _billing_fn,
+        'logistics_get_shipment': _logistics_fn,
+        'inventory_check_stock': _inventory_fn,
+    }
     entries = [
-        ToolSearchEntry(
-            tool=Tool(name='crm_get_customer', description='Fetch CRM customer.', fn=_crm_fn, args_model=EchoArgs,
-                      concurrency_safe=True),
-            tags=('crm',),
-            aliases=('client',),
-        ),
-        ToolSearchEntry(
-            tool=Tool(name='billing_list_invoices', description='List customer invoices.', fn=_billing_fn,
-                      args_model=EchoArgs, concurrency_safe=True),
-            tags=('billing',),
-            aliases=('bill', 'statement'),
-        ),
-        ToolSearchEntry(
-            tool=Tool(name='logistics_get_shipment', description='Fetch warehouse shipment.', fn=_logistics_fn,
-                      args_model=EchoArgs, concurrency_safe=True),
-            tags=('logistics',),
-            aliases=('consignment',),
-        ),
-        ToolSearchEntry(
-            tool=Tool(name='inventory_check_stock', description='Check warehouse stock.', fn=_inventory_fn,
-                      args_model=EchoArgs, concurrency_safe=True),
-            tags=('inventory',),
-            aliases=('warehouse',),
-        ),
+        dataclasses.replace(entry, tool=dataclasses.replace(entry.tool, fn=handlers[entry.tool.name]))
+        for entry in sample_search_entries()
     ]
     inner_backend = InMemoryBM25SearchBackend(entries)
 

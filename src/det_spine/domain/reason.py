@@ -2,67 +2,62 @@ from enum import StrEnum
 
 
 class TerminationReason(StrEnum):
-    # Task completed and the configured postcondition was verified successfully
+    """Normalized terminal outcome explaining why an agent run stopped."""
+
     DONE = 'done'
+    """Task completed and the configured postcondition was verified successfully."""
 
-    # Task completed without postcondition verification (not configured or disabled for this run via postcondition=None)
     DONE_UNVERIFIED = 'done_unverified'
+    """Task completed without postcondition verification (not configured or disabled for this run via ``postcondition=None``)."""
 
-    # The maximum number of LLM decision steps has been reached
     BUDGET_STEPS = 'budget_steps'
+    """The maximum number of LLM decision steps has been reached."""
 
-    # The maximum wall-clock execution time has been reached
     BUDGET_TIME = 'budget_time'
+    """The maximum wall-clock execution time has been reached."""
 
-    # The maximum LLM token budget has been reached or exceeded, or the pre-flight check
-    # found remaining_tokens() < MIN_EXPECTED_TOKENS
     BUDGET_TOKENS = 'budget_tokens'
+    """The maximum LLM token budget has been reached or exceeded, or the pre-flight check found ``remaining_tokens() < MIN_EXPECTED_TOKENS``."""
 
-    # The maximum allowed LLM cost has been reached or exceeded, or the pre-flight cost
-    # estimate exceeded remaining_cost()
     BUDGET_COST = 'budget_cost'
+    """The maximum allowed LLM cost has been reached or exceeded, or the pre-flight cost estimate exceeded ``remaining_cost()``."""
 
-    # The agent run is no longer making useful progress: repeated empty responses, incomplete error/unknown responses,
-    # tool fan-out beyond max_tool_calls_per_step, or UnexpectedModelBehavior while budget remains
     NO_PROGRESS = 'no_progress'
+    """The agent run is no longer making useful progress: repeated empty responses, incomplete error/unknown responses, tool fan-out beyond ``max_tool_calls_per_step``, or ``UnexpectedModelBehavior`` while budget remains."""
 
-    # Consecutive replies truncated at max_output_tokens exceeded policy.truncation_limit
     OUTPUT_TRUNCATED = 'output_truncated'
+    """Consecutive replies truncated at ``max_output_tokens`` exceeded ``policy.truncation_limit``."""
 
-    # The model response was blocked by provider content filtering or refusal
     CONTENT_FILTER = 'content_filter'
+    """The model response was blocked by provider content filtering or refusal."""
 
-    # The agent run attempted the same tool action too many times
     REPEATED_ACTION = 'repeated_action'
+    """The agent run attempted the same tool action too many times."""
 
-    # A single LLM request timed out (request_timeout_seconds or transport read/write/pool timeout)
-    # while overall run wall-clock time remained; not retried to prevent double-billing
     LLM_TIMEOUT = 'llm_timeout'
+    """A single LLM request timed out (``request_timeout_seconds`` or transport read/write/pool timeout) while overall run wall-clock time remained; not retried to prevent double-billing."""
 
-    # The LLM request failed while execution time remained, usage accounting failed (budget.record_llm),
-    # the model returned a malformed tool_calls envelope (missing id or name), or a dynamic toolset
-    # resolver failed with on_resolve_error='fail'
     LLM_ERROR = 'llm_error'
+    """The LLM request failed while execution time remained, usage accounting failed (``budget.record_llm``), the model returned a malformed ``tool_calls`` envelope (missing ``id`` or ``name``), or a dynamic toolset resolver failed with ``on_resolve_error='fail'``."""
 
-    # Postcondition verification failed past policy.postcondition_limit; the last candidate answer is preserved
     POSTCONDITION_FAILED = 'postcondition_failed'
+    """Postcondition verification failed past ``policy.postcondition_limit``; the last cleaned candidate answer (after ``strip_reasoning_tags``) is preserved."""
 
-    # Postcondition verification raised an exception, returned an invalid shape, or hit PostconditionSpec.timeout_seconds;
-    # the candidate answer is preserved
     POSTCONDITION_ERROR = 'postcondition_error'
+    """Postcondition verification raised an exception, returned an invalid shape, or hit ``PostconditionSpec.timeout_seconds``; the cleaned candidate answer (after ``strip_reasoning_tags``) is preserved."""
 
-    # The context (system prompt + pinned turns) exceeded the configured budget;
-    # the request must be retried with a shorter dialog
     CONTEXT_OVERFLOW = 'context_overflow'
+    """The context (system prompt + pinned turns) exceeded the configured budget; the request must be retried with a shorter dialog."""
 
 
 class Finalization(StrEnum):
-    # The model produced a final answer in the finalizer
+    """How the final answer was produced when post-``max_steps`` finalization was attempted."""
+
     LLM = 'llm'
+    """The model produced a final answer in the finalizer."""
 
-    # Deterministic fallback from the last successful tool result (or last tool error if none succeeded)
     FALLBACK = 'fallback'
+    """Deterministic fallback from the last successful tool result (or last tool error if none succeeded)."""
 
-    # No finalization answer was produced (normal path, non-finalized termination, finalize_on_max_steps=False,
-    # fail_closed_on_budget=True, or fallback with no tool messages)
     NONE = 'none'
+    """No finalization answer was produced (normal path, non-finalized termination, ``finalize_on_max_steps=False``, ``fail_closed_on_budget=True``, or fallback with no tool messages)."""
