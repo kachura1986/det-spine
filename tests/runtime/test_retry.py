@@ -373,6 +373,48 @@ async def test_execute_with_retry_returns_budget_time_when_budget_expires_during
     assert isinstance(outcome.exc, TimeoutError)
 
 
+async def test_execute_with_retry_uses_budget_cm_expired_when_clock_has_not_ticked(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expiring the remaining-budget timeout returns budget_time even if remaining_seconds() still reports > 0, while per-request timeout returns llm_timeout."""
+
+    async def _slow_op(_settings: Any, _timeout: float) -> str:
+        await asyncio.sleep(1.0)
+        return 'unreachable'
+
+    monkeypatch.setattr(Budget, 'remaining_seconds', lambda self: 0.03)
+    budget_outcome = await execute_with_retry(
+        _slow_op,
+        model=make_text_model('ok', model_name='dummy', repeat_last=True),
+        base_settings=None,
+        budget=_make_budget(),
+        retry_settings=RetrySettings(max_retries=1, backoff_seconds=0.0, min_timeout_seconds=0.01),
+        request_timeout_seconds=10.0,
+        provider='openai',
+        log_prefix='Coarse clock test',
+    )
+
+    assert isinstance(budget_outcome, RetryFailure)
+    assert budget_outcome.kind == 'budget_time'
+    assert isinstance(budget_outcome.exc, TimeoutError)
+
+    monkeypatch.setattr(Budget, 'remaining_seconds', lambda self: 10.0)
+    req_outcome = await execute_with_retry(
+        _slow_op,
+        model=make_text_model('ok', model_name='dummy', repeat_last=True),
+        base_settings=None,
+        budget=_make_budget(),
+        retry_settings=RetrySettings(max_retries=1, backoff_seconds=0.0, min_timeout_seconds=0.01),
+        request_timeout_seconds=0.03,
+        provider='openai',
+        log_prefix='Request timeout test',
+    )
+
+    assert isinstance(req_outcome, RetryFailure)
+    assert req_outcome.kind == 'llm_timeout'
+    assert isinstance(req_outcome.exc, TimeoutError)
+
+
 @pytest.mark.parametrize(
     'timeout_exc',
     [

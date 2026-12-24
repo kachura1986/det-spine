@@ -268,8 +268,35 @@ async def _invoke_under_gate(
             metadata=MappingProxyType(deps.task.metadata),
         )
 
-        res = await registry.invoke(call, timeout=remaining, context=tool_ctx)
-        return step, res, elapsed_ms(t0), active_call_key
+        budget_cm: asyncio.Timeout | None = None
+        try:
+            async with asyncio.timeout(remaining) as budget_cm:
+                res = await registry.invoke(call, timeout=remaining, context=tool_ctx)
+        except TimeoutError as exc:
+            if (budget_cm is not None and budget_cm.expired()) or deps.budget.remaining_seconds() <= 0:
+                async with tools.lock:
+                    progress.termination_reason = _merge_termination_reason(
+                        progress.termination_reason,
+                        TerminationReason.BUDGET_TIME,
+                    )
+                    abort_reason = progress.termination_reason
+                raise _TerminationAbort(abort_reason) from exc
+            raise
+
+        latency_ms = elapsed_ms(t0)
+        exceeded = (
+            TerminationReason.BUDGET_TIME
+            if (budget_cm is not None and budget_cm.expired())
+            else deps.budget.exceeded_without_steps()
+        )
+        if exceeded is not None:
+            async with tools.lock:
+                progress.termination_reason = _merge_termination_reason(
+                    progress.termination_reason,
+                    exceeded,
+                )
+
+        return step, res, latency_ms, active_call_key
 
 
 async def _commit_tool_outcome(
@@ -403,7 +430,8 @@ class _SpineDynamicToolset(WrapperToolset[PydanticRunDeps]):
 
     CONTRACT: marked with ``_DET_SPINE_TOOLSET_ATTR = True`` so ``_validate_external_agent()`` recognizes it as managed.
     Combines always-visible native/static/anchor/activated tools with per-step async ``resolver`` outputs bounded by
-    ``min(resolve_timeout_seconds, budget.remaining_seconds())``, preserving deterministic registration order.
+    nested ``asyncio.timeout(remaining)`` and ``asyncio.timeout(resolve_timeout_seconds)``, preserving deterministic
+    registration order.
     """
 
     def __init__(
@@ -461,11 +489,13 @@ class _SpineDynamicToolset(WrapperToolset[PydanticRunDeps]):
 
                 assert ts.resolver is not None
                 assert ts.resolve_timeout_seconds is not None
-                timeout = min(ts.resolve_timeout_seconds, remaining)
+                budget_cm: asyncio.Timeout | None = None
                 t0 = time.monotonic()
 
                 try:
-                    selected = await asyncio.wait_for(ts.resolver(select_ctx), timeout=timeout)
+                    async with asyncio.timeout(remaining) as budget_cm:
+                        async with asyncio.timeout(ts.resolve_timeout_seconds):
+                            selected = await ts.resolver(select_ctx)
                 except Exception as exc:
                     latency_ms = elapsed_ms(t0)
                     log_internal_exception(
@@ -473,7 +503,7 @@ class _SpineDynamicToolset(WrapperToolset[PydanticRunDeps]):
                         exc,
                         step=deps.budget.steps,
                     )
-                    if deps.budget.remaining_seconds() <= 0:
+                    if (budget_cm is not None and budget_cm.expired()) or deps.budget.remaining_seconds() <= 0:
                         raise _TerminationAbort(TerminationReason.BUDGET_TIME) from exc
 
                     deps.trace.error(

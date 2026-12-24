@@ -85,9 +85,11 @@ async def execute_with_retry[T](
       Supports both synchronous and async ``before_attempt`` hooks (re-checking remaining wall-clock budget after
       awaiting an async hook).
     - Propagates ``_RunnerAbort`` untouched without logging or retrying.
-    - Returns ``RetryFailure(kind='budget_time', ...)`` if overall ``budget.remaining_seconds() <= 0``
-      after an operation failure, and ``RetryFailure(kind='llm_timeout', ...)`` without retrying when
-      a non-retryable per-request/transport timeout occurs while run wall-clock time remains.
+    - Runs ``operation`` inside nested ``asyncio.timeout(remaining)`` and ``asyncio.timeout(request_timeout_seconds)``
+      scopes so overall run wall-clock expiry returns ``RetryFailure(kind='budget_time', ...)`` (even on coarse-grained
+      OS timers where ``budget.remaining_seconds()`` has not yet ticked to ``<= 0``), while a non-retryable
+      per-request/transport timeout while run wall-clock time remains returns ``RetryFailure(kind='llm_timeout', ...)``
+      without retrying.
     - Classifies other exceptions via :func:`classify_pydantic_llm_error`; retries only up to
       ``retry_settings.max_retries`` when ``kind == 'llm_transient'``, ``can_retry_extra()``
       (if provided) is True, and :func:`has_retry_budget` allows it.
@@ -114,9 +116,12 @@ async def execute_with_retry[T](
             base_settings=base_settings,
         )
 
+        budget_cm: asyncio.Timeout | None = None
         t0 = time.monotonic()
         try:
-            value = await asyncio.wait_for(operation(effective_settings, timeout), timeout=timeout)
+            async with asyncio.timeout(remaining) as budget_cm:
+                async with asyncio.timeout(request_timeout_seconds):
+                    value = await operation(effective_settings, timeout)
             return RetrySuccess(value=value, latency_ms=elapsed_ms(t0))
         except _RunnerAbort:
             raise
@@ -128,7 +133,7 @@ async def execute_with_retry[T](
                 step=budget.steps,
             )
 
-            if budget.remaining_seconds() <= 0:
+            if (budget_cm is not None and budget_cm.expired()) or budget.remaining_seconds() <= 0:
                 return RetryFailure(kind='budget_time', exc=exc, latency_ms=latency_ms)
 
             if classify_pydantic_llm_error(exc, provider=provider):

@@ -21,12 +21,19 @@ from det_spine import (
     ToolFinishedEvent,
     ToolOutput,
     ToolRegistry,
+    ToolSelectContext,
+    Toolset,
     ToolStartedEvent,
     Trace,
     TraceWriter,
 )
 from det_spine.runtime._internal import _TerminationAbort
-from det_spine.runtime.toolset import ToolConcurrencyGate, _extract_last_user_message, _make_tool_handler
+from det_spine.runtime.toolset import (
+    ToolConcurrencyGate,
+    _extract_last_user_message,
+    _make_tool_handler,
+    build_registry_toolset,
+)
 
 # ---------------------------------------------------------------------------
 # _extract_last_user_message: binary buffer exclusion & multimodal filtering
@@ -643,3 +650,95 @@ async def test_last_tool_ok_follows_batch_declaration_order_not_completion_order
     assert res1 == 'RES:second'
     assert deps.tools.last_tool_ok == 'RES:second'
     assert deps.tools.last_tool_ok_order == (1, 1)
+
+
+async def test_tool_handler_and_dynamic_resolver_use_budget_cm_expired_on_coarse_clock(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expiring remaining-budget asyncio.timeout aborts with BUDGET_TIME and skips queued tools even if remaining_seconds() > 0."""
+    monkeypatch.setattr(Budget, 'remaining_seconds', lambda self: 0.03)
+    monkeypatch.setattr(Budget, 'exceeded_without_steps', lambda self: None)
+
+    first_entered = asyncio.Event()
+    second_invoked = False
+
+    async def _slow_first(value: str = 'ok') -> str:
+        first_entered.set()
+        await asyncio.sleep(1.0)
+        return value
+
+    async def _fast_second(value: str = 'ok') -> str:
+        nonlocal second_invoked
+        second_invoked = True
+        return value
+
+    t1 = Tool(name='first', description='Slow', fn=_slow_first, args_model=EchoArgs, concurrency_safe=False)
+    t2 = Tool(name='second', description='Fast', fn=_fast_second, args_model=EchoArgs, concurrency_safe=False)
+    registry = ToolRegistry([t1, t2], default_timeout_seconds=5.0, max_output_chars=1000)
+    h1 = _make_tool_handler(t1, registry)
+    h2 = _make_tool_handler(t2, registry)
+    deps, trace = make_run_deps(max_concurrent_tools=1, repeat_limit=3)
+    deps.budget.steps = 1
+
+    with trace:
+        task1 = asyncio.create_task(h1(SimpleNamespace(deps=deps, tool_call_id='c1'), value='a'))
+        await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+        task2 = asyncio.create_task(h2(SimpleNamespace(deps=deps, tool_call_id='c2'), value='b'))
+        await asyncio.sleep(0)
+
+        with pytest.raises(_TerminationAbort) as exc1:
+            await task1
+        with pytest.raises(_TerminationAbort) as exc2:
+            await task2
+
+    assert exc1.value.reason is TerminationReason.BUDGET_TIME
+    assert exc2.value.reason is TerminationReason.BUDGET_TIME
+    assert deps.progress.termination_reason is TerminationReason.BUDGET_TIME
+    assert second_invoked is False
+
+    # Dynamic toolset resolver: expiring remaining-budget timeout aborts with BUDGET_TIME instead of fallback,
+    # whereas expiring resolve_timeout_seconds while budget remains falls back to fallback_tools.
+    async def _slow_resolver(_ctx: ToolSelectContext) -> list[str]:
+        await asyncio.sleep(1.0)
+        return ['first']
+
+    async def _stub_all_tools(_ctx: Any) -> dict[str, Any]:
+        return {'first': 'TOOL_FIRST'}
+
+    dyn_budget_ts = Toolset.dynamic(
+        'dyn_budget',
+        [t1],
+        deferred=False,
+        resolver=_slow_resolver,
+        resolve_timeout_seconds=5.0,
+        fallback_tools=('first',),
+        on_resolve_error='fallback',
+    )
+    wrapped_budget_ts = build_registry_toolset([], registry, max_retries=2, toolsets=[dyn_budget_ts])
+    monkeypatch.setattr(wrapped_budget_ts.wrapped, 'get_tools', _stub_all_tools)  # type: ignore[attr-defined]
+    deps_res, trace_res = make_run_deps()
+    with trace_res:
+        with pytest.raises(_TerminationAbort) as exc_res:
+            await wrapped_budget_ts.get_tools(SimpleNamespace(deps=deps_res, messages=[]))  # type: ignore[arg-type]
+
+    assert exc_res.value.reason is TerminationReason.BUDGET_TIME
+
+    monkeypatch.setattr(Budget, 'remaining_seconds', lambda self: 10.0)
+    dyn_fallback_ts = Toolset.dynamic(
+        'dyn_fallback',
+        [t1],
+        deferred=False,
+        resolver=_slow_resolver,
+        resolve_timeout_seconds=0.03,
+        fallback_tools=('first',),
+        on_resolve_error='fallback',
+    )
+    wrapped_fallback_ts = build_registry_toolset([], registry, max_retries=2, toolsets=[dyn_fallback_ts])
+    monkeypatch.setattr(wrapped_fallback_ts.wrapped, 'get_tools', _stub_all_tools)  # type: ignore[attr-defined]
+    deps_fb, trace_fb = make_run_deps()
+    with trace_fb:
+        resolved_tools = await wrapped_fallback_ts.get_tools(
+            SimpleNamespace(deps=deps_fb, messages=[]),  # type: ignore[arg-type]
+        )
+
+    assert resolved_tools == {'first': 'TOOL_FIRST'}
