@@ -32,13 +32,34 @@ def test_get_datetime_args_rejects_empty_string_explicitly():
     'Not/AZone',
     '   ',
     ' UTC ',  # surrounding whitespace is not stripped
+    'Europe/ Moscow',  # internal space
+    'Europe/\tMoscow',  # internal tab
     '/UTC',  # triggers ZoneInfo ValueError branch (path-like key)
     '../UTC',  # triggers ZoneInfo ValueError branch
 ])
 def test_get_datetime_args_rejects_unknown_and_malformed_zones(invalid_zone: str):
-    """Unknown IANA names and path-like keys are rejected as Unknown IANA timezone."""
+    """Unknown IANA names, whitespace, and path-like keys are rejected as Unknown IANA timezone."""
     with pytest.raises(ValidationError, match='Unknown IANA timezone'):
         GetDatetimeArgs(timezone=invalid_zone)
+
+
+@pytest.mark.parametrize(
+    'raised_exc',
+    [PermissionError('access denied'), OSError('invalid path')],
+    ids=['permission_error', 'os_error'],
+)
+def test_get_datetime_args_converts_zoneinfo_oserror_to_validation_error(
+        monkeypatch: pytest.MonkeyPatch,
+        raised_exc: OSError,
+):
+    """PermissionError/OSError raised by ZoneInfo (e.g. Windows/Python 3.12 load_tzdata) converts to ValidationError."""
+
+    def _raise_os_error(_key: str):
+        raise raised_exc
+
+    monkeypatch.setattr(base_tools_mod, 'ZoneInfo', _raise_os_error)
+    with pytest.raises(ValidationError, match='Unknown IANA timezone'):
+        GetDatetimeArgs(timezone='Europe/Moscow')
 
 
 def test_get_datetime_args_distinguishes_missing_tzdata_from_unknown_zone(monkeypatch):

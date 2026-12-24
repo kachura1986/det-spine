@@ -4,6 +4,7 @@ from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
 
+# Keep as a plain Literal assignment (not PEP 695 `type`) so typing.get_args(ReasoningEffort) works for introspection
 ReasoningEffort = Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
 
 

@@ -138,10 +138,7 @@ def _make_tool_prepare(
         else dict(parameters_schema)
     )
 
-    async def _prepare(
-            ctx: RunContext[PydanticRunDeps],
-            tool_def: ToolDefinition,
-    ) -> ToolDefinition:
+    async def _prepare(ctx: RunContext[PydanticRunDeps], tool_def: ToolDefinition) -> ToolDefinition:
         del ctx
         return replace(
             tool_def,

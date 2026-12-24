@@ -6,7 +6,9 @@ import pytest
 from _testing import EchoArgs, echo_tool, make_agent_config, user_msg
 from contract._driver import ScriptStep, assert_zero_pii, run_contract_scenario
 
+import det_spine
 from det_spine import (
+    TRACE_SCHEMA_VERSION,
     Budget,
     BudgetLimits,
     Finalization,
@@ -86,11 +88,23 @@ async def test_comprehensive_zero_pii_audit_across_all_events(
         'SECRET-PC-PASS-NOTE',
     ])
 
+    assert all(r['schema_version'] == TRACE_SCHEMA_VERSION for r in records)
+    assert records[0]['t'] == 'start'
+    assert records[0]['det_spine_version'] == det_spine.__version__
+    assert records[0]['model'] == cfg.model.model_name
+    assert records[0]['budget_limits'] == cfg.budget.model_dump()
+
     record_types = {r['t'] for r in records}
-    assert {'step', 'tool', 'postcondition', 'finish'}.issubset(record_types)
+    assert {'start', 'step', 'tool', 'postcondition', 'finish'}.issubset(record_types)
 
     step_recs = [r for r in records if r['t'] == 'step']
-    assert all(r['visible_tools'] == ['secret_tool'] and r['dropped_msgs'] == 0 for r in step_recs)
+    assert all(
+        r['visible_tools'] == ['secret_tool']
+        and r['dropped_msgs'] == 0
+        and r['window_chars'] > 0
+        and r['tool_schema_chars'] > 0
+        for r in step_recs
+    )
 
     ok_tool_rec = [r for r in records if r['t'] == 'tool' and r['status'] == 'ok'][0]
     assert ok_tool_rec['args_hash'] == stable_hash({'value': 'SECRET-ARG-VAL-666'})
@@ -204,7 +218,9 @@ def test_runner_finish_samples_elapsed_once_for_result_and_trace_consistency(
         assert writer.flush()
         records = trace.records()
 
-    finish_rec = [r for r in records if r['t'] == 'finish'][0]
+    assert [r['t'] for r in records] == ['start', 'finish']
+    assert all(r['schema_version'] == TRACE_SCHEMA_VERSION for r in records)
+    finish_rec = records[1]
     assert result.seconds == 1.24
     assert finish_rec['seconds'] == 1.24
     assert finish_rec['budget']['seconds'] == '1.2/30.0'

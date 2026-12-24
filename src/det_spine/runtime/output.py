@@ -69,6 +69,7 @@ def _validate_token_count(value: Any, *, label: str) -> int:
     if value is None:
         return 0
     validate_non_negative_int(value, label=label)
+
     return cast(int, value)
 
 
@@ -82,6 +83,7 @@ def _validate_cost(value: Any) -> float:
         raise ValueError('cost must be a non-negative finite number.') from exc
     if not math.isfinite(cost) or cost < 0:
         raise ValueError('cost must be a non-negative finite number.')
+
     return cost
 
 
@@ -126,20 +128,14 @@ def extract_response_usage(
     if cached_tokens == 0 and isinstance(details, Mapping):
         cached_tokens = _validate_token_count(details.get('cached_tokens'), label='cached_tokens')
 
-    cache_write_tokens = _validate_token_count(
-        getattr(usage, 'cache_write_tokens', None),
-        label='cache_write_tokens',
-    )
+    cache_write_tokens = _validate_token_count(getattr(usage, 'cache_write_tokens', None), label='cache_write_tokens')
     if cache_write_tokens == 0 and isinstance(details, Mapping):
         raw_cache_write = details.get('cache_write_tokens')
         if raw_cache_write is None:
             raw_cache_write = details.get('cache_creation_input_tokens')
         cache_write_tokens = _validate_token_count(raw_cache_write, label='cache_write_tokens')
 
-    reasoning_tokens = _validate_token_count(
-        getattr(usage, 'output_reasoning_tokens', None),
-        label='reasoning_tokens',
-    )
+    reasoning_tokens = _validate_token_count(getattr(usage, 'output_reasoning_tokens', None), label='reasoning_tokens')
     if reasoning_tokens == 0 and isinstance(details, Mapping):
         reasoning_tokens = _validate_token_count(details.get('reasoning_tokens'), label='reasoning_tokens')
 
@@ -287,14 +283,13 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
     """
     Validate candidate final answers against pending retry observations and ``Task.postcondition``.
 
-    CONTRACT: strips reasoning tags via ``strip_reasoning_tags(answer)`` before verification and supports
-    synchronous callables, async callables, and :class:`~det_spine.domain.PostconditionSpec`. Async verifiers
-    run under nested ``asyncio.timeout(budget.remaining_seconds())`` and optional
-    ``asyncio.timeout(spec.timeout_seconds)`` scopes to distinguish run wall-clock exhaustion
-    (``_TerminationAbort(TerminationReason.BUDGET_TIME)`` with ``answer=None``), individual rule timeout, and
-    internal ``TimeoutError`` raised by the verifier itself. Preserves the cleaned candidate answer via
-    ``_PostconditionAbort`` on any verifier exception, invalid return shape, or rule timeout, and via
-    ``_TerminationAbort(TerminationReason.POSTCONDITION_FAILED, answer=...)`` when retries exceed
+    CONTRACT: strips reasoning tags via ``strip_reasoning_tags(answer)`` before verification and supports synchronous
+    callables, async callables, and :class:`~det_spine.domain.PostconditionSpec`. Async verifiers run under nested
+    ``asyncio.timeout(budget.remaining_seconds())`` and optional ``asyncio.timeout(spec.timeout_seconds)`` scopes to
+    distinguish run wall-clock exhaustion (``_TerminationAbort(TerminationReason.BUDGET_TIME)`` with ``answer=None``),
+    individual rule timeout, and internal ``TimeoutError`` raised by the verifier itself. Preserves the cleaned
+    candidate answer via ``_PostconditionAbort`` on any verifier exception, invalid return shape, or rule timeout, and
+    via ``_TerminationAbort(TerminationReason.POSTCONDITION_FAILED, answer=...)`` when retries exceed
     ``policy.postcondition_limit``. When a failed check has no remaining steps (``not budget.can_start_step()``),
     stores the formatted observation in ``pending_postcondition_observation`` for finalization (when
     ``not fail_closed_on_budget``, ``finalize_on_max_steps``, and ``has_tool_results`` hold) and raises

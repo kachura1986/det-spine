@@ -3,7 +3,7 @@ import logging
 import warnings
 import weakref
 from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Final, Literal, Protocol, Self
@@ -11,6 +11,7 @@ from typing import Any, Final, Literal, Protocol, Self
 from ._context import bind_run_id
 from ._utils import is_non_empty_str, validate_positive_finite_number, validate_positive_int
 from .domain import (
+    DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
     AgentEvent,
     AgentResult,
     BudgetLimits,
@@ -21,6 +22,7 @@ from .domain import (
     StagedMessagesSnapshot,
     Task,
     emit_agent_event,
+    guard_event_sink,
     resolve_postcondition_name,
     snapshot_initial_messages_async,
     stage_initial_messages,
@@ -34,6 +36,7 @@ from .tracing import Trace, TraceWriter
 logger = logging.getLogger(__name__)
 
 DEFAULT_EVENT_QUEUE_SIZE: Final[int] = 64
+DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS: Final[float] = 30.0
 
 
 class AgentQueueTimeoutError(TimeoutError):
@@ -76,13 +79,29 @@ class _StreamEnd:
 _STREAM_END: Final[_StreamEnd] = _StreamEnd()
 
 
+@dataclass(slots=True)
+class _StreamState:
+    """Shared outcome holder letting the background producer avoid strong references to ``AgentEventStream``."""
+
+    result: AgentResult | None = None
+    error: BaseException | None = None
+
+
 class _QueueEventSink:
     """Internal :class:`EventSink` pushing lifecycle events onto a bounded queue until closed."""
 
-    __slots__ = ('_queue', '_closed')
+    __slots__ = ('_queue', '_state', '_put_timeout_seconds', '_closed')
 
-    def __init__(self, queue: asyncio.Queue[AgentEvent | _StreamEnd]) -> None:
+    def __init__(
+            self,
+            queue: asyncio.Queue[AgentEvent | _StreamEnd],
+            *,
+            state: _StreamState | None = None,
+            put_timeout_seconds: float | None = None,
+    ) -> None:
         self._queue = queue
+        self._state = state
+        self._put_timeout_seconds = put_timeout_seconds
         self._closed = False
 
     @property
@@ -97,15 +116,22 @@ class _QueueEventSink:
     async def on_event(self, event: AgentEvent) -> None:
         if self._closed:
             return
-        await self._queue.put(event)
-
-
-@dataclass(slots=True)
-class _StreamState:
-    """Shared outcome holder letting the background producer avoid strong references to ``AgentEventStream``."""
-
-    result: AgentResult | None = None
-    error: BaseException | None = None
+        if self._put_timeout_seconds is None:
+            await self._queue.put(event)
+            return
+        try:
+            async with asyncio.timeout(self._put_timeout_seconds):
+                await self._queue.put(event)
+        except TimeoutError as exc:
+            self.close()
+            if self._state is not None and self._state.error is None:
+                timeout_err = TimeoutError(
+                    f'Timed out delivering stream event after {self._put_timeout_seconds}s; '
+                    'consumer stopped reading the event queue.'
+                )
+                timeout_err.__cause__ = exc
+                self._state.error = timeout_err
+            raise asyncio.CancelledError from exc
 
 
 async def _run_stream_producer(
@@ -115,6 +141,7 @@ async def _run_stream_producer(
         sink: _QueueEventSink,
         queue: asyncio.Queue[AgentEvent | _StreamEnd],
         state: _StreamState,
+        queue_put_timeout_seconds: float | None = None,
 ) -> None:
     """Run the prepared agent task in isolation and signal stream completion without retaining ``AgentEventStream``."""
     try:
@@ -128,7 +155,24 @@ async def _run_stream_producer(
         state.error = exc
     finally:
         if not sink.closed:
-            await queue.put(_STREAM_END)
+            if queue_put_timeout_seconds is None:
+                await queue.put(_STREAM_END)
+            else:
+                try:
+                    async with asyncio.timeout(queue_put_timeout_seconds):
+                        await queue.put(_STREAM_END)
+                except TimeoutError as exc:
+                    sink.close()
+                    if state.error is None:
+                        timeout_err = TimeoutError(
+                            f'Timed out delivering stream end sentinel after {queue_put_timeout_seconds}s; '
+                            'consumer stopped reading the event queue.'
+                        )
+                        timeout_err.__cause__ = exc
+                        state.error = timeout_err
+        if sink.closed and state.error is not None:
+            with suppress(asyncio.QueueFull):
+                queue.put_nowait(_STREAM_END)
 
 
 class AgentEventStream(AsyncIterator[AgentEvent]):
@@ -140,6 +184,12 @@ class AgentEventStream(AsyncIterator[AgentEvent]):
       closing before iteration never acquires concurrency slots or creates a ``Trace``.
     - Uses ``asyncio.Queue(maxsize=max_queue_size)`` to apply backpressure to the producer without
       dropping the terminal :class:`~det_spine.domain.FinishedEvent` on normal completion.
+    - When ``queue_put_timeout_seconds`` is not ``None``, bounds both ``queue.put(event)`` in the internal
+      queue sink and the terminal ``queue.put(_STREAM_END)`` sentinel wait: if a stalled consumer fails to
+      drain a full queue within the timeout, the producer closes the sink, records ``TimeoutError`` in stream
+      state, and aborts via ``asyncio.CancelledError`` (deterministically releasing both semaphores, ``Trace``,
+      and ``ContextVar``); the consumer immediately closes the stream and receives that ``TimeoutError`` on its
+      next :meth:`__anext__` call.
     - Calling :meth:`aclose` or exiting ``async with`` immediately cancels the producer task and awaits
       full cleanup (releasing both semaphores, ``Trace``, and ``ContextVar`` without attempting to deliver
       ``FinishedEvent`` to an already-closed consumer).
@@ -156,13 +206,24 @@ class AgentEventStream(AsyncIterator[AgentEvent]):
             service: 'AgentService',
             prepared: _PreparedRunInputs,
             max_queue_size: int,
+            queue_put_timeout_seconds: float | None = DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS,
     ) -> None:
         validate_positive_int(max_queue_size, label='max_queue_size')
+        if queue_put_timeout_seconds is not None:
+            validate_positive_finite_number(
+                queue_put_timeout_seconds,
+                label='queue_put_timeout_seconds',
+            )
         self._service = service
         self._prepared = prepared
+        self._queue_put_timeout_seconds = queue_put_timeout_seconds
         self._queue: asyncio.Queue[AgentEvent | _StreamEnd] = asyncio.Queue(maxsize=max_queue_size)
-        self._sink = _QueueEventSink(self._queue)
         self._state = _StreamState()
+        self._sink = _QueueEventSink(
+            self._queue,
+            state=self._state,
+            put_timeout_seconds=queue_put_timeout_seconds,
+        )
         self._task: asyncio.Task[None] | None = None
         self._finalizer: weakref.finalize | None = None
         self._closed: bool = False
@@ -214,6 +275,12 @@ class AgentEventStream(AsyncIterator[AgentEvent]):
         if self._closed:
             raise StopAsyncIteration
 
+        if self._state.error is not None and (self._sink.closed or self._queue.empty()):
+            err = self._state.error
+            self._state.error = None
+            await self.aclose()
+            raise err
+
         if self._task is None:
             task = asyncio.create_task(
                 _run_stream_producer(
@@ -222,6 +289,7 @@ class AgentEventStream(AsyncIterator[AgentEvent]):
                     sink=self._sink,
                     queue=self._queue,
                     state=self._state,
+                    queue_put_timeout_seconds=self._queue_put_timeout_seconds,
                 )
             )
             self._task = task
@@ -301,6 +369,7 @@ class AgentService:
             agent_semaphore: asyncio.Semaphore | None = None,
             *,
             max_attachment_bytes: int | None = None,
+            sink_timeout_seconds: float | None | Unset = UNSET,
     ) -> None:
         """
         Initialize the service.
@@ -313,7 +382,8 @@ class AgentService:
         ``None`` for custom runners without a cap; if ``runner`` exposes a non-``None`` ``max_attachment_bytes``
         attribute (such as :class:`~det_spine.runtime.PydanticAgentRunner`), the effective pre-slot ceiling is the
         stricter (minimum) of the service and runner caps so oversized attachments are always rejected before
-        semaphore acquisition and trace creation.
+        semaphore acquisition and trace creation. Omitting ``sink_timeout_seconds`` (``UNSET``) inherits
+        ``runner.sink_timeout_seconds`` when present or falls back to :data:`DEFAULT_EVENT_SINK_TIMEOUT_SECONDS`.
 
         Args:
             runner: Execution backend implementing :class:`AgentRunner` for a single task run.
@@ -336,15 +406,25 @@ class AgentService:
             max_attachment_bytes: Optional cumulative byte ceiling across binary attachments and
                 decoded inline ``data:`` URIs in ``messages`` for a single run (combined via ``min``
                 with ``runner.max_attachment_bytes`` when present; ``None`` inherits the runner cap).
+            sink_timeout_seconds: Optional per-event timeout in seconds enforced on user ``event_sink``
+                deliveries in :meth:`run` (``UNSET`` inherits ``runner.sink_timeout_seconds`` when present
+                or :data:`DEFAULT_EVENT_SINK_TIMEOUT_SECONDS`; ``None`` disables the per-event timeout).
 
         Raises:
-            ValueError: If ``agent_semaphore is semaphore``, ``queue_timeout_seconds`` is not a positive
-                finite number, ``max_attachment_bytes`` (or ``runner.max_attachment_bytes``) is not a
-                positive ``int``, or ``postcondition_name`` is blank, provided without ``postcondition``,
-                or conflicts with ``PostconditionSpec.name``.
-            TypeError: If ``postcondition`` is provided and is neither callable nor a
-                :class:`~det_spine.domain.PostconditionSpec`.
+            ValueError: If ``agent_name`` is provided and is not a non-empty string, ``agent_semaphore is semaphore``,
+                ``queue_timeout_seconds`` or ``sink_timeout_seconds`` (or ``runner.sink_timeout_seconds``) is not a
+                positive finite number, ``max_attachment_bytes`` (or ``runner.max_attachment_bytes``) is not a
+                positive ``int``, or ``postcondition_name`` is blank, provided without ``postcondition``, or
+                conflicts with ``PostconditionSpec.name``.
+            TypeError: If ``system_prompt`` is not a ``str``, or ``postcondition`` is provided and is neither
+                callable nor a :class:`~det_spine.domain.PostconditionSpec`.
         """
+        if not isinstance(system_prompt, str):
+            raise TypeError(f'system_prompt must be a str; got {type(system_prompt).__name__}.')
+
+        if agent_name is not None and not is_non_empty_str(agent_name):
+            raise ValueError('agent_name must be a non-empty string when provided.')
+
         if agent_semaphore is semaphore:
             raise ValueError('agent_semaphore must not be the same Semaphore instance as semaphore.')
 
@@ -365,6 +445,25 @@ class AgentService:
         else:
             effective_max_attachment_bytes = min(max_attachment_bytes, runner_max_attachment_bytes)
 
+        if sink_timeout_seconds is UNSET:
+            runner_sink_timeout = getattr(runner, 'sink_timeout_seconds', UNSET)
+            if runner_sink_timeout is UNSET:
+                effective_sink_timeout_seconds: float | None = DEFAULT_EVENT_SINK_TIMEOUT_SECONDS
+            else:
+                if runner_sink_timeout is not None:
+                    validate_positive_finite_number(
+                        runner_sink_timeout,
+                        label='runner.sink_timeout_seconds',
+                    )
+                effective_sink_timeout_seconds = runner_sink_timeout
+        else:
+            if sink_timeout_seconds is not None:
+                validate_positive_finite_number(
+                    sink_timeout_seconds,
+                    label='sink_timeout_seconds',
+                )
+            effective_sink_timeout_seconds = sink_timeout_seconds
+
         self._validate_postcondition_args(
             postcondition,
             postcondition_name,
@@ -382,6 +481,7 @@ class AgentService:
         self._postcondition = postcondition
         self._postcondition_name = postcondition_name
         self._max_attachment_bytes = effective_max_attachment_bytes
+        self._sink_timeout_seconds = effective_sink_timeout_seconds
         self._postcondition_disabled_warned: bool = False
 
     @staticmethod
@@ -636,7 +736,9 @@ class AgentService:
 
         CONTRACT: completes any deferred buffer freezing from :func:`~det_spine.domain.stage_initial_messages`
         before slot acquisition, acquires concurrency slots, creates ``Trace``, binds ``run_id`` strictly inside
-        the executing task's ``ContextVar`` scope, opens ``with trace:``, and delegates to ``run_streaming()`` for
+        the executing task's ``ContextVar`` scope, opens ``with trace:``, guards ``event_sink`` via
+        :func:`~det_spine.domain.guard_event_sink` (using ``timeout_seconds=None`` for the internal stream queue
+        sink and ``self._sink_timeout_seconds`` for user sinks), and delegates to ``run_streaming()`` for
         :class:`StreamingAgentRunner` implementations (or ``run()`` with service-level lifecycle events for plain
         :class:`AgentRunner` implementations).
         """
@@ -656,11 +758,23 @@ class AgentService:
                 metadata=prepared.metadata,
             )
 
+            raw_model_name = getattr(self._runner, 'model_name', None)
+            runner_model_name = raw_model_name if is_non_empty_str(raw_model_name) else None
             writer_closed = self._trace_writer is not None and self._trace_writer.closed
             if writer_closed:
-                trace = Trace(None, agent_name=self._agent_name)
+                trace = Trace(
+                    None,
+                    agent_name=self._agent_name,
+                    model=runner_model_name,
+                    budget_limits=self._budget_limits,
+                )
             else:
-                trace = Trace(self._trace_writer, agent_name=self._agent_name)
+                trace = Trace(
+                    self._trace_writer,
+                    agent_name=self._agent_name,
+                    model=runner_model_name,
+                    budget_limits=self._budget_limits,
+                )
 
             with bind_run_id(trace.run_id):
                 if writer_closed:
@@ -691,18 +805,29 @@ class AgentService:
                     if event_sink is None:
                         return await self._runner.run(task, trace=trace)
 
-                    if isinstance(self._runner, StreamingAgentRunner):
-                        return await self._runner.run_streaming(
+                    sink_timeout = (
+                        None
+                        if isinstance(event_sink, _QueueEventSink)
+                        else self._sink_timeout_seconds
+                    )
+                    with guard_event_sink(
+                            event_sink,
+                            run_id=trace.run_id,
+                            agent_name=trace.agent_name,
+                            timeout_seconds=sink_timeout,
+                    ) as guarded_sink:
+                        if isinstance(self._runner, StreamingAgentRunner):
+                            return await self._runner.run_streaming(
+                                task,
+                                trace=trace,
+                                event_sink=guarded_sink,
+                            )
+
+                        return await self._run_non_streaming_with_events(
                             task,
                             trace=trace,
-                            event_sink=event_sink,
+                            event_sink=guarded_sink,
                         )
-
-                    return await self._run_non_streaming_with_events(
-                        task,
-                        trace=trace,
-                        event_sink=event_sink,
-                    )
 
     async def run(
             self,
@@ -724,10 +849,11 @@ class AgentService:
           thresholds, GIL caveats, and buffer-ownership rules), and shallow-snapshots ``metadata`` before
           acquiring concurrency slots, so a queue wait never wastes a slot and caller mutation while queued
           cannot affect the run. ``metadata`` is never serialized into JSONL ``Trace`` files.
-        - When ``event_sink`` is provided, pushes lifecycle :data:`~det_spine.domain.AgentEvent`
-          notifications via ``runner.run_streaming()`` if ``runner`` implements
-          :class:`~det_spine.runner.StreamingAgentRunner`, or emits service-level ``RunStartedEvent`` /
-          ``FinishedEvent`` around ``runner.run()`` otherwise.
+        - When ``event_sink`` is provided, guards it via :func:`~det_spine.domain.guard_event_sink` with
+          ``sink_timeout_seconds`` (per-run error-log deduplication and fail-open timeout protection) and
+          pushes lifecycle :data:`~det_spine.domain.AgentEvent` notifications via ``runner.run_streaming()``
+          if ``runner`` implements :class:`~det_spine.runner.StreamingAgentRunner`, or emits service-level
+          ``RunStartedEvent`` / ``FinishedEvent`` around ``runner.run()`` otherwise.
         - Omitting ``postcondition`` (``UNSET``) inherits the service default; passing ``postcondition=None``
           explicitly disables verification for this run (producing ``TerminationReason.DONE_UNVERIFIED`` on normal
           completion, and emitting a one-shot ``WARNING`` per service instance with
@@ -787,17 +913,18 @@ class AgentService:
             postcondition_name: str | None = None,
             metadata: Mapping[str, Any] | None = None,
             max_queue_size: int = DEFAULT_EVENT_QUEUE_SIZE,
+            queue_put_timeout_seconds: float | None = DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS,
     ) -> AgentEventStream:
         """
         Create a bounded async lifecycle event stream for a single agent run.
 
         CONTRACT:
-        - Synchronously validates ``max_queue_size``, ``messages`` (including effective ``max_attachment_bytes``),
-          ``postcondition``, ``postcondition_name``, and ``metadata``, stages ``messages`` via
-          :func:`~det_spine.domain.stage_initial_messages` (completing any deferred buffer freezing when stream
-          iteration starts, before slot acquisition; see :func:`~det_spine.domain.stage_initial_messages` for
-          offloading thresholds and buffer-ownership rules), and shallow-copies ``dict(metadata)`` before
-          returning :class:`AgentEventStream`.
+        - Synchronously validates ``max_queue_size``, ``queue_put_timeout_seconds``, ``messages`` (including
+          effective ``max_attachment_bytes``), ``postcondition``, ``postcondition_name``, and ``metadata``, stages
+          ``messages`` via :func:`~det_spine.domain.stage_initial_messages` (completing any deferred buffer
+          freezing when stream iteration starts, before slot acquisition; see
+          :func:`~det_spine.domain.stage_initial_messages` for offloading thresholds and buffer-ownership rules),
+          and shallow-copies ``dict(metadata)`` before returning :class:`AgentEventStream`.
         - Shares :meth:`_execute_prepared_run` with :meth:`run` inside a dedicated background ``asyncio.Task``,
           binding ``run_id`` strictly in that task's ``ContextVar`` scope. Always consume with
           ``async with service.stream(...) as stream:`` or ``contextlib.aclosing(...)`` so early exit cancels
@@ -812,16 +939,25 @@ class AgentService:
                 and toolset resolvers (never written to JSONL traces).
             max_queue_size: Maximum buffered events in the internal ``asyncio.Queue`` before applying
                 backpressure to the producer. Defaults to :data:`DEFAULT_EVENT_QUEUE_SIZE`.
+            queue_put_timeout_seconds: Maximum seconds the producer waits when putting an event (or the
+                terminal stream sentinel) onto a full queue before aborting and releasing run resources
+                (``None`` waits indefinitely). Defaults to :data:`DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS`.
 
         Returns:
             Lazy bounded :class:`AgentEventStream` yielding lifecycle :data:`~det_spine.domain.AgentEvent` items.
 
         Raises:
-            ValueError: If ``max_queue_size`` is not a positive ``int``, ``messages`` fails validation or
-                exceeds ``max_attachment_bytes``, or ``postcondition_name`` is invalid or conflicting.
+            ValueError: If ``max_queue_size`` is not a positive ``int``, ``queue_put_timeout_seconds`` is
+                provided and is not a positive finite number, ``messages`` fails validation or exceeds
+                ``max_attachment_bytes``, or ``postcondition_name`` is invalid or conflicting.
             TypeError: If ``postcondition`` or ``metadata`` has an invalid type.
         """
         validate_positive_int(max_queue_size, label='max_queue_size')
+        if queue_put_timeout_seconds is not None:
+            validate_positive_finite_number(
+                queue_put_timeout_seconds,
+                label='queue_put_timeout_seconds',
+            )
         prepared = self._prepare_stream_inputs(
             messages,
             postcondition=postcondition,
@@ -832,4 +968,5 @@ class AgentService:
             service=self,
             prepared=prepared,
             max_queue_size=max_queue_size,
+            queue_put_timeout_seconds=queue_put_timeout_seconds,
         )

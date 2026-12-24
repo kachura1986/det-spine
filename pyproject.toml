@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "det-spine"
-version = "0.10.2"
+version = "0.11.0"
 description = "Deterministic harness for bounded tool-calling LLM agents"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 authors = [{ name = "Ivan Kachura", email = "kachura1986@gmail.com" }]
 keywords = ["llm", "agents", "pydantic", "pydantic-ai", "harness"]
 classifiers = [
@@ -17,6 +17,7 @@ classifiers = [
     "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Typing :: Typed",
 ]
@@ -70,7 +71,7 @@ include = [
 ]
 
 [tool.ruff]
-target-version = "py313"
+target-version = "py312"
 line-length = 120
 
 [tool.ruff.lint]
@@ -80,8 +81,11 @@ ignore = ["E501"]
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]
 
+[tool.ruff.format]
+quote-style = "preserve"
+
 [tool.mypy]
-python_version = "3.13"
+python_version = "3.12"
 explicit_package_bases = true
 mypy_path = ["src"]
 plugins = ["pydantic.mypy"]

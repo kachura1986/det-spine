@@ -69,8 +69,9 @@ class ToolRegistry:
         must be positive when provided (``None`` only allowed for an empty registry), every item in ``tools`` must be
         a :class:`Tool` instance whose ``fn`` is an async callable (a sync tool would silently bypass the per-tool
         timeout and run budget at ``invoke()``), and tool names must be unique. Per-tool field checks
-        (``timeout_seconds``, ``max_output_chars``, ``concurrency_safe``, ``takes_context``, ``strict`` and strict
-        JSON Schema) are enforced by :class:`Tool` ``__post_init__``.
+        (``name``, ``description``, ``args_model``, ``truncate``, ``timeout_seconds``, ``max_output_chars``,
+        ``concurrency_safe``, ``takes_context``, ``strict`` and strict JSON Schema) are enforced by :class:`Tool`
+        ``__post_init__``.
 
         Args:
             tools: Iterable of Tool objects.
@@ -180,8 +181,12 @@ class ToolRegistry:
 
         Raises:
             ValueError: If ``tool.takes_context`` is ``True`` and ``context`` is ``None``.
-            TypeError: If ``tool.fn`` returns a non-awaitable object.
+            TypeError: If ``truncate`` is neither a ``bool`` nor ``None``, or ``tool.fn`` returns a
+                non-awaitable object.
         """
+        if truncate is not None and not isinstance(truncate, bool):
+            raise TypeError(f'truncate must be a bool or None; got {type(truncate).__name__}.')
+
         if not isinstance(call, Mapping):
             return validation_error_result(
                 "Invalid tool call structure.",

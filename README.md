@@ -5,11 +5,11 @@
 **A deterministic runtime for production LLM agents.**  
 Strict control over budget, execution time, tool execution, and trace privacy.
 
-[![Python](https://img.shields.io/badge/python-3.13%2B-blue?style=flat-square)](#)
+[![Python](https://img.shields.io/badge/python-3.12%2B-blue?style=flat-square)](#)
 [![Typing](https://img.shields.io/badge/typing-py.typed-informational?style=flat-square)](#)
 [![Core](https://img.shields.io/badge/core-PydanticAI%20%7C%20Pydantic%20v2-black?style=flat-square)](#)
 
-[Invariants](#invariants) · [Execution Loop](#execution-loop) · [Quickstart](#quickstart) · [Tools & Toolsets](#tools-and-toolsets) · [YAML Config](#yaml-config) · [Operational Manual](./docs/manual.md) · [Examples](#examples) · [Use Cases](#use-cases)
+[Invariants](#invariants) · [Execution Loop](#execution-loop) · [Quickstart](#quickstart) · [Tools & Toolsets](#tools-and-toolsets) · [YAML Config](#yaml-config) · [Documentation](#documentation) · [Examples](#examples) · [Use Cases](#use-cases)
 
 </div>
 
@@ -25,19 +25,19 @@ Strict control over budget, execution time, tool execution, and trace privacy.
 
 | Scope | Invariant | Mechanism |
 | :--- | :--- | :--- |
-| **Budget & Time** | Bounds spend, latency, and prevents double-billing | 4 run limits (`max_steps`, `max_seconds`, `max_tokens`, `max_cost`), heuristic `preflight_cost` (`ContextLimits.chars_per_token`, default `4.0`; supports floats like `2.5` for mixed RU/EN + JSON or `2` for Cyrillic/CJK), per-call `request_timeout_seconds`, optional `strict_usage=True`, and configurable `RetrySettings` (`AgentConfig.retry`). Retries only connect-phase errors and non-quota HTTP `429` (`openai`); `5xx`, quota `429`, and post-connect timeouts (`LLM_TIMEOUT`) never retry. |
-| **Trace Privacy** | Raw texts, metadata, and argument values never enter JSONL | Stores only 12-char unsalted SHA-256 hashes (`*_hash`), lengths, schema-filtered `args_keys`, step tool/trimming telemetry (`visible_tools`, `dropped_msgs`), and numeric `finish` totals (`steps`, `tokens`, `cost`, `seconds`) — never prompts, answers, `Task.metadata`, verifier notes, `ToolDomainError` text, or `str(exc)`. `TraceWriter` writes asynchronously (fail-open, 10 MB/file cap, auto-retention at 500 files / 7 days) — see [JSONL Trace Anatomy & `TraceWriter` Limits](./docs/manual.md#jsonl-trace-anatomy--tracewriter-limits). |
-| **Degradation & Protocol** | Preserves valid turns and deterministic `AgentResult` outcomes | Configurable `ContextLimits` (drops whole indivisible turns, keeps `tool_call_id` pairs intact, soft-pins group `0`), one-shot 80% warning as a trailing `[observation]` (preserving `system_hash` and prefix caching), dedicated guards (`empty_limit`, `truncation_limit`, `CONTENT_FILTER`, `postcondition_limit`), and `BUDGET_STEPS` synthesis/fallback (or `fail_closed_on_budget=True`). |
-| **Tool Resilience** | Validation and domain errors never crash the run; concurrency is opt-in | Invalid calls return actionable schema `Hint`s; `ToolDomainError` surfaces controlled refusals; `repeat_limit` and `failed_actions` stop loops. Tools run exclusively by default (`concurrency_safe=False`); `concurrency_safe=True` batches run in parallel up to `max_concurrent_tools` with per-fingerprint deduplication. |
-| **Core Isolation** | Transport-agnostic, layered package for host embedding | AST-enforced layered imports with no web framework, no `structlog`, and no `os.environ` reads. Stdlib `contextvars` correlation (`get_current_run_id()`, `RunIdLogFilter`) and two-level concurrency limiting (`agent_semaphore` → global `semaphore`; `max_seconds` starts after slot acquisition). |
+| **Budget & Time** | Bounds spend, latency, and prevents double-billing | 4 run limits (`max_steps`, `max_seconds`, `max_tokens`, `max_cost`), heuristic `preflight_cost` over system prompt, history, and visible tool schemas (`ContextLimits.chars_per_token`, default `4.0`), per-call `request_timeout_seconds`, optional `strict_usage=True`, and `RetrySettings`. Retries only confirmed connect-phase errors and non-quota HTTP `429` (`openai`) — see [ADR 0001](./docs/adr/0001-financially-safe-retries.md). |
+| **Trace Privacy** | Raw texts, metadata, and argument values never enter JSONL | Versioned JSONL (`TRACE_SCHEMA_VERSION = 1`, `schema_version: 1`) with an immediately flushed `t="start"` crash header, 12-char SHA-256 digests (`*_hash`), character/token metrics (`system_chars`, `window_chars`, `tool_schema_chars`, `dropped_msgs`), schema-filtered `args_keys`, and `finish` totals. `TraceWriter` writes asynchronously (fail-open, configurable `max_file_bytes` default 10 MB inherited by `Trace`, auto-retention 500 files / 7 days) — see [ADR 0002](./docs/adr/0002-zero-pii-trace-boundary.md). |
+| **Degradation & Protocol** | Preserves valid turns and deterministic `AgentResult` outcomes | `ContextLimits` budgets system prompt, visible `function_tools` schemas, and indivisible `tool_call_id` turns (soft-pinning group `0`), injects the one-shot 80% warning as a trailing `[observation]` (preserving `system_hash`), enforces `verified <==> reason == DONE` ([ADR 0003](./docs/adr/0003-verify-before-delivery.md)), and supports `BUDGET_STEPS` synthesis/fallback or `fail_closed_on_budget=True`. |
+| **Tool Resilience** | Validation and domain errors never crash the run; concurrency is opt-in | Fail-fast `Tool` validation, actionable schema `Hint`s, controlled `ToolDomainError` refusals, `repeat_limit`, and `failed_actions` caching. Exclusive by default (`concurrency_safe=False`); `concurrency_safe=True` batches run up to `max_concurrent_tools` with per-fingerprint locks. |
+| **Core Isolation** | Single-run, transport-agnostic package for host embedding | AST-enforced layered imports with no web framework, no `structlog`, and no `os.environ` reads. Stdlib `contextvars` correlation (`get_current_run_id()`, `RunIdLogFilter`), two-level concurrency (`agent_semaphore` → global `semaphore`), and external durable orchestration ([ADR 0004](./docs/adr/0004-external-durable-orchestration.md)). |
 
 ### Responsibility Boundary
 
 | `det_spine` | Host Application |
 | :--- | :--- |
-| Agent loop (PydanticAI), budgets, financially safe retries, per-call timeouts, history trimming, and tool schema validation | Authentication, authorization, tenant ACLs, and external side-effect idempotency |
-| Dialogue protocol integrity and deterministic `AgentResult` outcomes | HTTP/SSE/WebSocket transport, API rate limiting, and mapping `AgentResult` / queue timeouts to responses |
-| PII-minimized, pseudonymized JSONL traces (no raw PII), non-blocking buffered writes, 10 MB cap, and single-writer retention | Multi-process retention (`prune_old_runs`), PII scrubbing in standard `logging`, secrets, and log rotation |
+| Agent loop (PydanticAI), budgets, financially safe retries, per-call timeouts, history/schema budgeting, and tool validation | Authentication, authorization, tenant ACLs, durable orchestration, and tenant-scoped external idempotency ([ADR 0004](./docs/adr/0004-external-durable-orchestration.md)) |
+| Dialogue protocol integrity, versioned lifecycle events (`EVENT_SCHEMA_VERSION = 1`), and deterministic `AgentResult` outcomes | HTTP/SSE/WebSocket transport, API rate limiting, and mapping `AgentResult` / queue timeouts to responses |
+| Versioned Zero-PII JSONL traces, flushed `t="start"` headers, configurable `TraceWriter.max_file_bytes`, and single-writer retention | Multi-process retention (`prune_old_runs`), PII scrubbing in standard `logging`, secrets, and log rotation ([ADR 0002](./docs/adr/0002-zero-pii-trace-boundary.md)) |
 | Token and cost accounting from configured `TariffRates` and model-reported usage | Accuracy of configured tariffs (`cache_write_cost_per_million` for Anthropic/Bedrock TTLs, etc.) and upstream billing reconciliation |
 
 ---
@@ -65,7 +65,7 @@ flowchart LR
     finish --> END((END))
 ```
 
-**`AgentResult` vs. raised exceptions:** every handled run returns `AgentResult` with `reason: TerminationReason`, `verified: bool` (`True` iff `reason == TerminationReason.DONE`), `finalization: Finalization` (`none` / `llm` / `fallback`), `answer: str | None`, metrics (`steps`, `tokens`, `cost`, `seconds`, `history_len`), and attribution (`run_id`, `agent_name`, `trace_path`) — or delivers it inside the terminal `FinishedEvent(status="completed", result=...)` when streaming via `async with service.stream(...) as events:`. `AgentService.run()` and `AgentService.stream()` raise directly only for caller input errors (`ValueError` / `TypeError` before slot acquisition), queue backpressure (`AgentQueueTimeoutError`, a `TimeoutError` subclass), and `asyncio.CancelledError` or unhandled internal runtime exceptions (recorded as `t="unexpected_error"` in JSONL). See [Routing Outcomes in Production](./docs/manual.md#routing-outcomes-in-production) for the full status and exception contract.
+**`AgentResult` vs. raised exceptions:** every handled run returns `AgentResult` (`reason`, `verified` — `True` iff `reason == TerminationReason.DONE` — `finalization`, `answer`, usage metrics, `run_id`, `agent_name`, `trace_path`), or delivers it inside `FinishedEvent(status="completed", result=...)` when streaming. `AgentService.run()` and `stream()` raise directly only on pre-slot input errors (`ValueError` / `TypeError`), queue timeouts (`AgentQueueTimeoutError`), stalled stream consumers (`TimeoutError` after `queue_put_timeout_seconds`), cancellation (`asyncio.CancelledError`), or unhandled internal bugs (`t="unexpected_error"`). See [Routing Outcomes in Production](./docs/manual.md#routing-outcomes-in-production).
 
 ---
 
@@ -141,27 +141,27 @@ asyncio.run(main())
 
 > [!IMPORTANT]
 > **Client & Logging Contracts**
-> - **OpenAI client:** Pass `AsyncOpenAI(..., max_retries=0, timeout=None)` (or connect-only `httpx2.Timeout(None, connect=...)` — specifically `httpx2`, not `httpx`). Use `create_openai_responses_model` for Responses API (`openai_store=False`) or `create_openai_chat_model(..., profile=...)` for `/v1/chat/completions` gateways — see [Providers, Retries & Fail-Closed Guardrails](./docs/manual.md#providers-retries--fail-closed-guardrails).
-> - **Logging vs. Trace:** PII-minimized JSONL tracing applies strictly to trace files; standard `logging` receives full `exc_info`. Attach `RunIdLogFilter` to a `logging.Handler` for `%(run_id)s` correlation — see [Logging & `run_id` Correlation](./docs/manual.md#logging--run_id-correlation).
+> - **OpenAI client:** Pass `AsyncOpenAI(..., max_retries=0, timeout=None)` (or connect-only `httpx2.Timeout(None, connect=...)` — specifically `httpx2`, not `httpx`). Use `create_openai_responses_model` (`/v1/responses`, `openai_store=False`) or `create_openai_chat_model(..., profile=...)` (`/v1/chat/completions`) — see [Providers, Retries & Fail-Closed Guardrails](./docs/manual.md#providers-retries--fail-closed-guardrails).
+> - **Logging vs. Trace:** Zero-PII guarantees apply strictly to JSONL trace files; standard `logging` receives full `exc_info`. Attach `RunIdLogFilter` to a `logging.Handler` for `%(run_id)s` correlation — see [Logging & `run_id` Correlation](./docs/manual.md#logging--run_id-correlation).
 
 ---
 
 <a id="tools-and-toolsets"></a>
 ## Tools, Dynamic Toolsets & Context
 
-- **Parallel tools & two-level concurrency:** Mark side-effect-free tools `concurrency_safe=True` (bounded by `AgentPolicy.max_concurrent_tools`, default `4`, and `max_tool_calls_per_step`, default `8`) and isolate slow agents via `AgentConfig.max_concurrent_runs` or `agent_semaphores` — see [Parallel Tools & Two-Level Concurrency](./docs/manual.md#parallel-tools--two-level-concurrency).
-- **Tool contracts & output truncation:** Return `dict`/`list` for structure-preserving JSON truncation (instead of plain-text truncation on `str`), raise `ToolDomainError` (or return `ToolError`) for controlled business refusals (`DEBUG` by default; per-call `WARNING` without traceback on `EXECUTION_FAILED`, and configurable `'warning' | 'info' | 'debug'` via `ToolSettings.temporary_failure_log_level` on `TEMPORARY_FAILURE`), and set `Tool(..., strict=True)` with `ConfigDict(extra="forbid")` and `required`-only fields (no default values; use required nullable `T | None` instead) for provider Structured Outputs — see [Tool Contracts](./docs/manual.md#tool-contracts).
-- **Lifecycle event streaming (`AgentService.stream()` & `EventSink`):** Consume structured Zero-PII progress events (`run_started`, `step_started`, `tool_started`, `tool_finished`, `postcondition_checked`, `finalizing`, `finished`) with bounded backpressure via `async with service.stream(messages) as events:` or push them to a fast, non-blocking `EventSink` via `await service.run(messages, event_sink=...)` — see [Lifecycle Event Streaming](./docs/manual.md#lifecycle-event-streaming).
-- **Trace-excluded run metadata (`ToolContext`):** Pass `await service.run(messages, metadata={"tenant_id": "..."})` and declare `Tool(..., takes_context=True)` so `async def my_tool(ctx: ToolContext, ...)` reads `ctx.metadata` without exposing it to the LLM schema or JSONL trace.
-- **Static, Dynamic & Hybrid Search Toolsets:** Group domain tools via `Toolset.static(...)`, `Toolset.dynamic(...)` (Push `resolver` and/or Pull `ToolOutput.activate_tools`), or `create_tool_search_toolset(...)` (zero-dependency Unicode BM25 Push preselection + `search_tools` Pull fallback — see [BM25 Search Scope](./docs/manual.md#bm25-search-scope)).
-- **Multimodal input, async `PostconditionSpec` & `ContextLimits`:** Covariant `Message` objects accept `str` or multimodal `MessageContent` sequences (`{"type": "text" | "image_url", ...}`, `ImageUrl`, `BinaryContent`), enforced against `ContextLimits.max_attachment_bytes` (default `20 MiB`; set `max_attachment_bytes: null` in YAML to disable) and deep-snapshotted once before slot acquisition (offloading mutable buffer copies to `asyncio.to_thread()` once the cumulative size of mutable buffers reaches `1 MiB`). Pass sync callables, `async def` callables, or `PostconditionSpec(fn=..., timeout_seconds=...)` as final-answer verifiers (or `postcondition=None` to disable the service default for one run). Tune window sizing and pre-flight token density (`chars_per_token`, default `4.0`) via `AgentConfig.context` — see [Postconditions & Async Verification](./docs/manual.md#postconditions--async-verification) and [Context Limits](./docs/manual.md#context-limits).
+- **Parallel tools & two-level concurrency:** Opt into parallel batches with `Tool(..., concurrency_safe=True)` (`max_concurrent_tools`, `max_tool_calls_per_step`) and isolate slow agents via `AgentConfig.max_concurrent_runs` or `agent_semaphores` — see [Parallel Tools & Two-Level Concurrency](./docs/manual.md#parallel-tools--two-level-concurrency).
+- **Tool contracts & output truncation:** Return `dict`/`list` for structure-preserving JSON truncation, raise `ToolDomainError` for controlled business refusals (configurable log verbosity via `ToolSettings.temporary_failure_log_level`), and use `Tool(..., strict=True)` for Structured Outputs — see [Tool Contracts](./docs/manual.md#tool-contracts).
+- **Versioned lifecycle streaming (`AgentService.stream()` & `EventSink`):** Consume `AgentEvent` items (`schema_version=EVENT_SCHEMA_VERSION`, bounded backpressure + `queue_put_timeout_seconds`) via `async with service.stream(messages) as events:`, or pass a custom async `EventSink` to `service.run(..., event_sink=...)` (protected by `sink_timeout_seconds` and per-run log anti-spam) — see [Lifecycle Event Streaming](./docs/manual.md#lifecycle-event-streaming).
+- **Trace-excluded run metadata (`ToolContext`):** Pass `metadata={"tenant_id": "..."}` to `service.run()` / `stream()` and set `Tool(..., takes_context=True)` so tools read `ctx.metadata` without exposing it to the LLM schema or JSONL trace.
+- **Static, Dynamic & Hybrid Search Toolsets:** Group tools via `Toolset.static(...)`, `Toolset.dynamic(...)`, or `create_tool_search_toolset(...)` (zero-dependency Unicode BM25 Push preselection + `search_tools` Pull fallback) — see [BM25 Search Scope](./docs/manual.md#bm25-search-scope).
+- **Multimodal input, `Task.create_async()`, async `PostconditionSpec` & `ContextLimits`:** Multimodal attachments enforce `ContextLimits.max_attachment_bytes` (default `20 MiB`) and offload `>= 1 MiB` mutable buffer copies via `asyncio.to_thread()` (for direct `AgentRunner` calls, use `await Task.create_async(...)`). `ContextLimits` and `preflight_cost` account for visible tool JSON schemas (`tool_schema_chars`) alongside prompt and history characters (`chars_per_token`). Verify final answers with sync/async callables or `PostconditionSpec(timeout_seconds=...)` — see [Postconditions & Async Verification](./docs/manual.md#postconditions--async-verification) and [Context Limits](./docs/manual.md#context-limits).
 
 ---
 
 <a id="yaml-config"></a>
 ## YAML Configuration
 
-Load multiple immutable (`frozen=True`) agents via `build_agent_services_from_yaml(Path("agents.yaml"), ...)` with fail-fast startup validation of token floors (`>= 500`), tool/toolset uniqueness, and catalog references (see [Hardened Profile](./docs/manual.md#hardened-profile) for the fail-closed `classifier` preset):
+Load multiple immutable (`frozen=True`, `extra="forbid"`) agents via `build_agent_services_from_yaml(Path("agents.yaml"), ...)` with fail-fast startup validation of token floors (`>= 500`), tool/toolset uniqueness, and catalog references (see [Hardened Profile](./docs/manual.md#hardened-profile) for the fail-closed preset):
 
 <details>
 <summary><b>Example <code>agents.yaml</code></b></summary>
@@ -236,10 +236,23 @@ ops_assistant:
 
 ---
 
+<a id="documentation"></a>
+## Documentation & Architecture
+
+- **[Operational Manual (`docs/manual.md`)](./docs/manual.md):** Production configuration guide, trace & event schemas, streaming timeouts, context/attachment sizing, BM25 scope, frontier-model tuning, and outcome routing.
+- **[Deprecation & Contract Evolution Policy (`docs/deprecation-policy.md`)](./docs/deprecation-policy.md):** Public contract boundary, minimum one-minor-release `DeprecationWarning` cycle, `frozen=True, extra='forbid'` migration rules, and `TRACE_SCHEMA_VERSION` / `EVENT_SCHEMA_VERSION` evolution.
+- **Architectural Decision Records (`docs/adr/`):**
+  - [ADR 0001: Financially Safe Retries](./docs/adr/0001-financially-safe-retries.md)
+  - [ADR 0002: Zero-PII Trace Boundary](./docs/adr/0002-zero-pii-trace-boundary.md)
+  - [ADR 0003: Verify-Before-Delivery and Result Invariant](./docs/adr/0003-verify-before-delivery.md)
+  - [ADR 0004: External Durable Orchestration](./docs/adr/0004-external-durable-orchestration.md)
+
+---
+
 <a id="examples"></a>
 ## Examples
 
-See [`examples/README.md`](./examples/README.md) for runnable end-to-end scripts covering strict JSON classification, tool validation and resilience guards, budget warnings and finalization, read-only NL2SQL with PII-minimized trace auditing, multi-agent YAML configuration, hybrid dynamic tool search, FastAPI HTTP and SSE integration, cancellation-safe idempotent side effects, and local decision-model postconditions via Ollama.
+See [`examples/README.md`](./examples/README.md) for 9 runnable end-to-end scripts (`01`–`09`) covering strict JSON classification, tool validation and resilience guards, budget warnings and finalization, read-only NL2SQL with Zero-PII trace auditing, multi-agent YAML configuration, hybrid dynamic tool search, FastAPI HTTP and SSE integration, cancellation-safe idempotent side effects, and local decision-model postconditions via Ollama.
 
 ---
 
@@ -248,10 +261,10 @@ See [`examples/README.md`](./examples/README.md) for runnable end-to-end scripts
 
 | Good Fit | Deliberate Limitations |
 | :--- | :--- |
-| Enterprise assistants over knowledge bases, CRMs, issue trackers, and ERPs (read & aggregation) | **Lifecycle event streaming only (no raw token streaming)** — `AgentService.stream()` and `EventSink` stream structured lifecycle events (`run_started`, `step_started`, `tool_*`, `postcondition_checked`, `finalizing`, `finished`) for SSE/WebSocket UIs, while raw LLM token deltas remain outside the scope of `0.10.x` (so `<think>` stripping and `postcondition` verification complete before final output delivery) |
+| Enterprise assistants over knowledge bases, CRMs, issue trackers, and ERPs (read & aggregation) | **Lifecycle event streaming only (no raw token streaming)** — `AgentService.stream()` and `EventSink` stream versioned lifecycle events (`EVENT_SCHEMA_VERSION = 1`) without raw LLM token deltas so `<think>` stripping and `postcondition` checks finish before delivery ([ADR 0003](./docs/adr/0003-verify-before-delivery.md)) |
 | Deterministic ETL, triage, and batch pipelines with strict per-item cost ceilings and sync/async `postcondition` checks | **Text output only (`output_type=str`)** — `<think>`/`<reasoning>` blocks are stripped by the runtime, and strict JSON contracts are enforced via `postcondition` / `PostconditionSpec` rather than native `output_type=BaseModel` |
-| Large tool catalogs (dozens to thousands of tools) via hybrid BM25 `create_tool_search_toolset` | **`postcondition` is skipped on `BUDGET_STEPS`** (and last-step budget overruns) — check `result.verified` or enable `AgentPolicy.fail_closed_on_budget=True` when verification is mandatory |
-| Security-sensitive deployments on OpenAI Responses API (`create_openai_responses_model`, `openai_store=False`) **or** self-hosted `/v1/chat/completions` gateways (`vLLM`, `Ollama`, `TGI`, `Mistral`, `OpenRouter` via `create_openai_chat_model`) | **Exclusive tools by default** — parallel execution requires explicit `concurrency_safe=True`; **in-memory single-run state** — wrap `det_spine` inside an external orchestrator (e.g., Temporal Activity) for multi-day durable workflows |
+| Large tool catalogs (dozens to thousands of tools) via hybrid BM25 `create_tool_search_toolset` | **`postcondition` is skipped on `BUDGET_STEPS`** (and last-step budget overruns) — gate acceptance on `result.verified` or enable `AgentPolicy.fail_closed_on_budget=True` ([ADR 0003](./docs/adr/0003-verify-before-delivery.md)) |
+| Security-sensitive deployments on OpenAI Responses API (`create_openai_responses_model`, `openai_store=False`) **or** self-hosted `/v1/chat/completions` gateways (`vLLM`, `Ollama`, `TGI`, `Mistral`, `OpenRouter` via `create_openai_chat_model`) | **Exclusive tools & single-run in-memory state** — parallel execution requires `concurrency_safe=True`; delegate durable multi-step workflows to an external orchestrator such as Temporal with host-scoped idempotency keys ([ADR 0004](./docs/adr/0004-external-durable-orchestration.md)) |
 
 ---
 
@@ -260,7 +273,7 @@ See [`examples/README.md`](./examples/README.md) for runnable end-to-end scripts
 From the repository root (via `uv`):
 
 ```bash
-# Default suite: unit, contract, property-based (Hypothesis), stress, and AST architecture isolation
+# Default suite: unit, contract (including SQLite crash-recovery), property-based (Hypothesis), stress, and AST guards
 uv run pytest
 
 # Property-based and fuzz invariant tests (Hypothesis) — included in default `uv run pytest`

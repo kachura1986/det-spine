@@ -14,7 +14,7 @@ from pydantic_ai.profiles import ModelProfileSpec
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings as PydanticModelSettings
 
-from .._utils import is_positive_int
+from .._utils import is_non_empty_str, is_positive_int
 from ..config import ModelSettings
 from ..domain import Budget
 from ..providers import validate_openai_client
@@ -34,14 +34,24 @@ def infer_provider(model: Model) -> str | None:
     """
     Infer the provider identifier for a PydanticAI ``Model``, unwrapping ``WrapperModel`` layers cycle-safely.
 
-    CONTRACT: recognizes ``OpenAIResponsesModel`` and ``OpenAIChatModel`` (returns ``'openai'``),
-    including instances pointed at a third-party gateway via a custom ``base_url``; all other
-    models return ``None``, which disables HTTP 429 retries unless ``provider`` is set explicitly
-    (see :class:`~det_spine.config.ModelSettings`).
+    CONTRACT: recognizes ``OpenAIResponsesModel`` and ``OpenAIChatModel`` (returns ``'openai'``), including instances
+    pointed at a third-party gateway via a custom ``base_url``; all other models return ``None``, which disables
+    HTTP 429 retries unless ``provider`` is set explicitly (see :class:`~det_spine.config.ModelSettings`).
     """
     for current in iter_model_chain(model):
         if isinstance(current, (OpenAIResponsesModel, OpenAIChatModel)):
             return 'openai'
+
+    return None
+
+
+def resolve_model_name(model: Model) -> str | None:
+    """Extract ``model_name`` from the innermost non-wrapper ``Model`` layer cycle-safely."""
+    for current in iter_model_chain(model):
+        if isinstance(current, WrapperModel):
+            continue
+        raw = getattr(current, 'model_name', None)
+        return raw if is_non_empty_str(raw) else None
 
     return None
 
@@ -67,10 +77,7 @@ def resolve_model_settings(model: Model) -> PydanticModelSettings | None:
     return None
 
 
-def resolve_configured_max_tokens(
-        model: Model,
-        request_settings: PydanticModelSettings | None = None,
-) -> int | None:
+def resolve_configured_max_tokens(model: Model, request_settings: PydanticModelSettings | None = None) -> int | None:
     """Extract positive integer ``max_tokens`` from ``request_settings`` or ``model`` wrapper layers."""
     if isinstance(request_settings, Mapping):
         req_max = request_settings.get('max_tokens')
@@ -129,18 +136,13 @@ def _prepare_openai_provider_and_settings(
     return OpenAIProvider(openai_client=client), raw_settings
 
 
-def create_openai_responses_model(
-        settings: ModelSettings,
-        *,
-        client: AsyncOpenAI,
-) -> OpenAIResponsesModel:
+def create_openai_responses_model(settings: ModelSettings, *, client: AsyncOpenAI) -> OpenAIResponsesModel:
     """
     Build a PydanticAI ``OpenAIResponsesModel`` from ``det_spine`` :class:`ModelSettings`.
 
     CONTRACT: when ``client`` is an ``AsyncOpenAI`` instance, validates it via
-    :func:`~det_spine.providers.validate_openai_client` so per-step deadlines and retry budgets remain
-    controlled by ``det_spine``; enforces ``openai_store=False`` so conversation payloads are not persisted
-    upstream.
+    :func:`~det_spine.providers.validate_openai_client` so per-step deadlines and retry budgets remain controlled by
+    ``det_spine``; enforces ``openai_store=False`` so conversation payloads are not persisted upstream.
 
     Args:
         settings: Per-agent model configuration.
@@ -172,10 +174,10 @@ def create_openai_chat_model(
     Build a PydanticAI ``OpenAIChatModel`` (``/v1/chat/completions``) from ``det_spine`` :class:`ModelSettings`.
 
     CONTRACT: when ``client`` is an ``AsyncOpenAI`` instance, validates it via
-    :func:`~det_spine.providers.validate_openai_client` so per-step deadlines and retry budgets remain
-    controlled by ``det_spine``. Unlike :func:`create_openai_responses_model`, does NOT inject
-    ``openai_store=False`` because Chat Completions storage defaults to disabled on OpenAI and strict third-party
-    OpenAI-compatible gateways (vLLM, Ollama, TGI, Mistral) reject an unknown ``store`` field with HTTP 400.
+    :func:`~det_spine.providers.validate_openai_client` so per-step deadlines and retry budgets remain controlled by
+    ``det_spine``. Unlike :func:`create_openai_responses_model`, does NOT inject ``openai_store=False`` because
+    Chat Completions storage defaults to disabled on OpenAI and strict third-party OpenAI-compatible gateways (vLLM,
+    Ollama, TGI, Mistral) reject an unknown ``store`` field with HTTP 400.
     Pass ``profile=OpenAIModelProfile(openai_chat_supports_max_completion_tokens=False)`` for gateways that require
     legacy ``max_tokens`` instead of ``max_completion_tokens``.
 

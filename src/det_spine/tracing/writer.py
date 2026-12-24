@@ -8,10 +8,18 @@ import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Self, TextIO
 
 from .._utils import validate_positive_finite_number, validate_positive_int
-from .retention import MAX_TRACE_FILES, TRACE_TTL_DAYS, RetentionIndex, validate_retention_limits
+from .._version import TRACE_SCHEMA_VERSION
+from ._tracker import _CloseCmd, _RunMarkerTracker, _TruncateCmd
+from .retention import (
+    MAX_FILE_BYTES,
+    MAX_TRACE_FILES,
+    TRACE_TTL_DAYS,
+    RetentionIndex,
+    validate_retention_limits,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,20 +35,7 @@ class _WriteCmd:
     run_id: str
     line: str
     dropped_before: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class _TruncateCmd:
-    run_id: str
-    line: str
-    dropped_before: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class _CloseCmd:
-    run_id: str
-    dropped_before: int = 0
-    truncation_line: str | None = None
+    flush: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,9 +86,9 @@ class TraceWriter:
           handle owned by this writer (see :class:`RetentionIndex`). Assumes a single ``TraceWriter`` instance owns
           ``runs_dir``; when multiple processes share one directory without external coordination, disable automatic
           retention (``max_files=None, ttl_days=None``) and run :func:`prune_old_runs` out-of-band.
-        - Writes rely on standard ``TextIO`` buffering (no per-line ``flush()``); buffers are flushed on file close,
-          explicit :meth:`flush`, clean :meth:`close`, or best-effort ``atexit`` shutdown. Unflushed tail records
-          may be lost on ``SIGKILL``/OOM.
+        - Writes rely on standard ``TextIO`` buffering by default (with opt-in per-write ``fh.flush()``, used for
+          ``t='start'``); buffers are otherwise flushed on file close, explicit :meth:`flush`, clean :meth:`close`,
+          or best-effort ``atexit`` shutdown. Unflushed tail records may be lost on ``SIGKILL``/OOM.
     """
 
     def __init__(
@@ -103,6 +98,7 @@ class TraceWriter:
             max_queue_size: int = 4096,
             max_files: int | None = MAX_TRACE_FILES,
             ttl_days: float | None = TRACE_TTL_DAYS,
+            max_file_bytes: int = MAX_FILE_BYTES,
     ) -> None:
         """
         Initialize and start the background trace writer thread.
@@ -115,29 +111,27 @@ class TraceWriter:
                 count-based retention. Defaults to ``MAX_TRACE_FILES``.
             ttl_days: Retention window in days for closed trace files, or ``None`` to disable
                 age-based retention. Defaults to ``TRACE_TTL_DAYS``.
+            max_file_bytes: Default per-run payload byte limit inherited by :class:`Trace` instances
+                created with this writer unless overridden explicitly. Defaults to ``MAX_FILE_BYTES``.
 
         Raises:
-            ValueError: If ``max_queue_size`` is not a positive ``int``, ``max_files`` is not a non-negative
-                ``int``, or ``ttl_days`` is not a non-negative finite number.
+            ValueError: If ``max_queue_size`` or ``max_file_bytes`` is not a positive ``int``,
+                ``max_files`` is not a non-negative ``int``, or ``ttl_days`` is not a non-negative
+                finite number.
         """
         validate_positive_int(max_queue_size, label='max_queue_size')
+        validate_positive_int(max_file_bytes, label='max_file_bytes')
         validate_retention_limits(max_files=max_files, ttl_days=ttl_days)
 
         self._runs_dir = runs_dir
         self._max_queue_size = max_queue_size
         self._max_files = max_files
         self._ttl_days = ttl_days
+        self._max_file_bytes = max_file_bytes
         self._queue: deque[_Cmd] = deque()
         self._data_count = 0
         self._close_count = 0
-        self._active_runs: set[str] = set()
-        # Includes both queued _OpenCmd/_WriteCmd items and the command currently executing I/O in _worker
-        self._inflight_counts: dict[str, int] = {}
-        self._dropped_counts: dict[str, int] = {}
-        self._truncated_runs: set[str] = set()
-        self._truncated_markers: dict[str, str] = {}
-        self._close_requested: dict[str, _CloseCmd] = {}
-        self._ready_closes: dict[str, _CloseCmd] = {}
+        self._tracker = _RunMarkerTracker()
         self._flush_pending = False
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -164,15 +158,26 @@ class TraceWriter:
         return self._runs_dir
 
     @property
+    def max_file_bytes(self) -> int:
+        """Default per-run byte limit inherited by :class:`Trace` instances backed by this writer."""
+        return self._max_file_bytes
+
+    @property
     def closed(self) -> bool:
         """True once :meth:`close` has been initiated or completed (no new traces should be opened)."""
         return self._closing
+
+    @property
+    def _active_runs(self) -> frozenset[str]:
+        """Thread-safe snapshot of active run IDs tracked by ``_tracker``."""
+        with self._lock:
+            return frozenset(self._tracker.active_runs)
 
     def is_alive(self) -> bool:
         """Return True if the background worker thread is still running."""
         return self._thread.is_alive()
 
-    def __enter__(self) -> 'TraceWriter':
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -187,28 +192,30 @@ class TraceWriter:
             if self._closing:
                 return False
 
-            if isinstance(cmd, _WriteCmd) and (
-                    cmd.run_id not in self._active_runs or cmd.run_id in self._truncated_runs
-            ):
+            if isinstance(cmd, _WriteCmd) and not self._tracker.can_accept_write(cmd.run_id):
                 return False
 
             if self._data_count >= self._max_queue_size:
                 if isinstance(cmd, _WriteCmd):
-                    self._dropped_counts[cmd.run_id] = self._dropped_counts.get(cmd.run_id, 0) + 1
+                    self._tracker.record_dropped(cmd.run_id)
                 if not self._queue_full_warned:
                     self._queue_full_warned = True
                     warn_full = True
             else:
                 if isinstance(cmd, _WriteCmd):
-                    dropped = self._dropped_counts.pop(cmd.run_id, 0)
+                    dropped = self._tracker.on_write_enqueued(cmd.run_id)
                     if dropped:
-                        cmd = _WriteCmd(run_id=cmd.run_id, line=cmd.line, dropped_before=dropped)
+                        cmd = _WriteCmd(
+                            run_id=cmd.run_id,
+                            line=cmd.line,
+                            dropped_before=dropped,
+                            flush=cmd.flush,
+                        )
                 else:
-                    self._active_runs.add(cmd.run_id)
+                    self._tracker.on_open_enqueued(cmd.run_id)
 
                 self._queue.append(cmd)
                 self._data_count += 1
-                self._inflight_counts[cmd.run_id] = self._inflight_counts.get(cmd.run_id, 0) + 1
                 self._cond.notify()
                 return True
 
@@ -223,27 +230,24 @@ class TraceWriter:
         """Schedule opening the trace file for ``run_id``; return True if enqueued, False if dropped."""
         return self._enqueue_data(_OpenCmd(run_id=run_id, path=path))
 
-    def _write(self, run_id: str, line: str) -> bool:
+    def _write(self, run_id: str, line: str, *, flush: bool = False) -> bool:
         """Schedule appending one pre-serialized JSONL line for ``run_id``; return True if enqueued."""
-        return self._enqueue_data(_WriteCmd(run_id=run_id, line=line))
+        return self._enqueue_data(_WriteCmd(run_id=run_id, line=line, flush=flush))
 
     def _truncate(self, run_id: str, line: str) -> None:
         """Enqueue the terminal ``truncated_at_bytes`` marker, or latch it per active run if the queue is full."""
         with self._lock:
-            if self._closing or run_id not in self._active_runs or run_id in self._truncated_runs:
+            if self._closing or not self._tracker.can_accept_write(run_id):
                 return
 
-            self._truncated_runs.add(run_id)
             if self._data_count < self._max_queue_size:
-                dropped = self._dropped_counts.pop(run_id, 0)
+                dropped = self._tracker.on_truncate_enqueued(run_id)
                 self._queue.append(_WriteCmd(run_id=run_id, line=line, dropped_before=dropped))
                 self._data_count += 1
-                self._inflight_counts[run_id] = self._inflight_counts.get(run_id, 0) + 1
                 self._cond.notify()
                 return
 
-            self._truncated_markers[run_id] = line
-            if self._inflight_counts.get(run_id, 0) == 0:
+            if self._tracker.latch_truncation(run_id, line):
                 self._cond.notify()
 
     def _close(self, run_id: str) -> None:
@@ -254,16 +258,9 @@ class TraceWriter:
             if self._stop_enqueued or not self._thread.is_alive():
                 return
 
-            if run_id not in self._active_runs:
+            close_cmd = self._tracker.take_on_close(run_id)
+            if close_cmd is None:
                 return
-
-            self._active_runs.discard(run_id)
-            self._truncated_runs.discard(run_id)
-            close_cmd = _CloseCmd(
-                run_id=run_id,
-                dropped_before=self._dropped_counts.pop(run_id, 0),
-                truncation_line=self._truncated_markers.pop(run_id, None),
-            )
 
             if self._close_count < self._max_queue_size:
                 self._queue.append(close_cmd)
@@ -271,10 +268,7 @@ class TraceWriter:
                 self._cond.notify()
                 return
 
-            if self._inflight_counts.get(run_id, 0) > 0:
-                self._close_requested[run_id] = close_cmd
-            else:
-                self._ready_closes[run_id] = close_cmd
+            if self._tracker.defer_close(close_cmd):
                 self._cond.notify()
 
             if not self._close_full_warned:
@@ -388,6 +382,7 @@ class TraceWriter:
     def _format_dropped_marker(run_id: str, dropped_count: int) -> str:
         """Format an in-band JSONL marker recording the count of dropped trace events."""
         marker = {
+            'schema_version': TRACE_SCHEMA_VERSION,
             'run_id': run_id,
             'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             't': 'records_dropped',
@@ -417,6 +412,26 @@ class TraceWriter:
                 pass
             logger.warning(
                 'Trace write failed; diagnostics may be incomplete',
+                exc_info=True,
+                extra={'run_id': run_id, 'error_code': 'trace_write_failed'},
+            )
+            return False
+
+    @staticmethod
+    def _flush_handle(run_id: str, fh: TextIO, state: _WorkerState) -> bool:
+        """Flush an open trace handle; on OSError mark the run failed and close its descriptor."""
+        try:
+            fh.flush()
+            return True
+        except OSError:
+            state.failed_runs.add(run_id)
+            state.handles.pop(run_id, None)
+            try:
+                fh.close()
+            except Exception:  # noqa: BLE001
+                pass
+            logger.warning(
+                'Trace flush failed; diagnostics may be incomplete',
                 exc_info=True,
                 extra={'run_id': run_id, 'error_code': 'trace_write_failed'},
             )
@@ -471,32 +486,15 @@ class TraceWriter:
 
         state.retention.record_close(run_id, state.handles)
 
-    def _find_ready_truncation_run_id(self) -> str | None:
-        """Return the first truncated run with zero in-flight commands (caller holds ``self._lock``)."""
-        for run_id in self._truncated_markers:
-            if self._inflight_counts.get(run_id, 0) == 0:
-                return run_id
-        return None
-
     def _next_cmd(self) -> _Cmd:
         """Wait for and pop the next worker command, prioritizing ready deferred closes and truncations."""
         with self._lock:
             while True:
-                # _ready_closes contains only inactive runs with zero queued/in-flight commands,
-                # so closing them first never violates per-run FIFO and drains before _FlushCmd/_StopCmd
-                if self._ready_closes:
-                    ready_run_id = next(iter(self._ready_closes))
-                    return self._ready_closes.pop(ready_run_id)
-
-                ready_trunc_run_id = self._find_ready_truncation_run_id()
-                if ready_trunc_run_id is not None:
-                    trunc_line = self._truncated_markers.pop(ready_trunc_run_id)
-                    dropped_before = self._dropped_counts.pop(ready_trunc_run_id, 0)
-                    return _TruncateCmd(
-                        run_id=ready_trunc_run_id,
-                        line=trunc_line,
-                        dropped_before=dropped_before,
-                    )
+                # ready_closes and ready_truncations contain only runs with zero queued/in-flight commands,
+                # so draining them ahead of _queue preserves per-run FIFO and drains before _FlushCmd/_StopCmd
+                ready_cmd = self._tracker.pop_ready_cmd()
+                if ready_cmd is not None:
+                    return ready_cmd
 
                 if self._queue:
                     cmd = self._queue.popleft()
@@ -537,7 +535,7 @@ class TraceWriter:
         state.retention.record_open(cmd.run_id, cmd.path, state.handles)
 
     def _handle_write(self, cmd: _WriteCmd, state: _WorkerState) -> None:
-        """Write any preceding ``records_dropped`` marker followed by ``cmd.line``."""
+        """Write any preceding ``records_dropped`` marker followed by ``cmd.line``, flushing when requested."""
         ok = True
         if cmd.dropped_before > 0:
             ok = self._write_line(
@@ -545,16 +543,19 @@ class TraceWriter:
                 self._format_dropped_marker(cmd.run_id, cmd.dropped_before),
                 state,
             )
-        if ok:
-            self._write_line(cmd.run_id, cmd.line, state)
+        if ok and self._write_line(cmd.run_id, cmd.line, state) and cmd.flush:
+            fh = state.handles.get(cmd.run_id)
+            if fh is not None:
+                self._flush_handle(cmd.run_id, fh, state)
 
     def _dispatch_data_cmd(self, cmd: _OpenCmd | _WriteCmd, state: _WorkerState) -> None:
         """
         Execute an open or write command and flush any deferred close or truncation once in-flight reaches zero.
 
-        CONTRACT: ``_inflight_counts`` covers both queued ``_OpenCmd``/``_WriteCmd`` items and the command currently
-        executing I/O in ``_worker``, and is decremented under ``_lock`` only after I/O finishes so a deferred close
-        (``_close_requested``) or latched truncation (``_truncated_markers``) never races ahead of an active write.
+        CONTRACT: ``_tracker.inflight_counts`` covers both queued ``_OpenCmd``/``_WriteCmd`` items and the command
+        currently executing I/O in ``_worker``, and is decremented under ``_lock`` only after I/O finishes so a
+        deferred close (``close_requested``) or latched truncation (``pending_truncations``) never races ahead of
+        an active write.
         """
         deferred_close: _CloseCmd | None = None
         deferred_trunc_drops = 0
@@ -567,16 +568,9 @@ class TraceWriter:
                 self._handle_write(cmd, state)
         finally:
             with self._lock:
-                remaining_inflight = self._inflight_counts.get(cmd.run_id, 1) - 1
-                if remaining_inflight <= 0:
-                    self._inflight_counts.pop(cmd.run_id, None)
-                    deferred_close = self._close_requested.pop(cmd.run_id, None)
-                    if deferred_close is None:
-                        deferred_trunc_line = self._truncated_markers.pop(cmd.run_id, None)
-                        if deferred_trunc_line is not None:
-                            deferred_trunc_drops = self._dropped_counts.pop(cmd.run_id, 0)
-                else:
-                    self._inflight_counts[cmd.run_id] = remaining_inflight
+                deferred_close, deferred_trunc_drops, deferred_trunc_line = (
+                    self._tracker.on_data_finished(cmd.run_id)
+                )
 
         if deferred_close is not None:
             self._close_run(
@@ -597,35 +591,13 @@ class TraceWriter:
         """Emit pending markers for idle open runs, flush all open handles, and release waiting callers."""
         try:
             with self._lock:
-                flush_pending = [
-                    (
-                        run_id,
-                        self._dropped_counts.pop(run_id, 0),
-                        self._truncated_markers.pop(run_id, None),
-                    )
-                    for run_id in list(state.handles)
-                    if self._inflight_counts.get(run_id, 0) == 0
-                       and (run_id in self._dropped_counts or run_id in self._truncated_markers)
-                ]
+                flush_pending = self._tracker.take_idle_flush_markers(list(state.handles))
 
             for run_id, dropped_count, trunc_line in flush_pending:
                 self._emit_deferred_markers(run_id, dropped_count, trunc_line, state)
 
             for run_id, fh in list(state.handles.items()):
-                try:
-                    fh.flush()
-                except OSError:
-                    state.failed_runs.add(run_id)
-                    state.handles.pop(run_id, None)
-                    try:
-                        fh.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    logger.warning(
-                        'Trace flush failed; diagnostics may be incomplete',
-                        exc_info=True,
-                        extra={'run_id': run_id, 'error_code': 'trace_write_failed'},
-                    )
+                self._flush_handle(run_id, fh, state)
         finally:
             with self._lock:
                 self._flush_pending = False
@@ -635,17 +607,7 @@ class TraceWriter:
     def _drain_on_shutdown(self, state: _WorkerState) -> None:
         """Flush deferred markers, close remaining file handles, and reset shared state on worker exit."""
         with self._lock:
-            pending_drops = dict(self._dropped_counts)
-            pending_truncations = dict(self._truncated_markers)
-            for close_map in (self._close_requested, self._ready_closes):
-                for run_id, close_cmd in close_map.items():
-                    pending_drops[run_id] = pending_drops.get(run_id, 0) + close_cmd.dropped_before
-                    if close_cmd.truncation_line is not None:
-                        pending_truncations[run_id] = close_cmd.truncation_line
-            self._dropped_counts.clear()
-            self._truncated_markers.clear()
-            self._close_requested.clear()
-            self._ready_closes.clear()
+            pending_drops, pending_truncations = self._tracker.drain_all()
 
         for run_id in list(state.handles):
             try:
@@ -663,9 +625,7 @@ class TraceWriter:
         state.handles.clear()
         state.failed_runs.clear()
         with self._lock:
-            self._active_runs.clear()
-            self._truncated_runs.clear()
-            self._inflight_counts.clear()
+            self._tracker.clear()
             self._flush_pending = False
             self._flush_cond.notify_all()
 
@@ -676,10 +636,10 @@ class TraceWriter:
         CONTRACT: state checks and command enqueueing synchronize under ``_lock`` (never held across disk I/O or
         thread join) so no command can be enqueued after ``_StopCmd`` and every command category stays bounded:
         ``_OpenCmd`` + ``_WriteCmd`` <= ``max_queue_size``, ``_CloseCmd`` <= ``max_queue_size`` (overflowing closes
-        defer into ``_close_requested`` / ``_ready_closes``), ``_FlushCmd`` <= 1, and ``_StopCmd`` <= 1. Latched
-        ``_truncated_markers`` drain eagerly as ``_TruncateCmd`` (with preceding ``_dropped_counts``) once a run's
-        ``_inflight_counts`` reaches 0, while ``_truncated_runs`` remains latched until ``_close`` so subsequent
-        direct ``_write`` / ``_truncate`` calls stay rejected.
+        defer into ``_tracker.close_requested`` / ``_tracker.ready_closes``), ``_FlushCmd`` <= 1, and ``_StopCmd``
+        <= 1. Latched truncation markers in ``_tracker.ready_truncations`` drain eagerly in O(1) as ``_TruncateCmd``
+        (with preceding ``dropped_counts``) once a run's ``inflight_counts`` is 0, while ``truncated_runs`` remains
+        latched until ``_close`` so subsequent direct ``_write`` / ``_truncate`` calls stay rejected.
         """
         state = _WorkerState(
             retention=RetentionIndex(

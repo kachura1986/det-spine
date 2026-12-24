@@ -16,6 +16,7 @@ from _testing import (
 )
 
 from det_spine import (
+    TRACE_SCHEMA_VERSION,
     UNSET,
     AgentResult,
     Finalization,
@@ -68,9 +69,16 @@ async def test_service_forwards_configuration_to_task_and_trace(tmp_path):
 
         await service.run([user_msg()])
 
+    trace = runner.calls[0]["trace"]
     assert runner.calls[0]["task"].system_prompt == "Custom system instructions."
     assert runner.calls[0]["task"].budget_limits == budget_limits
-    assert runner.calls[0]["trace"].path.parent == runs_dir
+    assert trace.path.parent == runs_dir
+    records = read_jsonl(trace.path)
+    assert len(records) == 1
+    assert records[0]["schema_version"] == TRACE_SCHEMA_VERSION
+    assert records[0]["t"] == "start"
+    assert records[0]["model"] is None
+    assert records[0]["budget_limits"] == budget_limits.model_dump()
 
 
 # ---------------------------------------------------------------------------
@@ -331,6 +339,31 @@ def test_invalid_postcondition_name_in_init_fails_fast(service_kwargs):
         )
 
 
+def test_system_prompt_and_agent_name_validation_in_init_fails_fast(service_kwargs):
+    """AgentService.__init__ allows empty system_prompt, rejects non-str system_prompt with TypeError, and rejects invalid agent_name with ValueError."""
+    for valid_prompt in ("", "   "):
+        svc = AgentService(
+            **{**service_kwargs, "system_prompt": valid_prompt},
+            semaphore=asyncio.Semaphore(1),
+        )
+        assert svc._system_prompt == valid_prompt
+
+    for bad_prompt in (None, 123, ["sys"], b"sys"):
+        with pytest.raises(TypeError, match="system_prompt must be a str"):
+            AgentService(
+                **{**service_kwargs, "system_prompt": bad_prompt},
+                semaphore=asyncio.Semaphore(1),
+            )
+
+    for bad_agent_name in ("", "   ", "\n\t ", 123, ["agent"]):
+        with pytest.raises(ValueError, match="agent_name"):
+            AgentService(
+                **service_kwargs,
+                semaphore=asyncio.Semaphore(1),
+                agent_name=bad_agent_name,  # type: ignore[arg-type]
+            )
+
+
 def test_queue_timeout_seconds_validation_in_init_fails_fast(service_kwargs):
     """AgentService.__init__ accepts None or positive finite queue_timeout_seconds and rejects invalid values."""
     for valid_timeout in (None, 1, 0.25):
@@ -410,8 +443,9 @@ async def test_unhandled_runner_exception_records_unexpected_error_and_closes_tr
     assert secret_msg not in raw
 
     records = read_jsonl(trace.path)
-    assert len(records) == 1
-    rec = records[0]
+    assert [r["t"] for r in records] == ["start", "unexpected_error"]
+    assert all(r["schema_version"] == TRACE_SCHEMA_VERSION for r in records)
+    rec = records[1]
     assert rec["t"] == "unexpected_error"
     assert rec["agent"] == "crash_agent"
     assert rec["kind"] == "RuntimeError"

@@ -1,4 +1,5 @@
 """Unit tests for exception group priority, tariff/timeout validation, and UsageLimits in det_spine.runtime.runner."""
+import asyncio
 import math
 from types import SimpleNamespace
 from typing import Any
@@ -7,13 +8,16 @@ import pytest
 from _testing import make_budget_limits, make_task, make_text_model
 from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.exceptions import AgentRunError, ModelHTTPError
+from pydantic_ai.models.wrapper import WrapperModel
 
 from det_spine import (
     AgentPolicy,
+    Budget,
     RetrySettings,
     TariffRates,
     TerminationReason,
     Trace,
+    TraceWriter,
 )
 from det_spine.runtime._internal import (
     _TERMINATION_REASON_PRIORITY,
@@ -248,8 +252,36 @@ def test_runner_and_deps_accept_valid_tariff_configurations(tariff: TariffRates 
     assert getattr(agent, '_det_spine_configured', False) is True
 
 
+def test_pydantic_runner_model_name_handles_none_str_wrappers_and_cycles() -> None:
+    """PydanticAgentRunner.model_name handles None, str, wrapped Model chains, and cyclic WrapperModel cleanly."""
+    agent: Agent[Any, str] = Agent(model=None, output_type=str)
+    runner = PydanticAgentRunner(agent, policy=AgentPolicy(empty_limit=2, repeat_limit=2))
+    assert runner.model_name is None
+
+    agent.model = 'openai:gpt-4o-mini'
+    assert runner.model_name == 'openai:gpt-4o-mini'
+
+    agent.model = '   '
+    assert runner.model_name is None
+
+    base = make_text_model('ok', model_name='wrapped-target', repeat_last=True)
+    agent.model = WrapperModel(WrapperModel(base))
+    assert runner.model_name == 'wrapped-target'
+
+    self_cycle = WrapperModel(base)
+    self_cycle.wrapped = self_cycle
+    agent.model = self_cycle
+    assert runner.model_name is None
+
+    wrapper_a = WrapperModel(base)
+    wrapper_b = WrapperModel(wrapper_a)
+    wrapper_a.wrapped = wrapper_b
+    agent.model = wrapper_a
+    assert runner.model_name is None
+
+
 # ---------------------------------------------------------------------------
-# PydanticAgentRunner.run: end-to-end BaseExceptionGroup priority & UsageLimits
+# PydanticAgentRunner.run: end-to-end BaseExceptionGroup priority, timeout & UsageLimits
 # ---------------------------------------------------------------------------
 
 async def test_pydantic_runner_unwraps_higher_priority_abort_from_exception_group(
@@ -278,6 +310,51 @@ async def test_pydantic_runner_unwraps_higher_priority_abort_from_exception_grou
 
     assert result.reason is TerminationReason.BUDGET_COST
     assert result.answer is None
+
+
+async def test_pydantic_runner_uses_run_timeout_expired_to_distinguish_budget_time_and_llm_timeout(
+        monkeypatch: pytest.MonkeyPatch,
+        trace_writer: TraceWriter,
+) -> None:
+    """run_timeout.expired() maps outer run timeout to BUDGET_TIME even if remaining_seconds() > 0, and inner TimeoutError to LLM_TIMEOUT."""
+    # (A) Outer run_timeout expires while Budget.remaining_seconds() still reports > 0 -> BUDGET_TIME
+    agent_budget: Agent[Any, str] = Agent(make_text_model('unused', repeat_last=True), output_type=str)
+    runner_budget = PydanticAgentRunner(agent_budget, policy=AgentPolicy(empty_limit=2, repeat_limit=2))
+
+    async def _hang_past_run_timeout(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        await asyncio.sleep(1.0)
+
+    monkeypatch.setattr(agent_budget, 'run', _hang_past_run_timeout)
+    monkeypatch.setattr(Budget, 'remaining_seconds', lambda self: 10.0)
+
+    with Trace(trace_writer) as trace_budget:
+        res_budget = await runner_budget.run(
+            make_task(budget_limits=make_budget_limits(max_steps=3, max_seconds=0.02, max_tokens=5000)),
+            trace=trace_budget,
+        )
+
+    assert res_budget.reason is TerminationReason.BUDGET_TIME
+    assert any(r.get('kind') == 'budget_time' for r in trace_budget.records())
+
+    # (B) Inner TimeoutError raised while run_timeout has NOT expired and remaining_seconds() > 0 -> LLM_TIMEOUT
+    agent_llm: Agent[Any, str] = Agent(make_text_model('unused', repeat_last=True), output_type=str)
+    runner_llm = PydanticAgentRunner(agent_llm, policy=AgentPolicy(empty_limit=2, repeat_limit=2))
+
+    async def _raise_inner_timeout(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise TimeoutError('inner request timeout')
+
+    monkeypatch.setattr(agent_llm, 'run', _raise_inner_timeout)
+
+    with Trace(trace_writer) as trace_llm:
+        res_llm = await runner_llm.run(
+            make_task(budget_limits=make_budget_limits(max_steps=3, max_seconds=30.0, max_tokens=5000)),
+            trace=trace_llm,
+        )
+
+    assert res_llm.reason is TerminationReason.LLM_TIMEOUT
+    assert any(r.get('kind') == 'llm_timeout' for r in trace_llm.records())
 
 
 @pytest.mark.parametrize('max_steps', [1, 4])

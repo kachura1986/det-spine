@@ -1,18 +1,28 @@
-"""File lifecycle, size-cap, exit handling, serialization, and no-op Trace(None) tests for Trace."""
+"""File lifecycle, start-header flush, size-cap, exit handling, serialization, and no-op Trace(None) tests for Trace."""
+import asyncio
 import gc
+import json
+import logging
 import re
+import threading
 import warnings
 from pathlib import Path
+from typing import Any
 
 import pytest
-from _testing import assert_no_resource_warnings
-from tracing.conftest import emit_all_trace_events
+from _testing import FakeRunner, assert_no_resource_warnings, make_budget_limits, user_msg
+from tracing.conftest import _patch_jsonl_open, _wait_until, emit_all_trace_events
 
-from det_spine import Trace
+import det_spine
+import det_spine.tracing as tracing_mod
+import det_spine.tracing.recorder as recorder_mod
+import det_spine.tracing.retention as retention_mod
+from det_spine import TRACE_SCHEMA_VERSION, AgentService, Trace, TraceWriter
 from det_spine._utils import stable_hash
+from det_spine.tracing import MAX_FILE_BYTES
 
 # ---------------------------------------------------------------------------
-# Lifecycle: close / context manager
+# Lifecycle: close / context manager / t='start'
 # ---------------------------------------------------------------------------
 
 def test_close_is_idempotent(trace_writer):
@@ -50,13 +60,106 @@ def test_close_detaches_finalizer_and_swallows_writer_close_error(trace_writer, 
 
 
 def test_context_manager_closes_on_normal_exit(trace_writer):
-    """__exit__ closes the trace on a clean exit; records() returns [] on an empty file both before and after close."""
+    """Entering ``with Trace(...)`` emits a single ``t='start'`` record, whereas an unentered Trace stays empty."""
+    unentered = Trace(trace_writer)
+    try:
+        assert unentered.records() == []
+    finally:
+        unentered.close()
+    assert unentered.records() == []
+
     with Trace(trace_writer) as t:
         assert t.closed is False
-        assert t.records() == []
+        assert [r['t'] for r in t.records()] == ['start']
 
     assert t.closed is True
-    assert t.records() == []
+    records = t.records()
+    assert [r['t'] for r in records] == ['start']
+    assert records[0]['schema_version'] == TRACE_SCHEMA_VERSION
+    assert records[0]['det_spine_version'] == det_spine.__version__
+    assert records[0]['model'] is None
+    assert records[0]['budget_limits'] is None
+
+
+def test_trace_enter_flushes_start_record_to_disk_immediately_and_only_once(tmp_path, monkeypatch):
+    """Entering ``with Trace(...)`` writes and flushes ``t='start'`` with metadata to disk before writer.flush()/close()."""
+    flushed = threading.Event()
+
+    class _FlushTrackingHandle:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def write(self, data: str) -> int:
+            return self._inner.write(data)
+
+        def flush(self) -> None:
+            self._inner.flush()
+            flushed.set()
+
+        def close(self) -> None:
+            self._inner.close()
+
+    _patch_jsonl_open(monkeypatch, tmp_path, lambda fh, _p: _FlushTrackingHandle(fh))
+
+    limits = make_budget_limits(max_steps=4, max_seconds=25.0, max_tokens=5_000, max_cost=0.25)
+    with TraceWriter(tmp_path) as writer:
+        with Trace(writer, agent_name='ops_agent', model='gpt-4o-mini', budget_limits=limits) as t:
+            assert t.path is not None
+            _wait_until(flushed.is_set, message="Timed out waiting for t='start' fh.flush()")
+
+            # Read directly from disk without calling writer.flush() or t.close()
+            raw_lines = [line for line in t.path.read_text(encoding='utf-8').splitlines() if line.strip()]
+            assert len(raw_lines) == 1
+            start_rec = json.loads(raw_lines[0])
+            assert start_rec['schema_version'] == TRACE_SCHEMA_VERSION
+            assert start_rec['run_id'] == t.run_id
+            assert start_rec['agent'] == 'ops_agent'
+            assert start_rec['t'] == 'start'
+            assert start_rec['det_spine_version'] == det_spine.__version__
+            assert start_rec['model'] == 'gpt-4o-mini'
+            assert start_rec['budget_limits'] == limits.model_dump()
+
+            # Repeated __enter__ on the same Trace does not emit a duplicate start record
+            t.__enter__()
+
+        assert [r['t'] for r in t.records()] == ['start']
+
+
+def test_trace_enter_start_flush_oserror_is_fail_open(tmp_path, monkeypatch, caplog):
+    """An OSError during the worker-side fh.flush() on ``t='start'`` logs a warning and keeps the writer healthy."""
+    fail_flush = True
+
+    class _FailingFlushHandle:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def write(self, data: str) -> int:
+            return self._inner.write(data)
+
+        def flush(self) -> None:
+            if fail_flush:
+                raise OSError('simulated flush failure on start')
+            self._inner.flush()
+
+        def close(self) -> None:
+            self._inner.close()
+
+    _patch_jsonl_open(monkeypatch, tmp_path, lambda fh, _p: _FailingFlushHandle(fh))
+
+    with TraceWriter(tmp_path) as writer:
+        with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
+            with Trace(writer, agent_name='flaky_start') as failed:
+                failed._write({'t': 'after_failed_flush'})
+            assert writer.flush()
+
+        warnings_logged = [r for r in caplog.records if getattr(r, 'error_code', None) == 'trace_write_failed']
+        assert len(warnings_logged) == 1
+        assert writer.is_alive() is True
+
+        fail_flush = False
+        with Trace(writer, agent_name='healthy') as healthy:
+            healthy._write({'t': 'ok'})
+        assert [r['t'] for r in healthy.records()] == ['start', 'ok']
 
 
 # ---------------------------------------------------------------------------
@@ -86,19 +189,165 @@ def test_all_records_share_one_run_id(trace_writer):
 
 
 # ---------------------------------------------------------------------------
-# Size cap (max_file_bytes)
+# Size cap (max_file_bytes), writer inheritance & constructor validation
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize('bad_limit', [0, -1])
-def test_trace_rejects_non_positive_max_file_bytes(trace_writer, bad_limit):
-    """Trace fails fast on non-positive max_file_bytes."""
-    with pytest.raises(ValueError, match='max_file_bytes'):
-        Trace(trace_writer, max_file_bytes=bad_limit)
+def test_max_file_bytes_reexports_match_retention_constant():
+    """MAX_FILE_BYTES lives in retention.py and stays re-exported from recorder.py and det_spine.tracing."""
+    assert retention_mod.MAX_FILE_BYTES == 10 * 1024 * 1024
+    assert recorder_mod.MAX_FILE_BYTES == retention_mod.MAX_FILE_BYTES
+    assert tracing_mod.MAX_FILE_BYTES == retention_mod.MAX_FILE_BYTES
+    assert recorder_mod.TRACE_SCHEMA_VERSION == 1
+    assert tracing_mod.TRACE_SCHEMA_VERSION == 1
+    assert det_spine.TRACE_SCHEMA_VERSION == 1
+
+
+@pytest.mark.parametrize('use_disk', [True, False], ids=['disk', 'noop'])
+@pytest.mark.parametrize(
+    'bad_agent_name',
+    ['', '   ', '\n\t ', 123, ['agent']],
+    ids=['empty', 'spaces', 'whitespace', 'int', 'list'],
+)
+def test_trace_rejects_invalid_agent_name_without_creating_files_or_warnings(
+        trace_writer,
+        use_disk: bool,
+        bad_agent_name: Any,
+):
+    """Trace.__init__ rejects invalid agent_name fail-fast for active and no-op writers without leaking files or ResourceWarning."""
+    writer = trace_writer if use_disk else None
+
+    with assert_no_resource_warnings():
+        with pytest.raises(ValueError, match='agent_name'):
+            Trace(writer, agent_name=bad_agent_name)
+
+    if use_disk:
+        assert trace_writer.flush()
+        assert list(trace_writer.runs_dir.glob('*.jsonl')) == []
+
+
+@pytest.mark.parametrize('use_disk', [True, False], ids=['disk', 'noop'])
+@pytest.mark.parametrize(
+    ('kwargs', 'expected_exc', 'expected_match'),
+    [
+        ({'model': ''}, ValueError, 'model'),
+        ({'model': '   '}, ValueError, 'model'),
+        ({'model': 123}, ValueError, 'model'),
+        ({'budget_limits': {'max_steps': 1}}, TypeError, 'budget_limits'),
+        ({'budget_limits': 'invalid'}, TypeError, 'budget_limits'),
+    ],
+    ids=['model_empty', 'model_blank', 'model_int', 'budget_limits_dict', 'budget_limits_str'],
+)
+def test_trace_rejects_invalid_model_and_budget_limits_without_creating_files_or_warnings(
+        trace_writer,
+        use_disk: bool,
+        kwargs: dict[str, Any],
+        expected_exc: type[Exception],
+        expected_match: str,
+):
+    """Trace.__init__ rejects invalid model or budget_limits fail-fast for active and no-op writers without leaking files or ResourceWarning."""
+    writer = trace_writer if use_disk else None
+
+    with assert_no_resource_warnings():
+        with pytest.raises(expected_exc, match=expected_match):
+            Trace(writer, **kwargs)
+
+    if use_disk:
+        assert trace_writer.flush()
+        assert list(trace_writer.runs_dir.glob('*.jsonl')) == []
+
+
+@pytest.mark.parametrize('use_disk', [True, False], ids=['disk', 'noop'])
+@pytest.mark.parametrize(
+    'bad_limit',
+    [0, -1, None, True, False, 1.5, '512'],
+    ids=['zero', 'neg', 'none', 'bool_true', 'bool_false', 'float', 'str'],
+)
+def test_trace_rejects_invalid_max_file_bytes_without_creating_files_or_warnings(
+        trace_writer,
+        use_disk: bool,
+        bad_limit: Any,
+):
+    """Trace fails fast on explicit invalid max_file_bytes (including None) without creating files or ResourceWarning."""
+    writer = trace_writer if use_disk else None
+
+    with assert_no_resource_warnings():
+        with pytest.raises(ValueError, match='max_file_bytes'):
+            Trace(writer, max_file_bytes=bad_limit)
+
+    if use_disk:
+        assert trace_writer.flush()
+        assert list(trace_writer.runs_dir.glob('*.jsonl')) == []
+
+
+def test_trace_inherits_writer_max_file_bytes_and_allows_explicit_override(tmp_path):
+    """Trace(writer) inherits writer.max_file_bytes, Trace(None) uses MAX_FILE_BYTES, and explicit max_file_bytes overrides both ways."""
+    assert Trace(None)._max_file_bytes == MAX_FILE_BYTES
+
+    with TraceWriter(tmp_path, max_file_bytes=500) as writer:
+        # Inherited limit caps writes at writer.max_file_bytes (500)
+        with Trace(writer, agent_name='inherited_agent') as t_inherited:
+            assert t_inherited._max_file_bytes == 500
+            for i in range(10):
+                t_inherited._write({'t': 'step', 'n': i, 'data': 'x' * 100})
+
+        # Explicit tighter override (250 < 500)
+        with Trace(writer, max_file_bytes=250) as t_tighter:
+            assert t_tighter._max_file_bytes == 250
+            for i in range(5):
+                t_tighter._write({'t': 'step', 'n': i, 'data': 'x' * 100})
+
+        # Explicit looser override (2048 > 500) writes past writer's 500-byte default without truncating
+        with Trace(writer, max_file_bytes=2048) as t_looser:
+            assert t_looser._max_file_bytes == 2048
+            for i in range(5):
+                t_looser._write({'t': 'step', 'n': i, 'data': 'x' * 100})
+
+        assert writer.flush()
+        inherited_recs = t_inherited.records()
+        tighter_recs = t_tighter.records()
+        looser_recs = t_looser.records()
+
+    assert [r['limit_bytes'] for r in inherited_recs if r['t'] == 'truncated_at_bytes'] == [500]
+    assert [r['limit_bytes'] for r in tighter_recs if r['t'] == 'truncated_at_bytes'] == [250]
+    assert [r['t'] for r in looser_recs] == ['start', *(['step'] * 5)]
+
+
+async def test_trace_inherits_max_file_bytes_via_agent_service(tmp_path):
+    """AgentService creates Trace(writer, agent_name=...) which inherits writer.max_file_bytes automatically."""
+    observed_limits: list[int] = []
+
+    async def _write_records(*, task, trace: Trace) -> None:
+        del task
+        observed_limits.append(trace._max_file_bytes)
+        for i in range(10):
+            trace._write({'t': 'step', 'n': i, 'data': 'x' * 100})
+
+    runner = FakeRunner(_write_records)
+    with assert_no_resource_warnings():
+        with TraceWriter(tmp_path, max_file_bytes=450) as writer:
+            service = AgentService(
+                runner=runner,
+                system_prompt='sys',
+                trace_writer=writer,
+                budget_limits=make_budget_limits(max_steps=1, max_seconds=10, max_tokens=1000, max_cost=0),
+                semaphore=asyncio.Semaphore(1),
+                agent_name='capped_agent',
+            )
+            await service.run([user_msg('hi')])
+            assert writer.flush()
+            records = runner.calls[0]['trace'].records()
+
+    assert observed_limits == [450]
+    markers = [r for r in records if r['t'] == 'truncated_at_bytes']
+    assert len(markers) == 1
+    assert markers[0]['schema_version'] == TRACE_SCHEMA_VERSION
+    assert markers[0]['limit_bytes'] == 450
+    assert 'agent' not in markers[0]
 
 
 def test_size_cap_emits_single_marker(trace_writer):
     """Overflow writes a single truncated_at_bytes marker (without 'agent') while preserving prior records and dropping later writes."""
-    t = Trace(trace_writer, agent_name='classifier_agent', max_file_bytes=500)
+    t = Trace(trace_writer, agent_name='classifier_agent', max_file_bytes=550)
     try:
         for i in range(20):
             t._write({'t': 'step', 'n': i, 'data': 'x' * 100})
@@ -108,10 +357,11 @@ def test_size_cap_emits_single_marker(trace_writer):
         records = t.records()
         markers = [r for r in records if r['t'] == 'truncated_at_bytes']
         assert len(markers) == 1
-        assert markers[0]['limit_bytes'] == 500
+        assert markers[0]['schema_version'] == TRACE_SCHEMA_VERSION
+        assert markers[0]['limit_bytes'] == 550
         assert 'agent' not in markers[0]
         assert records[-1] == markers[0]
-        assert size_at_cap >= 500
+        assert size_at_cap >= 550
 
         step_records = [r for r in records if r['t'] == 'step']
         assert len(step_records) == 2  # exactly two fit before the cap
@@ -128,10 +378,13 @@ def test_size_cap_emits_single_marker(trace_writer):
 
 def test_write_exactly_at_max_bytes_is_allowed(trace_writer):
     """A write landing exactly on max_file_bytes passes (strict ``>`` boundary, no truncation marker)."""
-    with Trace(trace_writer) as probe:
+    probe = Trace(trace_writer)
+    try:
         probe._write({'t': 'probe'})
         assert trace_writer.flush()
         one_record_size = probe.path.stat().st_size
+    finally:
+        probe.close()
 
     t = Trace(trace_writer, max_file_bytes=one_record_size * 2)
     try:
@@ -195,6 +448,7 @@ def test_exit_with_exception_writes_hashed_unexpected_error_without_raw_text(
     records = t.records()
     unexpected = [r for r in records if r['t'] == 'unexpected_error']
     assert len(unexpected) == 1
+    assert unexpected[0]['schema_version'] == TRACE_SCHEMA_VERSION
     assert unexpected[0]['kind'] == exc_cls.__name__
     assert 'message' not in unexpected[0]
     assert unexpected[0]['message_hash'] == stable_hash(raw_msg)
@@ -227,13 +481,13 @@ def test_exit_swallows_write_failure_and_closes_trace(trace_writer, monkeypatch)
 
     t = Trace(trace_writer)
 
-    def failing_write(_rec):
+    def failing_write(_rec, *, flush=False):
+        del flush
         raise OSError('disk full')
-
-    monkeypatch.setattr(t, '_write', failing_write)
 
     with pytest.raises(CustomError, match='original'):
         with t:
+            monkeypatch.setattr(t, '_write', failing_write)
             raise CustomError('original')
 
     assert t.closed is True
@@ -245,9 +499,9 @@ def test_exit_skips_write_when_already_closed(trace_writer, monkeypatch):
     write_calls = []
     real_write = t._write
 
-    def spy(rec):
+    def spy(rec, *, flush=False):
         write_calls.append(rec)
-        return real_write(rec)
+        return real_write(rec, flush=flush)
 
     monkeypatch.setattr(t, '_write', spy)
 

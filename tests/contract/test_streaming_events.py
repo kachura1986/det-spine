@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 from collections import Counter
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -34,6 +35,7 @@ from pydantic_ai.usage import RequestUsage
 
 from det_spine import (
     AgentEvent,
+    AgentService,
     BudgetLimits,
     Finalization,
     FinalizingEvent,
@@ -48,10 +50,12 @@ from det_spine import (
     TerminationReason,
     Tool,
     ToolFinishedEvent,
+    ToolRegistry,
     ToolStartedEvent,
     Trace,
     TraceWriter,
     build_agent_services,
+    build_pydantic_runner,
     get_current_run_id,
 )
 
@@ -661,6 +665,190 @@ async def test_direct_pydantic_runner_run_streaming_validation_failure_and_cance
     assert fail_sink.events[-1].result is None
     assert fail_sink.events[-1].error_code == 'RuntimeError'
     assert 'SECRET-INTERNAL-CRASH' not in repr(fail_sink.events)
+
+
+# ---------------------------------------------------------------------------
+# Hanging EventSink protection under sink_timeout_seconds (boundary & in-loop events)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    'hang_on_kind',
+    ['run_started', 'step_started', 'tool_started', 'finalizing', 'finished'],
+)
+async def test_streaming_hanging_event_sink_on_boundary_and_in_loop_events_is_fail_open(
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        hang_on_kind: str,
+) -> None:
+    """Hanging custom EventSink on boundary or in-loop events times out fail-open, returning AgentResult and releasing semaphores and Trace."""
+    cfg = make_agent_config(
+        budget={'max_steps': 1, 'max_seconds': 30.0, 'max_tokens': 10_000, 'max_cost': 0.5},
+        policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
+        retry=_FAST_RETRY.model_dump(),
+        tools=['echo'],
+    )
+    tool = echo_tool()
+    registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
+    model = _make_scripted_pydantic_model(
+        cfg.model,
+        [ScriptStep(tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': {'value': 'saved'}}])],
+        finalize_steps=[ScriptStep(text='Synthesized final answer')],
+        spy=EngineSpy(),
+    )
+    runner = build_pydantic_runner(
+        model=model,
+        tools=[tool],
+        registry=registry,
+        policy=cfg.policy,
+        max_steps=cfg.budget.max_steps,
+        tariff=cfg.model.tariff,
+        retry_settings=cfg.retry,
+        sink_timeout_seconds=0.03,
+    )
+
+    delivered_kinds: list[str] = []
+
+    class _SelectiveHangingSink:
+        async def on_event(self, event: AgentEvent) -> None:
+            if event.kind == hang_on_kind:
+                await asyncio.Event().wait()
+            delivered_kinds.append(event.kind)
+
+    global_sem = asyncio.Semaphore(1)
+    agent_sem = asyncio.Semaphore(1)
+
+    with assert_no_resource_warnings():
+        with TraceWriter(tmp_path / f'runs_hang_{hang_on_kind}') as writer:
+            service = AgentService(
+                runner=runner,
+                system_prompt=cfg.system_prompt,
+                trace_writer=writer,
+                budget_limits=cfg.budget,
+                semaphore=global_sem,
+                agent_semaphore=agent_sem,
+                agent_name='hang_boundary_agent',
+            )
+            with caplog.at_level(logging.WARNING, logger='det_spine.domain.events'):
+                res = await asyncio.wait_for(
+                    service.run([user_msg('go')], event_sink=_SelectiveHangingSink()),
+                    timeout=2.0,
+                )
+
+            assert writer.flush()
+            assert not writer._active_runs
+            assert res.trace_path is not None
+            records = read_jsonl(res.trace_path)
+
+    assert res.reason is TerminationReason.BUDGET_STEPS
+    assert res.finalization is Finalization.LLM
+    assert res.answer == 'Synthesized final answer'
+    assert get_current_run_id() is None
+    await assert_free_slots(agent_sem, 1)
+    await assert_free_slots(global_sem, 1)
+    assert [r['t'] for r in records] == ['start', 'step', 'tool', 'finalize', 'finish']
+
+    expected_remaining = [
+        kind
+        for kind in ('run_started', 'step_started', 'tool_started', 'tool_finished', 'finalizing', 'finished')
+        if kind != hang_on_kind
+    ]
+    assert delivered_kinds == expected_remaining
+
+    sink_errors = [r for r in caplog.records if getattr(r, 'error_code', None) == 'event_sink_error']
+    suppressed = [r for r in caplog.records if getattr(r, 'error_code', None) == 'event_sink_errors_suppressed']
+    assert len(sink_errors) == 1
+    assert sink_errors[0].event_kind == hang_on_kind
+    assert sink_errors[0].exc_info is not None
+    assert sink_errors[0].exc_info[0] is not None
+    assert issubclass(sink_errors[0].exc_info[0], TimeoutError)
+    assert suppressed == []
+
+
+async def test_streaming_permanently_hanging_event_sink_completes_fail_open_with_antispam(
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An EventSink hanging on every event completes fail-open with one traceback, one summary warning, full Trace, and free semaphores."""
+    cfg = make_agent_config(
+        budget={'max_steps': 1, 'max_seconds': 30.0, 'max_tokens': 10_000, 'max_cost': 0.5},
+        policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
+        retry=_FAST_RETRY.model_dump(),
+        tools=['echo'],
+    )
+    tool = echo_tool()
+    registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
+    model = _make_scripted_pydantic_model(
+        cfg.model,
+        [ScriptStep(tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': {'value': 'saved'}}])],
+        finalize_steps=[ScriptStep(text='Synthesized despite hanging sink')],
+        spy=EngineSpy(),
+    )
+    runner = build_pydantic_runner(
+        model=model,
+        tools=[tool],
+        registry=registry,
+        policy=cfg.policy,
+        max_steps=cfg.budget.max_steps,
+        tariff=cfg.model.tariff,
+        retry_settings=cfg.retry,
+        sink_timeout_seconds=0.03,
+    )
+
+    class _AlwaysHangingSink:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def on_event(self, event: AgentEvent) -> None:
+            del event
+            self.calls += 1
+            await asyncio.Event().wait()
+
+    sink = _AlwaysHangingSink()
+    global_sem = asyncio.Semaphore(1)
+    agent_sem = asyncio.Semaphore(1)
+
+    with assert_no_resource_warnings():
+        with TraceWriter(tmp_path / 'runs_hang_all') as writer:
+            service = AgentService(
+                runner=runner,
+                system_prompt=cfg.system_prompt,
+                trace_writer=writer,
+                budget_limits=cfg.budget,
+                semaphore=global_sem,
+                agent_semaphore=agent_sem,
+                agent_name='hang_all_agent',
+            )
+            with caplog.at_level(logging.WARNING, logger='det_spine.domain.events'):
+                res = await asyncio.wait_for(
+                    service.run([user_msg('go')], event_sink=sink),
+                    timeout=3.0,
+                )
+
+            assert writer.flush()
+            assert not writer._active_runs
+            assert res.trace_path is not None
+            records = read_jsonl(res.trace_path)
+
+    assert res.reason is TerminationReason.BUDGET_STEPS
+    assert res.finalization is Finalization.LLM
+    assert res.answer == 'Synthesized despite hanging sink'
+    assert sink.calls == 6  # run_started, step_started, tool_started, tool_finished, finalizing, finished
+    assert get_current_run_id() is None
+    await assert_free_slots(agent_sem, 1)
+    await assert_free_slots(global_sem, 1)
+    assert [r['t'] for r in records] == ['start', 'step', 'tool', 'finalize', 'finish']
+
+    sink_errors = [r for r in caplog.records if getattr(r, 'error_code', None) == 'event_sink_error']
+    suppressed = [r for r in caplog.records if getattr(r, 'error_code', None) == 'event_sink_errors_suppressed']
+    assert len(sink_errors) == 1
+    assert sink_errors[0].event_kind == 'run_started'
+    assert sink_errors[0].exc_info is not None
+    assert sink_errors[0].exc_info[0] is not None
+    assert issubclass(sink_errors[0].exc_info[0], TimeoutError)
+    assert len(suppressed) == 1
+    assert suppressed[0].exc_info is None
+    assert suppressed[0].suppressed_count == 5
+    assert suppressed[0].agent == 'hang_all_agent'
 
 
 # ---------------------------------------------------------------------------

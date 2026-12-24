@@ -7,6 +7,7 @@ from _testing import (
     assert_no_resource_warnings,
     echo_tool,
     make_agent_config,
+    make_tool,
     read_jsonl,
     user_msg,
     write_agents_yaml,
@@ -131,6 +132,35 @@ async def test_context_overflow_aborts_before_llm_call(
     assert res.history_len == 1
     assert spy.call_count == 0
     assert any(r.get('kind') == 'context_overflow' for r in records)
+
+
+async def test_tool_schemas_too_large_triggers_context_overflow_before_llm_call(
+        tmp_path: Path,
+) -> None:
+    """Visible tool JSON schemas exhausting remaining context headroom trigger CONTEXT_OVERFLOW('tool_schemas_too_large') with zero LLM calls."""
+    heavy_tool = make_tool('heavy_schema_tool', description='S' * 600)
+    cfg = make_agent_config(
+        system_prompt='sys',
+        context={'max_estimated_chars': 500, 'reserved_output_chars': 200},
+        tools=['heavy_schema_tool'],
+    )
+
+    res, records, _, spy = await run_contract_scenario(
+        tmp_path=tmp_path,
+        steps=[ScriptStep(text='never called')],
+        config=cfg,
+        tools=[heavy_tool],
+        dialog=[user_msg('hi')],
+    )
+
+    assert res.reason is TerminationReason.CONTEXT_OVERFLOW
+    assert res.answer is None
+    assert res.steps == 0
+    assert spy.call_count == 0
+    overflow_errors = [r for r in records if r.get('kind') == 'context_overflow']
+    assert len(overflow_errors) == 1
+    assert overflow_errors[0]['step'] == 0
+    assert overflow_errors[0]['message'] == 'tool_schemas_too_large'
 
 
 async def test_context_overflow_mid_run_preserves_prior_step_usage(
@@ -520,7 +550,7 @@ async def test_yaml_custom_context_limits_flow_to_preflight_step_and_finalizer(
 async def test_model_receives_trimmed_messages_and_trace_step_matches_window(
         tmp_path: Path,
 ) -> None:
-    """Model receives trimmed ModelMessage list and trace.step() window_hash/window_msgs/dropped_msgs match it exactly."""
+    """Model receives trimmed ModelMessage list and trace.step() window_hash/window_msgs/window_chars/tool_schema_chars/dropped_msgs match it exactly."""
     system_prompt = 'You are a helpful agent.'
     captured_requests: list[list[ModelMessage]] = []
 
@@ -572,6 +602,8 @@ async def test_model_receives_trimmed_messages_and_trace_step_matches_window(
     step_records = [r for r in read_jsonl(res.trace_path) if r['t'] == 'step']
     assert len(step_records) == 1
     assert step_records[0]['window_msgs'] == len(sent_canonical)
+    assert step_records[0]['window_chars'] == sum(cw_mod.estimate_message_size(m) for m in sent_canonical)
+    assert step_records[0]['tool_schema_chars'] == 0
     assert step_records[0]['dropped_msgs'] == len(dialog) - len(sent_canonical)
     assert step_records[0]['dropped_msgs'] > 0
     assert step_records[0]['visible_tools'] == []
@@ -658,9 +690,23 @@ async def test_finalize_after_max_steps_trims_history_and_includes_anchor_and_po
     assert not any(FINALIZE_ANCHOR in text for text in extract_user_prompts(finalize_msgs))
 
     assert res.trace_path is not None
-    finalize_records = [r for r in read_jsonl(res.trace_path) if r['t'] == 'finalize']
+    all_records = read_jsonl(res.trace_path)
+    step_records = [r for r in all_records if r['t'] == 'step']
+    assert len(step_records) == 2
+    assert step_records[0]['tool_schema_chars'] > 0
+    assert step_records[1]['tool_schema_chars'] == step_records[0]['tool_schema_chars']
+    assert step_records[0]['window_chars'] == sum(
+        cw_mod.estimate_message_size(m) for m in messages_to_canonical_history(captured_requests[0])
+    )
+    assert step_records[1]['window_chars'] == sum(
+        cw_mod.estimate_message_size(m) for m in messages_to_canonical_history(captured_requests[1])
+    )
+
+    finalize_records = [r for r in all_records if r['t'] == 'finalize']
     assert len(finalize_records) == 1
     assert finalize_records[0]['window_msgs'] == len(finalize_canonical)
+    assert finalize_records[0]['window_chars'] == sum(cw_mod.estimate_message_size(m) for m in finalize_canonical)
+    assert finalize_records[0]['tool_schema_chars'] == 0
     assert finalize_records[0]['dropped_msgs'] > 0
     assert finalize_records[0]['visible_tools'] == []
     assert finalize_records[0]['window_hash'] == stable_hash(finalize_canonical)

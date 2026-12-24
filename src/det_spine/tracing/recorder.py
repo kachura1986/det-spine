@@ -5,7 +5,7 @@ import warnings
 import weakref
 from collections.abc import Collection, Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal, Self
 
 from .._utils import (
     is_non_empty_str,
@@ -15,35 +15,45 @@ from .._utils import (
     validate_positive_finite_number,
     validate_positive_int,
 )
-from ..domain import Budget, Finalization, Reply, TerminationReason
+from .._version import (
+    TRACE_SCHEMA_VERSION as TRACE_SCHEMA_VERSION,
+)
+from .._version import (
+    __version__,
+)
+from ..domain import Budget, BudgetLimits, Finalization, Reply, TerminationReason
 from ..tools import ToolErrorCode, ToolResult
+from .retention import MAX_FILE_BYTES as MAX_FILE_BYTES
 from .writer import TraceWriter
 
-# Per-run disk bound: once exceeded, further records are dropped after one `truncated_at_bytes` marker
-MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+_INHERIT_MAX_FILE_BYTES: Final[Any] = object()
 
 # Injected by _write(); payloads must not contain these keys or **rec would silently overwrite them
-_RESERVED_FIELDS = frozenset({'run_id', 'agent', 'ts'})
+_RESERVED_FIELDS = frozenset({'schema_version', 'run_id', 'agent', 'ts'})
 
 
 class Trace:
     """
-    Records an agent run (every LLM call, tool invocation, postcondition check, error, and final result) as JSONL.
+    Records an agent run (start header, every LLM call, tool invocation, postcondition check, error, and final result)
+    as versioned JSONL (``schema_version: TRACE_SCHEMA_VERSION``).
 
     CONTRACT:
         - PII-minimized, pseudonymized tracing (no raw PII) applies to JSONL trace files only; full exception
           details (``exc_info``) go to standard ``logging``, whose PII redaction, ACLs, and retention are the
           host application's responsibility.
         - Recording methods and :meth:`close` perform no synchronous filesystem I/O: records are serialized in memory
-          and written asynchronously via :class:`TraceWriter` over a bounded queue (unflushed tail records may be lost
-          on ``SIGKILL``/OOM); the post-mortem helper :meth:`records` is synchronous and blocking.
-        - Per-file size is bounded by ``max_file_bytes`` (defaults to ``MAX_FILE_BYTES``); once exceeded,
-          further records are dropped after a single ``truncated_at_bytes`` marker. Directory retention is
-          managed by :class:`TraceWriter` (or out-of-band via :func:`prune_old_runs` when disabled).
+          and written asynchronously via :class:`TraceWriter` over a bounded queue (entering ``with trace:`` emits an
+          initial ``t='start'`` record with worker-side ``fh.flush()`` so runs killed mid-flight still leave a trace
+          header, while unflushed tail records may be lost on ``SIGKILL``/OOM); the post-mortem helper :meth:`records`
+          is synchronous and blocking.
+        - Per-file size is bounded by ``max_file_bytes`` (inherits ``writer.max_file_bytes`` when omitted,
+          or ``MAX_FILE_BYTES`` when ``writer`` is ``None``); once exceeded, further records are dropped
+          after a single ``truncated_at_bytes`` marker. Directory retention is managed by
+          :class:`TraceWriter` (or out-of-band via :func:`prune_old_runs` when disabled).
 
     Lifecycle: ``run_id`` is generated internally; close via :meth:`close` (idempotent) or as a context manager.
     An unclosed trace emits a diagnostic ``ResourceWarning`` via :mod:`weakref.finalize` (no cleanup guarantee).
-    ``agent_name`` and ``max_file_bytes`` are fixed at construction.
+    ``agent_name``, ``model``, ``budget_limits``, and ``max_file_bytes`` are fixed at construction.
     """
 
     def __init__(
@@ -51,7 +61,9 @@ class Trace:
             writer: TraceWriter | None,
             *,
             agent_name: str | None = None,
-            max_file_bytes: int = MAX_FILE_BYTES,
+            max_file_bytes: int = _INHERIT_MAX_FILE_BYTES,
+            model: str | None = None,
+            budget_limits: BudgetLimits | None = None,
     ) -> None:
         """
         Initialize a new run trace backed by ``writer`` (or act as no-op if ``writer`` is ``None``).
@@ -59,23 +71,52 @@ class Trace:
         CONTRACT: If ``writer`` is ``None``, tracing is entirely disabled. No commands are enqueued, no finalizer is
         attached, and ``ResourceWarning`` is suppressed. If ``writer`` rejects the open command (e.g. closing or
         data queue full), the trace degrades to the same no-op state (``path`` is ``None``, no finalizer).
+        Omitting ``max_file_bytes`` inherits ``writer.max_file_bytes`` (or ``MAX_FILE_BYTES`` when ``writer`` is
+        ``None``); passing an explicit value (including invalid values such as ``None``), ``agent_name``, ``model``,
+        or ``budget_limits`` is validated fail-fast before opening the file or registering ``weakref.finalize``.
 
         Args:
             writer: Background trace writer owning the target directory. ``None`` disables tracing.
             agent_name: Name of the agent producing this trace; written to ``agent`` on every
                 regular record (``None`` for ad-hoc traces created outside :class:`AgentService`).
             max_file_bytes: Maximum accepted payload size in bytes for this trace file before
-                emitting ``truncated_at_bytes`` and dropping further records. Defaults to ``MAX_FILE_BYTES``.
+                emitting ``truncated_at_bytes`` and dropping further records. Defaults to
+                ``writer.max_file_bytes`` when ``writer`` is provided, or ``MAX_FILE_BYTES`` otherwise.
+            model: Optional model identifier recorded in the ``t='start'`` header upon entering
+                ``with trace:``.
+            budget_limits: Optional run :class:`~det_spine.domain.BudgetLimits` recorded in the
+                ``t='start'`` header upon entering ``with trace:``.
 
         Raises:
-            ValueError: If ``max_file_bytes`` is not a positive ``int``.
+            ValueError: If ``agent_name`` or ``model`` is provided and is not a non-empty string, or
+                ``max_file_bytes`` is not a positive ``int``.
+            TypeError: If ``budget_limits`` is provided and is not a :class:`~det_spine.domain.BudgetLimits`
+                instance.
         """
-        validate_positive_int(max_file_bytes, label='max_file_bytes')
+        if agent_name is not None and not is_non_empty_str(agent_name):
+            raise ValueError('agent_name must be a non-empty string when provided.')
+
+        if model is not None and not is_non_empty_str(model):
+            raise ValueError('model must be a non-empty string when provided.')
+
+        if budget_limits is not None and not isinstance(budget_limits, BudgetLimits):
+            raise TypeError(
+                f'budget_limits must be a BudgetLimits instance or None; got {type(budget_limits).__name__}.'
+            )
+
+        if max_file_bytes is _INHERIT_MAX_FILE_BYTES:
+            resolved_max_file_bytes = writer.max_file_bytes if writer is not None else MAX_FILE_BYTES
+        else:
+            validate_positive_int(max_file_bytes, label='max_file_bytes')
+            resolved_max_file_bytes = max_file_bytes
 
         self._writer = writer
         self._agent_name = agent_name
-        self._max_file_bytes = max_file_bytes
+        self._model = model
+        self._budget_limits = budget_limits
+        self._max_file_bytes = resolved_max_file_bytes
         self._run_id = self.generate_run_id()
+        self._started = False
         self._closed = False
         self._capped = False
         self._bytes_written = 0
@@ -195,7 +236,22 @@ class Trace:
             if line.strip()
         ]
 
-    def __enter__(self) -> 'Trace':
+    def __enter__(self) -> Self:
+        if not self._started and self._is_active:
+            self._started = True
+            self._write(
+                {
+                    't': 'start',
+                    'det_spine_version': __version__,
+                    'model': self._model,
+                    'budget_limits': (
+                        self._budget_limits.model_dump()
+                        if self._budget_limits is not None
+                        else None
+                    ),
+                },
+                flush=True,
+            )
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -220,7 +276,7 @@ class Trace:
                 pass
         self.close()
 
-    def _write(self, rec: dict[str, Any]) -> None:
+    def _write(self, rec: dict[str, Any], *, flush: bool = False) -> None:
         """Serialize and enqueue one JSONL record while enforcing ``_RESERVED_FIELDS`` and ``_max_file_bytes``.
 
         Reserved-key validation runs even when ``_writer is None``; ``_bytes_written`` counts only accepted records.
@@ -242,6 +298,7 @@ class Trace:
 
         ts = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
         rec = {
+            'schema_version': TRACE_SCHEMA_VERSION,
             'run_id': self._run_id,
             'agent': self._agent_name,
             'ts': ts,
@@ -257,6 +314,7 @@ class Trace:
         if self._bytes_written + line_bytes > self._max_file_bytes:
             self._capped = True
             marker = {
+                'schema_version': TRACE_SCHEMA_VERSION,
                 'run_id': self._run_id,
                 'ts': ts,
                 't': 'truncated_at_bytes',
@@ -265,7 +323,7 @@ class Trace:
             self._writer._truncate(self._run_id, json.dumps(marker, ensure_ascii=False) + '\n')
             return
 
-        if self._writer._write(self._run_id, line):
+        if self._writer._write(self._run_id, line, flush=flush):
             self._bytes_written += line_bytes
 
     def _record_llm_call(
@@ -280,9 +338,13 @@ class Trace:
             system_prompt: str,
             known_tools: Collection[str] | None = None,
             dropped_msgs: int = 0,
+            window_chars: int = 0,
+            tool_schema_chars: int = 0,
     ) -> None:
         """Record a ``'step'`` or ``'finalize'`` call (priority: ``incomplete`` > ``tool_call`` > ``answer`` > ``empty``)."""
         validate_non_negative_int(dropped_msgs, label='dropped_msgs')
+        validate_non_negative_int(window_chars, label='window_chars')
+        validate_non_negative_int(tool_schema_chars, label='tool_schema_chars')
 
         if not self._is_active:
             return
@@ -317,9 +379,11 @@ class Trace:
             'latency_ms': latency_ms,
             'window_hash': stable_hash(window),
             'window_msgs': len(window),
+            'window_chars': window_chars,
             'dropped_msgs': dropped_msgs,
             'system_hash': stable_hash(system_prompt),
             'system_chars': len(system_prompt),
+            'tool_schema_chars': tool_schema_chars,
             'decision': decision,
             'incomplete_reason': reply.incomplete_reason.value if reply.incomplete_reason is not None else None,
             'tools': tools,
@@ -338,6 +402,8 @@ class Trace:
             system_prompt: str,
             known_tools: Collection[str] | None = None,
             dropped_msgs: int = 0,
+            window_chars: int = 0,
+            tool_schema_chars: int = 0,
     ) -> None:
         """Record one LLM decision step without writing raw prompt or message text.
 
@@ -354,9 +420,12 @@ class Trace:
                 Callers pass only the tools actually sent to the model, so names of hidden (e.g. deferred,
                 not-yet-activated) tools are masked the same way.
             dropped_msgs: Number of canonical history messages dropped by context trimming on this step.
+            window_chars: Cumulative estimated character weight of ``window`` messages on this step.
+            tool_schema_chars: Serialized character weight of visible tool schemas sent on this step.
 
         Raises:
-            ValueError: If ``dropped_msgs`` is negative or not a strict ``int``.
+            ValueError: If ``dropped_msgs``, ``window_chars``, or ``tool_schema_chars`` is negative or not a
+                strict ``int``.
         """
         self._record_llm_call(
             'step',
@@ -368,6 +437,8 @@ class Trace:
             system_prompt=system_prompt,
             known_tools=known_tools,
             dropped_msgs=dropped_msgs,
+            window_chars=window_chars,
+            tool_schema_chars=tool_schema_chars,
         )
 
     def finalize(
@@ -381,15 +452,18 @@ class Trace:
             system_prompt: str,
             known_tools: Collection[str] | None = None,
             dropped_msgs: int = 0,
+            window_chars: int = 0,
+            tool_schema_chars: int = 0,
     ) -> None:
         """
         Record the finalization call (tagged ``t='finalize'`` to separate it from decision steps in post-mortem).
 
-        Same signature as :meth:`step`; ``known_tools`` is normally ``()`` because finalization runs with tools
-        disabled.
+        Same signature as :meth:`step`; ``known_tools`` is normally ``()`` and ``tool_schema_chars`` is ``0``
+        because finalization runs with tools disabled.
 
         Raises:
-            ValueError: If ``dropped_msgs`` is negative or not a strict ``int``.
+            ValueError: If ``dropped_msgs``, ``window_chars``, or ``tool_schema_chars`` is negative or not a
+                strict ``int``.
         """
         self._record_llm_call(
             'finalize',
@@ -401,6 +475,8 @@ class Trace:
             system_prompt=system_prompt,
             known_tools=known_tools,
             dropped_msgs=dropped_msgs,
+            window_chars=window_chars,
+            tool_schema_chars=tool_schema_chars,
         )
 
     def tool(self, n: int, call: Any, res: ToolResult, ms: int) -> None:

@@ -9,6 +9,7 @@ from tracing.conftest import emit_all_trace_events
 
 import det_spine.tracing.recorder as recorder_mod
 from det_spine import (
+    TRACE_SCHEMA_VERSION,
     Budget,
     Finalization,
     Reply,
@@ -273,12 +274,15 @@ def test_trace_tool_redacts_unknown_tool_name_and_message(trace_writer):
 
 @pytest.mark.parametrize('agent_name', ['classifier_agent', None])
 def test_agent_field_present_on_records(trace_writer, agent_name):
-    """Every regular record carries the agent name supplied at construction (or None when omitted)."""
+    """Every regular record carries the agent name supplied at construction (or None when omitted) and schema_version."""
     with Trace(trace_writer, agent_name=agent_name) as t:
         t._write({'t': 'a'})
         t._write({'t': 'b'})
 
-    assert [r['agent'] for r in t.records()] == [agent_name, agent_name]
+    records = t.records()
+    assert [r['t'] for r in records] == ['start', 'a', 'b']
+    assert [r['agent'] for r in records] == [agent_name, agent_name, agent_name]
+    assert all(r['schema_version'] == TRACE_SCHEMA_VERSION for r in records)
 
 
 def test_agent_name_property_readable_before_and_after_close(trace_writer):
@@ -297,7 +301,7 @@ def test_agent_name_property_readable_before_and_after_close(trace_writer):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize('use_disk', [True, False], ids=['disk', 'noop'])
-@pytest.mark.parametrize('key', ['run_id', 'agent', 'ts'])
+@pytest.mark.parametrize('key', ['schema_version', 'run_id', 'agent', 'ts'])
 def test_write_rejects_reserved_fields(trace_writer, use_disk, key):
     """_write() raises ValueError on reserved keys and writes nothing, even on a no-op Trace where writer is None."""
     t = Trace(trace_writer if use_disk else None)
@@ -350,34 +354,40 @@ def test_step_finalize_and_finish_never_persist_raw_text(trace_writer):
         assert secret not in raw
 
     records = t.records()
-    assert [r['t'] for r in records] == ['step', 'finalize', 'finish']
-    assert records[0]['cached_tokens'] == 4
-    assert records[0]['cache_write_tokens'] == 2
-    assert records[0]['reasoning_tokens'] == 3
-    assert len(records[0]['window_hash']) == 12
-    assert records[0]['dropped_msgs'] == 0
-    assert records[0]['visible_tools'] is None
-    assert len(records[0]['system_hash']) == 12
-    assert records[0]['system_chars'] == len(system_prompt)
-    assert records[1]['cached_tokens'] == 4
-    assert records[1]['cache_write_tokens'] == 2
-    assert records[1]['reasoning_tokens'] == 3
-    assert len(records[1]['window_hash']) == 12
-    assert records[1]['window_hash'] == stable_hash(history)
-    assert records[1]['window_msgs'] == len(history)
-    assert records[1]['dropped_msgs'] == 0
-    assert records[1]['visible_tools'] is None
-    assert len(records[1]['system_hash']) == 12
-    assert records[2]['answer_chars'] == len('SECRET-FINAL-ANSWER-999')
-    assert records[2]['steps'] == 0
-    assert records[2]['tokens'] == 0
-    assert records[2]['cost'] == 0.0
-    assert isinstance(records[2]['seconds'], float)
-    assert records[2]['seconds'] >= 0.0
+    assert [r['t'] for r in records] == ['start', 'step', 'finalize', 'finish']
+    assert all(r['schema_version'] == TRACE_SCHEMA_VERSION for r in records)
+    _, step_rec, fin_rec, finish_rec = records
+    assert step_rec['cached_tokens'] == 4
+    assert step_rec['cache_write_tokens'] == 2
+    assert step_rec['reasoning_tokens'] == 3
+    assert len(step_rec['window_hash']) == 12
+    assert step_rec['window_chars'] == 0
+    assert step_rec['dropped_msgs'] == 0
+    assert step_rec['tool_schema_chars'] == 0
+    assert step_rec['visible_tools'] is None
+    assert len(step_rec['system_hash']) == 12
+    assert step_rec['system_chars'] == len(system_prompt)
+    assert fin_rec['cached_tokens'] == 4
+    assert fin_rec['cache_write_tokens'] == 2
+    assert fin_rec['reasoning_tokens'] == 3
+    assert len(fin_rec['window_hash']) == 12
+    assert fin_rec['window_hash'] == stable_hash(history)
+    assert fin_rec['window_msgs'] == len(history)
+    assert fin_rec['window_chars'] == 0
+    assert fin_rec['dropped_msgs'] == 0
+    assert fin_rec['tool_schema_chars'] == 0
+    assert fin_rec['visible_tools'] is None
+    assert len(fin_rec['system_hash']) == 12
+    assert finish_rec['answer_chars'] == len('SECRET-FINAL-ANSWER-999')
+    assert finish_rec['steps'] == 0
+    assert finish_rec['tokens'] == 0
+    assert finish_rec['cost'] == 0.0
+    assert isinstance(finish_rec['seconds'], float)
+    assert finish_rec['seconds'] >= 0.0
 
 
 def test_step_and_finalize_record_visible_tools_and_dropped_msgs(trace_writer):
-    """step() and finalize() record sorted unique visible_tools (distinguishing [] from None) and dropped_msgs."""
+    """step() and finalize() record sorted unique visible_tools (distinguishing [] from None), dropped_msgs, window_chars, and tool_schema_chars."""
     budget = Budget(limits=make_budget_limits(max_seconds=60.0, max_tokens=1000, max_cost=1.0))
     reply = Reply(text='ok', model='gpt-4o-mini', in_tokens=10, out_tokens=5, cost=0.001)
     window = [{'role': 'user', 'content': 'hi'}]
@@ -392,6 +402,8 @@ def test_step_and_finalize_record_visible_tools_and_dropped_msgs(trace_writer):
             system_prompt='sys',
             known_tools=['zeta', 'alpha', 'zeta'],
             dropped_msgs=4,
+            window_chars=128,
+            tool_schema_chars=512,
         )
         t.finalize(
             1,
@@ -402,13 +414,20 @@ def test_step_and_finalize_record_visible_tools_and_dropped_msgs(trace_writer):
             system_prompt='sys',
             known_tools=(),
             dropped_msgs=2,
+            window_chars=64,
+            tool_schema_chars=0,
         )
 
-    step_rec, fin_rec = t.records()
+    start_rec, step_rec, fin_rec = t.records()
+    assert start_rec['t'] == 'start'
     assert step_rec['visible_tools'] == ['alpha', 'zeta']
     assert step_rec['dropped_msgs'] == 4
+    assert step_rec['window_chars'] == 128
+    assert step_rec['tool_schema_chars'] == 512
     assert fin_rec['visible_tools'] == []
     assert fin_rec['dropped_msgs'] == 2
+    assert fin_rec['window_chars'] == 64
+    assert fin_rec['tool_schema_chars'] == 0
 
 
 def test_trace_finish_records_numeric_totals_and_honors_elapsed_seconds(trace_writer, monkeypatch):
@@ -430,7 +449,8 @@ def test_trace_finish_records_numeric_totals_and_honors_elapsed_seconds(trace_wr
             elapsed_seconds=1.236,
         )
 
-    rec_default, rec_explicit = t.records()
+    start_rec, rec_default, rec_explicit = t.records()
+    assert start_rec['t'] == 'start'
 
     assert rec_default['steps'] == 3
     assert rec_default['tokens'] == 420
@@ -451,13 +471,15 @@ def test_trace_finish_records_numeric_totals_and_honors_elapsed_seconds(trace_wr
 
 
 @pytest.mark.parametrize('mode', ['active', 'noop', 'closed', 'capped'])
-@pytest.mark.parametrize('bad_dropped', [-1, True, False, 1.5, '0'], ids=['neg', 'true', 'false', 'float', 'str'])
-def test_step_and_finalize_reject_invalid_dropped_msgs_even_when_inactive(
+@pytest.mark.parametrize('param_name', ['dropped_msgs', 'window_chars', 'tool_schema_chars'])
+@pytest.mark.parametrize('bad_value', [-1, True, False, 1.5, '0'], ids=['neg', 'true', 'false', 'float', 'str'])
+def test_step_and_finalize_reject_invalid_non_negative_int_params_even_when_inactive(
         trace_writer,
         mode: str,
-        bad_dropped: Any,
+        param_name: str,
+        bad_value: Any,
 ):
-    """step() and finalize() validate dropped_msgs fail-fast before early-return on inactive traces."""
+    """step() and finalize() validate dropped_msgs, window_chars, and tool_schema_chars fail-fast before early-return on inactive traces."""
     budget = Budget(limits=make_budget_limits(max_seconds=60.0, max_tokens=1000, max_cost=1.0))
     reply = Reply(text='ok', model='gpt-4o-mini', in_tokens=10, out_tokens=5, cost=0.001)
     window = [{'role': 'user', 'content': 'hi'}]
@@ -474,10 +496,10 @@ def test_step_and_finalize_reject_invalid_dropped_msgs_even_when_inactive(
             t.close()
 
     try:
-        with pytest.raises(ValueError, match='dropped_msgs'):
-            t.step(1, window, reply, budget, 10, system_prompt='sys', dropped_msgs=bad_dropped)
-        with pytest.raises(ValueError, match='dropped_msgs'):
-            t.finalize(1, window, reply, budget, 10, system_prompt='sys', dropped_msgs=bad_dropped)
+        with pytest.raises(ValueError, match=param_name):
+            t.step(1, window, reply, budget, 10, system_prompt='sys', **{param_name: bad_value})
+        with pytest.raises(ValueError, match=param_name):
+            t.finalize(1, window, reply, budget, 10, system_prompt='sys', **{param_name: bad_value})
     finally:
         t.close()
 
@@ -618,7 +640,8 @@ def test_step_and_finalize_redact_unknown_tool_names_matching_tool_hash(trace_wr
     assert hallucinated not in raw
 
     records = t.records()
-    step_rec, tool_rec, fin_rec = records
+    start_rec, step_rec, tool_rec, fin_rec = records
+    assert start_rec['t'] == 'start'
 
     assert step_rec['t'] == 'step'
     assert step_rec['tools'] == ['echo', f'<unknown:{expected_hash}>', 'get_datetime']
@@ -643,7 +666,8 @@ def test_step_and_finalize_redact_unknown_tool_names_matching_tool_hash(trace_wr
     # Backwards compatibility: known_tools=None preserves raw tool names and writes visible_tools=None
     with Trace(trace_writer) as t_legacy:
         t_legacy.step(1, [{'role': 'user', 'content': 'hi'}], reply, budget, 10, system_prompt='sys')
-    legacy_rec = t_legacy.records()[0]
+    legacy_start, legacy_rec = t_legacy.records()
+    assert legacy_start['t'] == 'start'
     assert legacy_rec['tools'] == ['echo', hallucinated, 'get_datetime']
     assert legacy_rec['visible_tools'] is None
     assert legacy_rec['dropped_msgs'] == 0
@@ -704,11 +728,19 @@ def test_postcondition_and_postcondition_error_schema_and_zero_pii(trace_writer,
     for secret in (failed_note, passed_note, exc_text):
         assert secret not in raw
 
-    records = t.records()
+    all_records = t.records()
+    assert all_records[0]['t'] == 'start'
+    assert all_records[0]['schema_version'] == TRACE_SCHEMA_VERSION
+    records = all_records[1:]
     expected_snapshot = budget.snapshot()
     assert all(len(r['diag_hash']) == 12 for r in records)
 
-    base = {'run_id': t.run_id, 'agent': 'verifier_agent', 'budget': expected_snapshot}
+    base = {
+        'schema_version': TRACE_SCHEMA_VERSION,
+        'run_id': t.run_id,
+        'agent': 'verifier_agent',
+        'budget': expected_snapshot,
+    }
     stripped = [{k: v for k, v in r.items() if k != 'ts'} for r in records]
     assert stripped == [
         {
@@ -797,7 +829,9 @@ def test_postcondition_empty_diagnostics_and_invalid_status(trace_writer):
             budget=budget,
         )
 
-    records = t.records()
+    all_records = t.records()
+    assert all_records[0]['t'] == 'start'
+    records = all_records[1:]
     assert len(records) == 2
     for rec in records:
         assert rec['diag_hash'] == stable_hash('')

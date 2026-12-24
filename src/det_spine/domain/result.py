@@ -1,3 +1,5 @@
+from typing import Self
+
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .reason import Finalization, TerminationReason
@@ -71,7 +73,7 @@ class AgentResult(BaseModel):
     )
 
     @model_validator(mode='after')
-    def _check_verified_consistency(self) -> 'AgentResult':
+    def _check_verified_consistency(self) -> Self:
         expected = self.reason is TerminationReason.DONE
         if self.verified is not expected:
             raise ValueError(
@@ -82,7 +84,7 @@ class AgentResult(BaseModel):
         return self
 
     @model_validator(mode='after')
-    def _check_finalization_consistency(self) -> "AgentResult":
+    def _check_finalization_consistency(self) -> Self:
         if self.finalization is Finalization.LLM and (self.answer is None or not self.answer.strip()):
             raise ValueError("Answer must be a non-empty string when finalization=LLM")
 

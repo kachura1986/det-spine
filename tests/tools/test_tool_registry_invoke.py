@@ -522,6 +522,26 @@ def test_tool_result_is_hashable():
 # Truncation precedence matrix, hard safety ceiling, and malformed calls
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("bad_truncate", [1, 0, "false", []], ids=["int_1", "int_0", "str_false", "list"])
+async def test_invoke_rejects_non_bool_truncate_before_parsing_call(bad_truncate: Any):
+    """ToolRegistry.invoke fails fast with TypeError on non-bool truncate before parsing call or invoking tool.fn."""
+    called = False
+
+    async def _spy_fn(**kwargs):
+        nonlocal called
+        del kwargs
+        called = True
+        return "ok"
+
+    registry = _single_tool_registry(_spy_fn, name="echo")
+
+    for call in ("not-a-mapping", {"name": "echo", "arguments": {"value": "hi"}}):
+        with pytest.raises(TypeError, match="truncate must be a bool or None"):
+            await registry.invoke(call, truncate=bad_truncate)
+
+    assert called is False
+
+
 @pytest.mark.parametrize("tool_truncate,invoke_truncate,expected_truncated", [
     (True, None, True),
     (True, True, True),

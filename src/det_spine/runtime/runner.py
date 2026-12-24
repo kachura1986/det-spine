@@ -10,9 +10,10 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, UserContent, UserPr
 from pydantic_ai.models import Model, infer_model
 
 from .._context import get_current_run_id
-from .._utils import strip_reasoning_tags
+from .._utils import is_non_empty_str, strip_reasoning_tags, validate_positive_finite_number
 from ..context import DEFAULT_CONTEXT_LIMITS, ContextLimits, ContextOverflow
 from ..domain import (
+    DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_RETRY_SETTINGS,
     AgentPolicy,
@@ -28,21 +29,18 @@ from ..domain import (
     TerminationReason,
     ToolFinishedEvent,
     emit_agent_event,
+    guard_event_sink,
     validate_event_sink,
     validate_initial_messages,
 )
 from ..tools import Tool, ToolErrorCode, ToolRegistry, Toolset, ToolsetMode
 from ..tracing import Trace
-from ._internal import (
-    _TERMINATION_REASON_PRIORITY,
-    _PostconditionAbort,
-    _TerminationAbort,
-)
+from ._internal import _TERMINATION_REASON_PRIORITY, _PostconditionAbort, _TerminationAbort
 from .deps import LLMRunConfig, PydanticRunDeps
 from .finalizer import finalize_after_max_steps
 from .history import adapt_initial_messages, messages_to_canonical_history, prepare_model_history
 from .instrumentation import InstrumentedModel, ensure_agent_configured, mark_agent_configured, task_instructions
-from .models import infer_provider
+from .models import infer_provider, resolve_model_name
 from .output import elapsed_ms, log_internal_exception, validate_output
 from .toolset import build_registry_toolset
 
@@ -119,6 +117,7 @@ def build_pydantic_runner(
         context_limits: ContextLimits = DEFAULT_CONTEXT_LIMITS,
         request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
         retry_settings: RetrySettings = DEFAULT_RETRY_SETTINGS,
+        sink_timeout_seconds: float | None = DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
 ) -> 'PydanticAgentRunner':
     """
     Construct a singleton PydanticAI ``Agent`` and wrap it in :class:`PydanticAgentRunner`.
@@ -161,6 +160,7 @@ def build_pydantic_runner(
         request_timeout_seconds=request_timeout_seconds,
         retry_settings=retry_settings,
         activatable_tools=activatable_tools,
+        sink_timeout_seconds=sink_timeout_seconds,
     )
 
 
@@ -179,12 +179,13 @@ class PydanticAgentRunner:
             request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
             retry_settings: RetrySettings = DEFAULT_RETRY_SETTINGS,
             activatable_tools: frozenset[str] = frozenset(),
+            sink_timeout_seconds: float | None = DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
     ) -> None:
         """
         Initialize the runner around a PydanticAI ``Agent``.
 
-        CONTRACT: validates ``tariff``, ``strict_usage``, and ``request_timeout_seconds`` fail-fast via
-        :class:`LLMRunConfig` before mutating ``agent`` in place via ``ensure_agent_configured`` —
+        CONTRACT: validates ``tariff``, ``strict_usage``, ``request_timeout_seconds`` (via :class:`LLMRunConfig`),
+        and ``sink_timeout_seconds`` fail-fast before mutating ``agent`` in place via ``ensure_agent_configured`` —
         ``task_instructions`` and ``validate_output`` hooks are attached, and agents carrying their own
         ``output_validators`` or unmanaged toolsets are rejected.
 
@@ -203,11 +204,15 @@ class PydanticAgentRunner:
             retry_settings: Transient LLM retry policy (:class:`~det_spine.domain.RetrySettings`).
             activatable_tools: Tool names from deferred dynamic toolsets eligible for side-channel
                 activation via ``ToolOutput.activate_tools``.
+            sink_timeout_seconds: Optional per-event timeout in seconds enforced on unguarded ``event_sink``
+                deliveries in :meth:`run_streaming` (defaults to :data:`DEFAULT_EVENT_SINK_TIMEOUT_SECONDS`;
+                ``None`` disables the per-event timeout).
 
         Raises:
             TypeError: If ``tariff`` is neither a :class:`TariffRates` instance nor ``None``, or
                 ``strict_usage`` is not a ``bool``.
-            ValueError: If ``request_timeout_seconds`` is invalid or ``agent`` carries unmanaged hooks/tools.
+            ValueError: If ``request_timeout_seconds`` or ``sink_timeout_seconds`` is invalid, or ``agent``
+                carries unmanaged hooks/tools.
         """
         llm_config = LLMRunConfig(
             tariff=tariff,
@@ -217,16 +222,34 @@ class PydanticAgentRunner:
             request_timeout_seconds=request_timeout_seconds,
             retry_settings=retry_settings,
         )
+        if sink_timeout_seconds is not None:
+            validate_positive_finite_number(sink_timeout_seconds, label='sink_timeout_seconds')
         ensure_agent_configured(agent)
         self._agent = agent
         self._policy = policy
         self._llm_config = llm_config
         self._activatable_tools = frozenset(activatable_tools)
+        self._sink_timeout_seconds = sink_timeout_seconds
 
     @property
     def max_attachment_bytes(self) -> int | None:
         """Cumulative attachment byte ceiling configured via ``context_limits``, or ``None`` if uncapped."""
         return self._llm_config.context_limits.max_attachment_bytes
+
+    @property
+    def sink_timeout_seconds(self) -> float | None:
+        """Per-event timeout in seconds applied to user ``EventSink`` deliveries, or ``None`` if uncapped."""
+        return self._sink_timeout_seconds
+
+    @property
+    def model_name(self) -> str | None:
+        """Configured model identifier from ``self._agent.model`` without invoking ``infer_model()``, or ``None``."""
+        model = self._agent.model
+        if model is None:
+            return None
+        if isinstance(model, str):
+            return model if is_non_empty_str(model) else None
+        return resolve_model_name(model)
 
     def _resolve_base_model(self) -> Model:
         if self._agent.model is None:
@@ -345,7 +368,13 @@ class PydanticAgentRunner:
     ) -> AgentResult:
         """Execute ``task`` via PydanticAI while pushing lifecycle events to ``event_sink``."""
         validated_sink = validate_event_sink(event_sink)
-        return await self._run_impl(task, trace=trace, event_sink=validated_sink)
+        with guard_event_sink(
+                validated_sink,
+                run_id=trace.run_id,
+                agent_name=trace.agent_name,
+                timeout_seconds=self._sink_timeout_seconds,
+        ) as guarded_sink:
+            return await self._run_impl(task, trace=trace, event_sink=guarded_sink)
 
     async def _execute_with_deps(
             self,
@@ -377,12 +406,13 @@ class PydanticAgentRunner:
         answer: str | None = None
         finalization = Finalization.NONE
         answer_outside_captured = False
+        run_timeout: asyncio.Timeout | None = None
 
         try:
             with capture_run_messages() as captured:
                 try:
                     try:
-                        async with asyncio.timeout(task.budget_limits.max_seconds):
+                        async with asyncio.timeout(task.budget_limits.max_seconds) as run_timeout:
                             run_result = await self._agent.run(
                                 user_prompt,
                                 message_history=message_history,
@@ -438,7 +468,7 @@ class PydanticAgentRunner:
 
                 except TimeoutError as exc:
                     log_internal_exception('PydanticAI run timed out.', exc, step=budget.steps)
-                    if budget.remaining_seconds() <= 0:
+                    if (run_timeout is not None and run_timeout.expired()) or budget.remaining_seconds() <= 0:
                         trace.error(
                             step=budget.steps,
                             kind='budget_time',

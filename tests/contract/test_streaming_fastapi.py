@@ -18,6 +18,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
 from det_spine import (
+    EVENT_SCHEMA_VERSION,
     ModelSettings,
     PydanticAgentRunner,
     TraceWriter,
@@ -165,6 +166,7 @@ async def test_fastapi_example_chat_stream_sse_and_disconnect(
                 'postcondition_checked',
                 'finished',
             ]
+            assert all(payload['schema_version'] == EVENT_SCHEMA_VERSION for _, payload in ok_frames)
             assert ok_frames[-1][1]['status'] == 'completed'
             assert ok_frames[-1][1]['response']['content'] == 'FastAPI SSE answer'
             assert ok_frames[-1][1]['response']['verified'] is True
@@ -188,6 +190,7 @@ async def test_fastapi_example_chat_stream_sse_and_disconnect(
 
             in_flight_frames = parse_sse_frames([body_1['body'], body_2['body']])
             assert [name for name, _ in in_flight_frames] == ['run_started', 'step_started']
+            assert all(payload['schema_version'] == EVENT_SCHEMA_VERSION for _, payload in in_flight_frames)
             assert agent_sem.locked() is True
             assert global_sem.locked() is True
             assert len(writer._active_runs) == 1
@@ -253,6 +256,7 @@ async def test_fastapi_example_chat_stream_sse_and_disconnect(
                 m['body'] for m in send_disc_sent if m['type'] == 'http.response.body' and m.get('body')
             ])
             assert [name for name, _ in between_yields_frames] == ['run_started']
+            assert all(payload['schema_version'] == EVENT_SCHEMA_VERSION for _, payload in between_yields_frames)
             assert get_current_run_id() is None
             await assert_free_slots(agent_sem, 1)
             await assert_free_slots(global_sem, 1)
@@ -342,6 +346,7 @@ async def test_fastapi_example_chat_stream_handles_unhandled_exceptions_after_st
                 m['body'] for m in sent_after_finished if m['type'] == 'http.response.body' and m.get('body')
             ])
             assert [name for name, _ in frames_after] == ['run_started', 'finished']
+            assert all(payload['schema_version'] == EVENT_SCHEMA_VERSION for _, payload in frames_after)
             assert frames_after[-1][1]['status'] == 'failed'
             assert frames_after[-1][1]['error_code'] == 'RuntimeError'
             assert frames_after[-1][1]['response'] is None

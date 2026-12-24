@@ -1,6 +1,6 @@
 import asyncio
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 from .._utils import validate_positive_finite_number
 from ..context import DEFAULT_CONTEXT_LIMITS, ContextLimits
@@ -50,9 +50,9 @@ class StepProgressState:
     """
     Mutable per-run step, retry-observation, postcondition, and termination tracking state.
 
-    ``consecutive_no_progress_steps`` (bounded by ``AgentPolicy.empty_limit``) and
-    ``truncation_steps_since_progress`` (bounded by ``AgentPolicy.truncation_limit``) are tracked
-    independently and both reset to ``0`` only on a valid progress step.
+    ``consecutive_no_progress_steps`` (bounded by ``AgentPolicy.empty_limit``) and ``truncation_steps_since_progress``
+    (bounded by ``AgentPolicy.truncation_limit``) are tracked independently and both reset to ``0`` only on a
+    valid progress step.
     """
 
     postcondition_attempts: int = 0
@@ -91,7 +91,7 @@ class ToolRunState:
             *,
             activatable_tools: frozenset[str] = frozenset(),
             **overrides: Any,
-    ) -> 'ToolRunState':
+    ) -> Self:
         """Construct a :class:`ToolRunState` with a :class:`ToolConcurrencyGate` sized from ``policy``."""
         from .toolset import ToolConcurrencyGate
 
@@ -136,7 +136,7 @@ class PydanticRunDeps:
             activatable_tools: frozenset[str] = frozenset(),
             event_sink: EventSink | None = None,
             binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
-    ) -> 'PydanticRunDeps':
+    ) -> Self:
         """Build a :class:`PydanticRunDeps` with default ``llm``, ``progress``, and policy-sized ``tools``."""
         resolved_tools = (
             tools

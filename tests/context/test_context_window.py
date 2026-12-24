@@ -11,6 +11,7 @@ from det_spine.context.context_window import (
     MAX_ESTIMATED_CHARS,
     MULTIMODAL_PART_WEIGHT,
     RESERVED_OUTPUT_CHARS,
+    AgentContextWindow,
     ContextLimits,
     ContextOverflow,
     estimate_message_size,
@@ -27,6 +28,14 @@ SYSTEM = "You are a helpful agent."
 def test_default_context_limits_matches_default_constructor():
     """DEFAULT_CONTEXT_LIMITS equals a default-constructed ContextLimits instance."""
     assert DEFAULT_CONTEXT_LIMITS == ContextLimits()
+
+
+def test_agent_context_window_defaults_telemetry_chars_to_zero():
+    """AgentContextWindow defaults dropped_msgs, window_chars, and tool_schema_chars to 0."""
+    window = AgentContextWindow(system=SYSTEM, messages=[])
+    assert window.dropped_msgs == 0
+    assert window.window_chars == 0
+    assert window.tool_schema_chars == 0
 
 
 @pytest.mark.parametrize("field_name", [
@@ -142,6 +151,42 @@ def test_prepare_context_raises_on_system_overflow(
     assert exc_info.value.code == "system_prompt_too_large"
 
 
+def test_prepare_context_accounts_for_tool_schema_chars_and_preserves_overflow_priority():
+    """prepare_context subtracts tool_schema_chars, raises tool_schemas_too_large when exhausted, and prioritizes system_prompt_too_large."""
+    limits = ContextLimits(max_estimated_chars=1_000, reserved_output_chars=200)
+    after_system = 1_000 - 200 - len(SYSTEM)
+
+    effective, budget = prepare_context(SYSTEM, None, limits=limits, tool_schema_chars=300)
+    assert effective == SYSTEM
+    assert budget == after_system - 300
+
+    # Exact 1-char headroom passes; exact 0 or negative raises tool_schemas_too_large
+    _, budget_one = prepare_context(SYSTEM, None, limits=limits, tool_schema_chars=after_system - 1)
+    assert budget_one == 1
+
+    for overflowing_schema_chars in (after_system, after_system + 50):
+        with pytest.raises(ContextOverflow) as exc_tools:
+            prepare_context(SYSTEM, None, limits=limits, tool_schema_chars=overflowing_schema_chars)
+        assert exc_tools.value.code == "tool_schemas_too_large"
+
+    # When system prompt alone already exhausts budget, system_prompt_too_large takes precedence over tool_schemas_too_large
+    tight_limits = ContextLimits(max_estimated_chars=200 + len("sys"), reserved_output_chars=200)
+    with pytest.raises(ContextOverflow) as exc_sys:
+        prepare_context("sys", None, limits=tight_limits, tool_schema_chars=5_000)
+    assert exc_sys.value.code == "system_prompt_too_large"
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [-1, True, False, 1.5, "10", None],
+    ids=["neg", "bool_true", "bool_false", "float", "str", "none"],
+)
+def test_prepare_context_rejects_invalid_tool_schema_chars(bad_value: Any):
+    """prepare_context rejects negative, bool, or non-int tool_schema_chars fail-fast with ValueError."""
+    with pytest.raises(ValueError, match="tool_schema_chars"):
+        prepare_context(SYSTEM, None, tool_schema_chars=bad_value)
+
+
 # ---------------------------------------------------------------------------
 # estimate_message_size: characters, multimodal weighting, and tool_calls
 # ---------------------------------------------------------------------------
@@ -237,7 +282,8 @@ def test_estimate_message_size_counts_tool_calls_names_and_arguments():
 # ContextOverflow
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("code", ["system_prompt_too_large", "pinned_turns_too_many", "code_123"])
+@pytest.mark.parametrize("code",
+                         ["system_prompt_too_large", "tool_schemas_too_large", "pinned_turns_too_many", "code_123"])
 def test_context_overflow_stores_code_and_message(code: str):
     """Valid snake_case codes are stored on ``code`` while human-readable text stays in ``str(exc)``."""
     exc = ContextOverflow(code, "human-readable detail")

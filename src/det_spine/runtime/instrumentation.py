@@ -1,6 +1,7 @@
+import json
 import logging
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Final
 
@@ -9,6 +10,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings as PydanticModelSettings
+from pydantic_ai.tools import ToolDefinition
 
 from .._context import get_current_run_id
 from .._utils import is_non_empty_str
@@ -50,6 +52,20 @@ _DISCARDED_RESPONSE_SENTINEL: Final[str] = '__det_spine_discarded__'
 _DET_SPINE_CONFIGURED_ATTR: Final[str] = '_det_spine_configured'
 
 
+def _estimate_tool_definition_chars(tool_def: ToolDefinition) -> int:
+    """Approximate serialized character weight of a single visible ``ToolDefinition``."""
+    payload = {
+        'name': tool_def.name,
+        'description': tool_def.description,
+        'parameters_json_schema': tool_def.parameters_json_schema,
+        'strict': tool_def.strict,
+    }
+    try:
+        return len(json.dumps(payload, ensure_ascii=False, separators=(',', ':'), default=str))
+    except (TypeError, ValueError):
+        return len(repr(payload))
+
+
 def _estimate_preflight_min_cost(
         context_window: AgentContextWindow,
         *,
@@ -59,16 +75,21 @@ def _estimate_preflight_min_cost(
     """
     Estimate an approximate pre-flight input cost for ``context_window`` using character heuristics.
 
-    CONTRACT: heuristic approximation covering only input text, multimodal weights, and recorded ``tool_calls``
-    (excludes completion tokens and tool JSON schemas). Divides estimated characters by
+    CONTRACT: heuristic approximation covering input text, multimodal weights, recorded ``tool_calls``, and
+    visible tool JSON schemas (excludes completion tokens). Divides estimated characters by
     :attr:`~det_spine.context.ContextLimits.chars_per_token` and truncates to an integer token count (see
     :class:`~det_spine.context.ContextLimits` for workload tuning); may overestimate on long repetitive ASCII
     sequences where BPE merges repeated characters into fewer tokens.
     """
-    estimated_chars = len(context_window.system) + sum(
-        estimate_message_size(msg, limits=limits)
-        for msg in context_window.messages
+    window_chars = (
+        context_window.window_chars
+        if context_window.window_chars > 0 or not context_window.messages
+        else sum(
+            estimate_message_size(msg, limits=limits)
+            for msg in context_window.messages
+        )
     )
+    estimated_chars = len(context_window.system) + window_chars + context_window.tool_schema_chars
     estimated_in_tokens = int(estimated_chars / limits.chars_per_token)
 
     min_input_rate = tariff.input_cost_per_million
@@ -111,10 +132,26 @@ class InstrumentedModel(WrapperModel):
     def __init__(self, wrapped: Model, deps: PydanticRunDeps) -> None:
         super().__init__(wrapped)
         self._deps = deps
+        self._tool_def_chars_cache: dict[str, tuple[ToolDefinition, int]] = {}
+
+    def _estimate_visible_tool_schemas_chars(self, function_tools: Sequence[ToolDefinition]) -> int:
+        """Compute cumulative serialized character weight of ``function_tools``, memoized per run by value."""
+        total = 0
+        cache = self._tool_def_chars_cache
+        for tool_def in function_tools:
+            cached = cache.get(tool_def.name)
+            if cached is not None and cached[0] == tool_def:
+                total += cached[1]
+                continue
+            chars = _estimate_tool_definition_chars(tool_def)
+            cache[tool_def.name] = (tool_def, chars)
+            total += chars
+        return total
 
     def _prepare_step_context(
             self,
             messages: list[ModelMessage],
+            model_request_parameters: ModelRequestParameters | None = None,
     ) -> tuple[list[ModelMessage], AgentContextWindow]:
         """
         Enforce pre-flight step/time/token/cost budgets, trim history, and attach effective system instructions.
@@ -124,9 +161,10 @@ class InstrumentedModel(WrapperModel):
         request rather than mutating ``system_prompt``. Keeping the effective system prompt and ``system_hash``
         invariant across all regular steps preserves provider prefix caching and post-mortem JSONL trace diffing (while
         ``finalize_after_max_steps`` still places ``FINALIZE_ANCHOR`` in system instructions for its single tool-less
-        synthesis call). Pre-flight checks run in strict ``time -> tokens -> cost`` order; ``remaining_cost <= 0.0`` is
-        enforced whenever ``budget.remaining_cost()`` is finite (``max_cost > 0``), while the heuristic cost lower bound
-        runs only when ``tariff is not None``.
+        synthesis call). Accounts for serialized visible ``function_tools`` schemas from ``model_request_parameters``
+        when computing both history headroom and pre-flight cost. Pre-flight checks run in strict
+        ``time -> tokens -> cost`` order; ``remaining_cost <= 0.0`` is enforced whenever ``budget.remaining_cost()``
+        is finite (``max_cost > 0``), while the heuristic cost lower bound runs only when ``tariff is not None``.
         """
         deps = self._deps
         budget = deps.budget
@@ -142,12 +180,19 @@ class InstrumentedModel(WrapperModel):
                 progress.budget_warning_emitted = True
                 tail_observation = format_observation(raw_warning)
 
+        tool_schema_chars = (
+            self._estimate_visible_tool_schemas_chars(model_request_parameters.function_tools)
+            if model_request_parameters is not None
+            else 0
+        )
+
         try:
             trimmed_messages, context_window = prepare_model_history(
                 messages,
                 system_prompt=deps.task.system_prompt,
                 tail_observation=tail_observation,
                 limits=deps.llm.context_limits,
+                tool_schema_chars=tool_schema_chars,
                 binary_hash_cache=deps.binary_hash_cache,
             )
         except ContextOverflow as exc:
@@ -356,6 +401,8 @@ class InstrumentedModel(WrapperModel):
                 system_prompt=context_window.system,
                 known_tools=known_tools,
                 dropped_msgs=context_window.dropped_msgs,
+                window_chars=context_window.window_chars,
+                tool_schema_chars=context_window.tool_schema_chars,
             )
         except Exception as trace_exc:  # noqa: BLE001
             log_internal_exception('Failed to write step trace.', trace_exc, step=budget.steps)
@@ -550,12 +597,7 @@ class InstrumentedModel(WrapperModel):
                 if is_registered
                 else unknown_tool_result(call['name'], available_tools)
             )
-            deps.trace.tool(
-                budget.steps,
-                call,
-                err_result,
-                0,
-            )
+            deps.trace.tool(budget.steps, call, err_result, 0)
             tools.has_tool_results = True
 
             if deps.event_sink is not None:
@@ -574,7 +616,7 @@ class InstrumentedModel(WrapperModel):
             model_settings: PydanticModelSettings | None,
             model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
-        prepared_messages, context_window = self._prepare_step_context(messages)
+        prepared_messages, context_window = self._prepare_step_context(messages, model_request_parameters)
         raw_response, latency_ms = await self._request_with_retry(
             prepared_messages,
             model_settings,

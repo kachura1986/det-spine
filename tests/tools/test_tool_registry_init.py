@@ -181,6 +181,70 @@ def test_registry_rejects_non_positive_limits(
 
 
 @pytest.mark.parametrize(
+    "bad_name",
+    ["", "   ", "\n\t ", None, 123, ["echo"]],
+    ids=["empty", "spaces", "whitespace", "none", "int", "list"],
+)
+def test_tool_rejects_invalid_name_first(bad_name: Any):
+    """Tool.__post_init__ rejects blank or non-string name with ValueError before validating other fields."""
+    with pytest.raises(ValueError, match="Tool name must be a non-empty string"):
+        Tool(
+            name=bad_name,
+            description=123,  # type: ignore[arg-type]
+            fn=echo_fn,
+            args_model=object(),  # type: ignore[arg-type]
+            truncate="false",  # type: ignore[arg-type]
+            concurrency_safe=1,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_description",
+    [None, 123, ["desc"], b"desc"],
+    ids=["none", "int", "list", "bytes"],
+)
+def test_tool_validates_description_type_and_allows_empty_str(bad_description: Any):
+    """Tool.__post_init__ allows empty string description and rejects non-str values with TypeError."""
+    empty_desc_tool = Tool(name="empty_desc", description="", fn=echo_fn, args_model=EchoArgs)
+    assert empty_desc_tool.description == ""
+
+    with pytest.raises(TypeError, match="description must be a str"):
+        Tool(
+            name="bad_desc",
+            description=bad_description,
+            fn=echo_fn,
+            args_model=EchoArgs,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_args_model",
+    [EchoArgs(), None, "EchoArgs", 123, object(), dict, int, object],
+    ids=[
+        "model_instance",
+        "none",
+        "str",
+        "int_value",
+        "object_instance",
+        "dict_type",
+        "int_type",
+        "object_type",
+    ],
+)
+@pytest.mark.parametrize("strict_mode", [None, False], ids=["strict_none", "strict_false"])
+def test_tool_rejects_invalid_args_model(bad_args_model: Any, strict_mode: bool | None):
+    """Tool.__post_init__ rejects BaseModel instances and non-BaseModel types/objects even when strict is None or False."""
+    with pytest.raises(TypeError, match="args_model must be a Pydantic BaseModel subclass"):
+        Tool(
+            name="bad_args_model",
+            description="",
+            fn=echo_fn,
+            args_model=bad_args_model,
+            strict=strict_mode,
+        )
+
+
+@pytest.mark.parametrize(
     "kwargs,expected_param",
     [
         ({"timeout_seconds": 0}, "timeout_seconds"),
@@ -197,6 +261,11 @@ def test_tool_rejects_invalid_limits(kwargs, expected_param: str):
 @pytest.mark.parametrize(
     ("flag_name", "bad_value", "expected_match"),
     [
+        ("truncate", 1, "truncate must be a bool"),
+        ("truncate", 0, "truncate must be a bool"),
+        ("truncate", "true", "truncate must be a bool"),
+        ("truncate", "false", "truncate must be a bool"),
+        ("truncate", None, "truncate must be a bool"),
         ("concurrency_safe", 1, "concurrency_safe must be a bool"),
         ("concurrency_safe", 0, "concurrency_safe must be a bool"),
         ("concurrency_safe", "true", "concurrency_safe must be a bool"),
@@ -210,6 +279,11 @@ def test_tool_rejects_invalid_limits(kwargs, expected_param: str):
         ("strict", "true", "strict must be a bool or None"),
     ],
     ids=[
+        "truncate_int_1",
+        "truncate_int_0",
+        "truncate_str_true",
+        "truncate_str_false",
+        "truncate_none",
         "concurrency_safe_int_1",
         "concurrency_safe_int_0",
         "concurrency_safe_str",
@@ -224,9 +298,9 @@ def test_tool_rejects_invalid_limits(kwargs, expected_param: str):
     ],
 )
 def test_tool_rejects_non_bool_flags(flag_name: str, bad_value: Any, expected_match: str):
-    """Tool.__post_init__ rejects non-bool concurrency_safe, takes_context, and strict flags with TypeError."""
+    """Tool.__post_init__ rejects non-bool truncate, concurrency_safe, takes_context, and strict flags with TypeError."""
     default_tool = Tool(name="default_tool", description="", fn=echo_fn, args_model=EchoArgs)
-    expected_default = None if flag_name == "strict" else False
+    expected_default = True if flag_name == "truncate" else (None if flag_name == "strict" else False)
     assert getattr(default_tool, flag_name) is expected_default
 
     with pytest.raises(TypeError, match=expected_match):

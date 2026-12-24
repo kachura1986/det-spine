@@ -67,6 +67,7 @@ _CORE_NON_PROVIDER_FORBIDDEN = frozenset({
 _SHARED_INTERNAL_MODULES = frozenset({
     'det_spine._context',
     'det_spine._utils',
+    'det_spine._version',
 })
 
 LAYER_ISOLATION_RULES: tuple[tuple[str, tuple[str, ...], frozenset[str]], ...] = (
@@ -128,15 +129,18 @@ def test_package_version_matches_pyproject_and_metadata() -> None:
     assert det_spine.__version__ == importlib.metadata.version('det-spine')
 
 
-def test_public_exports_include_0_10_x_symbols_without_duplicates() -> None:
-    """det_spine.__all__ and det_spine.domain.__all__ have no duplicates and expose all 0.10.x public symbols."""
+def test_public_exports_resolve_without_duplicates() -> None:
+    """det_spine.__all__ and det_spine.domain.__all__ have no duplicates and resolve every exported public symbol."""
     assert len(det_spine.__all__) == len(set(det_spine.__all__))
 
     expected_root_exports = {
         # Streaming & events
         'AgentEvent',
         'AgentEventStream',
+        'DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS',
         'DEFAULT_EVENT_QUEUE_SIZE',
+        'DEFAULT_EVENT_SINK_TIMEOUT_SECONDS',
+        'EVENT_SCHEMA_VERSION',
         'EventSink',
         'FinalizingEvent',
         'FinishedEvent',
@@ -146,6 +150,8 @@ def test_public_exports_include_0_10_x_symbols_without_duplicates() -> None:
         'StreamingAgentRunner',
         'ToolFinishedEvent',
         'ToolStartedEvent',
+        'emit_agent_event',
+        'validate_event_sink',
         # Postconditions
         'AsyncPostcondition',
         'PostconditionFn',
@@ -157,19 +163,25 @@ def test_public_exports_include_0_10_x_symbols_without_duplicates() -> None:
         'DEFAULT_MAX_ATTACHMENT_BYTES',
         'TemporaryFailureLogLevel',
         'snapshot_initial_messages_async',
+        'validate_initial_messages',
+        # Tracing
+        'TRACE_SCHEMA_VERSION',
     }
     missing_root = expected_root_exports - set(det_spine.__all__)
-    assert not missing_root, f'Missing 0.10.x exports in det_spine.__all__: {sorted(missing_root)}'
+    assert not missing_root, f'Missing expected exports in det_spine.__all__: {sorted(missing_root)}'
 
-    for name in expected_root_exports:
+    for name in det_spine.__all__:
         assert hasattr(det_spine, name), f'det_spine.{name} could not be resolved'
 
     assert len(det_spine.domain.__all__) == len(set(det_spine.domain.__all__))
 
     expected_domain_exports = {
+        'DEFAULT_EVENT_SINK_TIMEOUT_SECONDS',
+        'EVENT_SCHEMA_VERSION',
         'LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES',
         'StagedMessagesSnapshot',
         'emit_agent_event',
+        'guard_event_sink',
         'parse_user_content_mapping',
         'resolve_postcondition_name',
         'stage_initial_messages',

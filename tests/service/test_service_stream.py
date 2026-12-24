@@ -26,6 +26,9 @@ from _testing import (
 from pydantic_ai.messages import BinaryContent
 
 from det_spine import (
+    DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS,
+    DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
+    TRACE_SCHEMA_VERSION,
     AgentPolicy,
     AgentQueueTimeoutError,
     AgentResult,
@@ -75,6 +78,8 @@ async def test_plain_agent_runner_emits_service_level_events_in_run_and_stream(s
     assert sink.events[1].result == run_res
 
     assert DEFAULT_EVENT_QUEUE_SIZE == 64
+    assert DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS == 30.0
+    assert DEFAULT_EVENT_SINK_TIMEOUT_SECONDS == 5.0
     streamed: list[AgentEvent] = []
     async with service.stream([user_msg("via-stream")]) as stream:
         assert isinstance(stream, AgentEventStream)
@@ -100,6 +105,69 @@ def test_stream_rejects_invalid_max_queue_size_synchronously(service_kwargs, bad
         service.stream([user_msg()], max_queue_size=bad_queue_size)
 
 
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [0, -1.0, True, False, float("nan"), float("inf"), float("-inf"), "1.0"],
+    ids=["zero", "neg", "bool_true", "bool_false", "nan", "inf", "neg_inf", "str"],
+)
+def test_service_and_stream_validate_sink_and_queue_put_timeouts_fail_fast(
+        service_kwargs,
+        bad_timeout: Any,
+):
+    """AgentService.__init__ validates sink_timeout_seconds (including runner inheritance) and stream() validates queue_put_timeout_seconds synchronously."""
+    with pytest.raises(ValueError, match="sink_timeout_seconds"):
+        AgentService(**service_kwargs, semaphore=asyncio.Semaphore(1), sink_timeout_seconds=bad_timeout)
+
+    class _BadTimeoutRunner(FakeRunner):
+        sink_timeout_seconds = bad_timeout
+
+    with pytest.raises(ValueError, match="runner.sink_timeout_seconds"):
+        AgentService(
+            **{**service_kwargs, "runner": _BadTimeoutRunner()},
+            semaphore=asyncio.Semaphore(1),
+        )
+
+    service = AgentService(**service_kwargs, semaphore=asyncio.Semaphore(1))
+    with pytest.raises(ValueError, match="queue_put_timeout_seconds"):
+        service.stream([user_msg()], queue_put_timeout_seconds=bad_timeout)
+
+
+def test_service_inherits_runner_sink_timeout_seconds_and_allows_explicit_override(service_kwargs):
+    """AgentService defaults to runner.sink_timeout_seconds when present, else DEFAULT_EVENT_SINK_TIMEOUT_SECONDS, and allows explicit override including None."""
+    plain_svc = AgentService(**service_kwargs, semaphore=asyncio.Semaphore(1))
+    assert plain_svc._sink_timeout_seconds == DEFAULT_EVENT_SINK_TIMEOUT_SECONDS
+
+    runner_with_custom = build_pydantic_runner(
+        model=make_text_model("ok", repeat_last=True),
+        tools=[],
+        registry=ToolRegistry([]),
+        policy=AgentPolicy(empty_limit=1, repeat_limit=1),
+        max_steps=1,
+        sink_timeout_seconds=1.25,
+    )
+    assert runner_with_custom.sink_timeout_seconds == 1.25
+
+    inherited_svc = AgentService(
+        **{**service_kwargs, "runner": runner_with_custom},
+        semaphore=asyncio.Semaphore(1),
+    )
+    assert inherited_svc._sink_timeout_seconds == 1.25
+
+    overridden_none = AgentService(
+        **{**service_kwargs, "runner": runner_with_custom},
+        semaphore=asyncio.Semaphore(1),
+        sink_timeout_seconds=None,
+    )
+    assert overridden_none._sink_timeout_seconds is None
+
+    overridden_val = AgentService(
+        **{**service_kwargs, "runner": runner_with_custom},
+        semaphore=asyncio.Semaphore(1),
+        sink_timeout_seconds=0.5,
+    )
+    assert overridden_val._sink_timeout_seconds == 0.5
+
+
 async def test_stream_and_run_event_sink_validate_before_semaphore_and_trace(service_kwargs, trace_writer):
     """Invalid stream() arguments and invalid/synchronous run(event_sink=...) fail before slot acquisition and Trace creation."""
     runner = FakeRunner()
@@ -123,6 +191,8 @@ async def test_stream_and_run_event_sink_validate_before_semaphore_and_trace(ser
             service.stream([user_msg()], metadata=["bad"])  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="explicit postcondition override"):
             service.stream([user_msg()], postcondition_name="orphan")
+        with pytest.raises(ValueError, match="queue_put_timeout_seconds"):
+            service.stream([user_msg()], queue_put_timeout_seconds=0)
         with pytest.raises(TypeError, match="event_sink"):
             await service.run([user_msg()], event_sink="not-a-sink")  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="event_sink"):
@@ -210,7 +280,7 @@ async def test_stream_lazy_start_aclose_before_iteration_skips_semaphore_and_tra
 
 
 async def test_failing_event_sink_is_fail_open_without_affecting_budget_or_trace(trace_writer, caplog):
-    """A raising EventSink does not abort the run or alter Budget or JSONL Trace records."""
+    """A raising EventSink does not abort the run, deduplicates per-run WARNING logs, and leaves Budget and Trace intact."""
     runner = build_pydantic_runner(
         model=make_text_model("ok-despite-sink"),
         tools=[],
@@ -218,11 +288,12 @@ async def test_failing_event_sink_is_fail_open_without_affecting_budget_or_trace
         policy=AgentPolicy(empty_limit=1, repeat_limit=1),
         max_steps=2,
     )
+    limits = make_budget_limits(max_steps=2, max_seconds=10.0, max_tokens=2000, max_cost=0.0)
     service = AgentService(
         runner=runner,
         system_prompt="sys",
         trace_writer=trace_writer,
-        budget_limits=make_budget_limits(max_steps=2, max_seconds=10.0, max_tokens=2000, max_cost=0.0),
+        budget_limits=limits,
         semaphore=asyncio.Semaphore(1),
         agent_name="resilient_agent",
     )
@@ -239,12 +310,89 @@ async def test_failing_event_sink_is_fail_open_without_affecting_budget_or_trace
     assert sink.calls == 3  # run_started, step_started, finished
     assert result.trace_path is not None
     records = read_jsonl(result.trace_path)
-    assert [r["t"] for r in records] == ["step", "finish"]
-    assert len([r for r in caplog.records if getattr(r, "error_code", None) == "event_sink_error"]) == 3
+    assert [r["t"] for r in records] == ["start", "step", "finish"]
+    assert all(r["schema_version"] == TRACE_SCHEMA_VERSION for r in records)
+    assert records[0]["model"] == "fake"
+    assert records[0]["budget_limits"] == limits.model_dump()
+
+    sink_errors = [r for r in caplog.records if getattr(r, "error_code", None) == "event_sink_error"]
+    suppressed = [r for r in caplog.records if getattr(r, "error_code", None) == "event_sink_errors_suppressed"]
+    assert len(sink_errors) == 1
+    assert sink_errors[0].exc_info is not None
+    assert len(suppressed) == 1
+    assert suppressed[0].exc_info is None
+    assert suppressed[0].suppressed_count == 2
+    assert suppressed[0].agent == "resilient_agent"
+
+
+async def test_plain_runner_event_sink_antispam_and_timeout_fail_open(service_kwargs, trace_writer, caplog):
+    """Plain AgentRunner (FakeRunner) applies per-run anti-spam and sink_timeout_seconds fail-open without leaking resources."""
+    global_sem = asyncio.Semaphore(1)
+    agent_sem = asyncio.Semaphore(1)
+
+    # (A) Failing sink on FakeRunner: 2 calls (run_started, finished) -> 1 error + 1 summary(suppressed_count=1)
+    service_fail = AgentService(
+        **{**service_kwargs, "runner": FakeRunner()},
+        semaphore=global_sem,
+        agent_semaphore=agent_sem,
+        agent_name="plain_antispam",
+    )
+    failing_sink = FailingEventSink()
+    with caplog.at_level(logging.WARNING, logger="det_spine.domain.events"):
+        res_fail = await service_fail.run([user_msg("hi")], event_sink=failing_sink)
+
+    assert res_fail.answer == "ok"
+    assert failing_sink.calls == 2
+    sink_errors = [r for r in caplog.records if getattr(r, "error_code", None) == "event_sink_error"]
+    suppressed = [r for r in caplog.records if getattr(r, "error_code", None) == "event_sink_errors_suppressed"]
+    assert len(sink_errors) == 1
+    assert sink_errors[0].exc_info is not None
+    assert len(suppressed) == 1
+    assert suppressed[0].exc_info is None
+    assert suppressed[0].suppressed_count == 1
+    assert suppressed[0].agent == "plain_antispam"
+
+    # (B) Hanging sink on FakeRunner cut off by sink_timeout_seconds on both boundary events
+    class _HangingEventSink:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def on_event(self, event: AgentEvent) -> None:
+            del event
+            self.calls += 1
+            await asyncio.Event().wait()
+
+    caplog.clear()
+    hanging_sink = _HangingEventSink()
+    service_hang = AgentService(
+        **{**service_kwargs, "runner": FakeRunner()},
+        semaphore=global_sem,
+        agent_semaphore=agent_sem,
+        agent_name="plain_timeout",
+        sink_timeout_seconds=0.03,
+    )
+    with assert_no_resource_warnings():
+        with caplog.at_level(logging.WARNING, logger="det_spine.domain.events"):
+            res_hang = await asyncio.wait_for(
+                service_hang.run([user_msg("hi")], event_sink=hanging_sink),
+                timeout=1.0,
+            )
+
+    assert res_hang.answer == "ok"
+    assert hanging_sink.calls == 2
+    assert [r.error_code for r in caplog.records] == ["event_sink_error", "event_sink_errors_suppressed"]
+    assert caplog.records[0].exc_info is not None
+    assert issubclass(caplog.records[0].exc_info[0], TimeoutError)
+    assert caplog.records[1].suppressed_count == 1
+    assert caplog.records[1].exc_info is None
+    await assert_free_slots(agent_sem, 1)
+    await assert_free_slots(global_sem, 1)
+    assert trace_writer.flush()
+    assert not trace_writer._active_runs
 
 
 # ---------------------------------------------------------------------------
-# Backpressure, early cancellation, errors & BaseException propagation
+# Backpressure, stalled-consumer timeout, early cancellation, errors & BaseException propagation
 # ---------------------------------------------------------------------------
 
 async def test_stream_backpressure_with_max_queue_size_1_preserves_finished_event(service_kwargs):
@@ -303,6 +451,271 @@ async def test_stream_backpressure_with_max_queue_size_1_preserves_finished_even
     assert isinstance(received[-1], FinishedEvent)
     assert received[-1].status == "completed"
     assert stream.result == received[-1].result
+
+
+async def test_stream_internal_queue_sink_is_not_cut_off_by_short_runner_sink_timeout(trace_writer):
+    """AgentService.stream() guards _QueueEventSink with timeout_seconds=None so runner.sink_timeout_seconds does not drop backpressured events."""
+    runner = build_pydantic_runner(
+        model=make_text_model("slow-consumer-ok"),
+        tools=[],
+        registry=ToolRegistry([]),
+        policy=AgentPolicy(empty_limit=1, repeat_limit=1),
+        max_steps=2,
+        sink_timeout_seconds=0.02,
+    )
+    service = AgentService(
+        runner=runner,
+        system_prompt="sys",
+        trace_writer=trace_writer,
+        budget_limits=make_budget_limits(max_steps=2, max_seconds=10.0, max_tokens=2000, max_cost=0.0),
+        semaphore=asyncio.Semaphore(1),
+        agent_name="slow_consumer_agent",
+    )
+
+    received: list[AgentEvent] = []
+    async with service.stream(
+            [user_msg("hi")],
+            max_queue_size=1,
+            queue_put_timeout_seconds=2.0,
+    ) as stream:
+        first = await stream.__anext__()
+        received.append(first)
+        # Pause longer than runner.sink_timeout_seconds (0.02s) but well below queue_put_timeout_seconds (2.0s)
+        await asyncio.sleep(0.06)
+        async for ev in stream:
+            received.append(ev)
+
+    assert [ev.kind for ev in received] == ["run_started", "step_started", "finished"]
+    assert stream.result is not None
+    assert stream.result.answer == "slow-consumer-ok"
+
+
+async def test_stream_queue_put_timeout_mid_producer_aborts_and_frees_resources(service_kwargs, trace_writer):
+    """Stalling a stream consumer mid-run trips queue_put_timeout_seconds, cancels producer, frees both semaphores and Trace, and raises TimeoutError on next read."""
+    producer_cancelled = asyncio.Event()
+    producer_done = asyncio.Event()
+
+    class _FloodStreamingRunner:
+        async def run(self, task: Task, *, trace: Trace) -> AgentResult:
+            del task, trace
+            return fake_result()
+
+        async def run_streaming(self, task: Task, *, trace: Trace, event_sink: EventSink) -> AgentResult:
+            del task
+            await emit_agent_event(event_sink, RunStartedEvent(run_id=trace.run_id, agent_name=trace.agent_name))
+            try:
+                for step in range(1, 10):
+                    await emit_agent_event(
+                        event_sink,
+                        StepStartedEvent(run_id=trace.run_id, agent_name=trace.agent_name, step=step),
+                    )
+            except asyncio.CancelledError:
+                producer_cancelled.set()
+                raise
+            return fake_result()
+
+    global_sem = asyncio.Semaphore(1)
+    agent_sem = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": _FloodStreamingRunner()},
+        semaphore=global_sem,
+        agent_semaphore=agent_sem,
+        agent_name="stalled_mid_agent",
+    )
+
+    with assert_no_resource_warnings():
+        with bind_run_id("outer-stalled-mid"):
+            async with service.stream(
+                    [user_msg("stall-mid")],
+                    max_queue_size=1,
+                    queue_put_timeout_seconds=0.05,
+            ) as stream:
+                first = await stream.__anext__()
+                assert isinstance(first, RunStartedEvent)
+                assert stream._task is not None
+                stream._task.add_done_callback(lambda _t: producer_done.set())
+
+                # Consumer stops reading; producer fills queue(1) with step 1 and times out putting step 2
+                await asyncio.wait_for(producer_done.wait(), timeout=2.0)
+
+                assert producer_cancelled.is_set() is True
+                await assert_free_slots(agent_sem, 1)
+                await assert_free_slots(global_sem, 1)
+                assert trace_writer.flush()
+                assert not trace_writer._active_runs
+                assert get_current_run_id() == "outer-stalled-mid"
+
+                # Waking consumer immediately gets TimeoutError and closes stream without hanging
+                with pytest.raises(TimeoutError, match="consumer stopped reading"):
+                    await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+                assert stream.closed is True
+
+    assert get_current_run_id() is None
+    await assert_free_slots(agent_sem, 1)
+    await assert_free_slots(global_sem, 1)
+    assert trace_writer.flush()
+    assert not trace_writer._active_runs
+
+
+async def test_stream_queue_put_timeout_on_stream_end_sentinel_frees_resources_and_raises(service_kwargs, trace_writer):
+    """Stalling when the queue is full before _STREAM_END trips queue_put_timeout_seconds, cleans up resources, and raises TimeoutError on next read."""
+    producer_done = asyncio.Event()
+    global_sem = asyncio.Semaphore(1)
+    agent_sem = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": FakeRunner()},
+        semaphore=global_sem,
+        agent_semaphore=agent_sem,
+        agent_name="stalled_end_agent",
+    )
+
+    with assert_no_resource_warnings():
+        async with service.stream(
+                [user_msg("stall-end")],
+                max_queue_size=1,
+                queue_put_timeout_seconds=0.05,
+        ) as stream:
+            # Consume RunStartedEvent; producer puts FinishedEvent into the 1-slot queue, finishes run,
+            # releases semaphores & Trace, then blocks on queue.put(_STREAM_END) until timeout.
+            first = await stream.__anext__()
+            assert isinstance(first, RunStartedEvent)
+            assert stream._task is not None
+            stream._task.add_done_callback(lambda _t: producer_done.set())
+
+            await asyncio.wait_for(producer_done.wait(), timeout=2.0)
+
+            await assert_free_slots(agent_sem, 1)
+            await assert_free_slots(global_sem, 1)
+            assert trace_writer.flush()
+            assert not trace_writer._active_runs
+
+            with pytest.raises(TimeoutError, match="stream end sentinel"):
+                await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+            assert stream.closed is True
+
+    await assert_free_slots(agent_sem, 1)
+    await assert_free_slots(global_sem, 1)
+    assert trace_writer.flush()
+    assert not trace_writer._active_runs
+
+
+@pytest.mark.parametrize(
+    ("timeout_path", "expected_match"),
+    [
+        ("on_event", "consumer stopped reading"),
+        ("sentinel", "stream end sentinel"),
+    ],
+    ids=["on_event_timeout_race", "stream_end_sentinel_timeout_race"],
+)
+async def test_stream_queue_put_timeout_race_wakes_consumer_without_deadlock(
+        service_kwargs,
+        trace_writer,
+        monkeypatch: pytest.MonkeyPatch,
+        timeout_path: Literal["on_event", "sentinel"],
+        expected_match: str,
+):
+    """Deterministically reproduce single-tick drain/timeout interleaving so consumer wakes with TimeoutError instead of hanging in queue.get()."""
+    put_timeout_seconds = 10.0
+    real_queue_cls = asyncio.Queue
+    real_timeout = asyncio.timeout
+    captured_timeouts: list[asyncio.Timeout] = []
+    put_blocked = asyncio.Event()
+    race_queues: list[Any] = []
+
+    def _spy_timeout(delay: float | None) -> asyncio.Timeout:
+        cm = real_timeout(delay)
+        if delay == put_timeout_seconds:
+            captured_timeouts.append(cm)
+        return cm
+
+    class _RaceQueue(real_queue_cls):  # type: ignore[valid-type,misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.armed = False
+            self.fired = False
+            race_queues.append(self)
+
+        async def put(self, item: Any) -> None:
+            if self.full():
+                put_blocked.set()
+            await super().put(item)
+
+        def get_nowait(self) -> Any:
+            if self.armed and not self.fired:
+                self.fired = True
+                # Expire the producer's timeout BEFORE super().get_nowait() wakes the putter,
+                # so timeout cancellation runs ahead of producer._step in the same event-loop turn
+                # while this get_nowait() leaves the queue empty for the consumer's next __anext__().
+                captured_timeouts[-1].reschedule(0.0)
+            return super().get_nowait()
+
+    class _FloodStreamingRunner:
+        async def run(self, task: Task, *, trace: Trace) -> AgentResult:
+            del task, trace
+            return fake_result()
+
+        async def run_streaming(self, task: Task, *, trace: Trace, event_sink: EventSink) -> AgentResult:
+            del task
+            await emit_agent_event(event_sink, RunStartedEvent(run_id=trace.run_id, agent_name=trace.agent_name))
+            for step in range(1, 5):
+                await emit_agent_event(
+                    event_sink,
+                    StepStartedEvent(run_id=trace.run_id, agent_name=trace.agent_name, step=step),
+                )
+            return fake_result()
+
+    runner: Any = _FloodStreamingRunner() if timeout_path == "on_event" else FakeRunner()
+    global_sem = asyncio.Semaphore(1)
+    agent_sem = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=global_sem,
+        agent_semaphore=agent_sem,
+        agent_name=f"race_{timeout_path}_agent",
+    )
+
+    monkeypatch.setattr(asyncio, "Queue", _RaceQueue)
+    monkeypatch.setattr(asyncio, "timeout", _spy_timeout)
+
+    with assert_no_resource_warnings():
+        async with service.stream(
+                [user_msg(f"race-{timeout_path}")],
+                max_queue_size=1,
+                queue_put_timeout_seconds=put_timeout_seconds,
+        ) as stream:
+            first = await stream.__anext__()
+            assert isinstance(first, RunStartedEvent)
+
+            # Wait deterministically until the producer is suspended inside queue.put() on a full queue
+            await asyncio.wait_for(put_blocked.wait(), timeout=2.0)
+            while not stream._queue._putters:  # type: ignore[attr-defined]
+                await asyncio.sleep(0)
+
+            assert len(race_queues) == 1
+            assert captured_timeouts
+            race_queues[0].armed = True
+
+            # Use real_timeout (no new Task / no intervening yield) so the second __anext__()
+            # enters await self._queue.get() in the exact same loop turn while state.error is still None.
+            async with real_timeout(1.0):
+                drained = await stream.__anext__()
+                if timeout_path == "on_event":
+                    assert isinstance(drained, StepStartedEvent)
+                else:
+                    assert isinstance(drained, FinishedEvent)
+                assert stream._state.error is None
+                assert stream._queue.empty()
+
+                with pytest.raises(TimeoutError, match=expected_match):
+                    await stream.__anext__()
+
+            assert stream.closed is True
+
+    assert get_current_run_id() is None
+    await assert_free_slots(agent_sem, 1)
+    await assert_free_slots(global_sem, 1)
+    assert trace_writer.flush()
+    assert not trace_writer._active_runs
 
 
 @pytest.mark.parametrize("close_mode", ["async_with", "aclosing"])
@@ -401,7 +814,8 @@ async def test_stream_unhandled_runner_exception_emits_failed_event_and_reraises
     assert trace.path is not None
     assert secret_msg not in trace.path.read_text(encoding="utf-8")
     records = read_jsonl(trace.path)
-    assert len(records) == 1 and records[0]["t"] == "unexpected_error"
+    assert [r["t"] for r in records] == ["start", "unexpected_error"]
+    assert all(r["schema_version"] == TRACE_SCHEMA_VERSION for r in records)
     await assert_free_slots(semaphore, 1)
 
 
@@ -449,11 +863,13 @@ async def test_stream_propagates_non_exception_base_exception_to_consumer(servic
     assert trace.path is not None
     assert secret_msg not in trace.path.read_text(encoding="utf-8")
     records = read_jsonl(trace.path)
-    assert len(records) == 1
-    assert records[0]["t"] == "unexpected_error"
-    assert records[0]["kind"] == "_CustomFatalBaseError"
-    assert records[0]["message_hash"] == stable_hash(secret_msg)
-    assert records[0]["message_chars"] == len(secret_msg)
+    assert [r["t"] for r in records] == ["start", "unexpected_error"]
+    assert all(r["schema_version"] == TRACE_SCHEMA_VERSION for r in records)
+    unexpected = records[1]
+    assert unexpected["t"] == "unexpected_error"
+    assert unexpected["kind"] == "_CustomFatalBaseError"
+    assert unexpected["message_hash"] == stable_hash(secret_msg)
+    assert unexpected["message_chars"] == len(secret_msg)
 
     await assert_free_slots(agent_sem, 1)
     await assert_free_slots(global_sem, 1)

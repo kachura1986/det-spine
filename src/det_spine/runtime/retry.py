@@ -24,7 +24,7 @@ __all__ = [
     'retry_backoff',
 ]
 
-RetryFailureKind = Literal['budget_exhausted', 'budget_time', 'llm_timeout', 'llm_transient', 'llm_error']
+type RetryFailureKind = Literal['budget_exhausted', 'budget_time', 'llm_timeout', 'llm_transient', 'llm_error']
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,18 +44,12 @@ class RetryFailure:
     latency_ms: int
 
 
-def retry_backoff(
-        remaining_seconds: float,
-        settings: RetrySettings = DEFAULT_RETRY_SETTINGS,
-) -> float:
+def retry_backoff(remaining_seconds: float, settings: RetrySettings = DEFAULT_RETRY_SETTINGS) -> float:
     """Return retry backoff in seconds, capped at ``remaining_seconds / 4``."""
     return min(settings.backoff_seconds, remaining_seconds / 4)
 
 
-def has_retry_budget(
-        budget: Budget,
-        settings: RetrySettings = DEFAULT_RETRY_SETTINGS,
-) -> bool:
+def has_retry_budget(budget: Budget, settings: RetrySettings = DEFAULT_RETRY_SETTINGS) -> bool:
     """Return True if wall-clock and token budgets allow a retry (ignores step limit)."""
     remaining = budget.remaining_seconds()
     backoff = retry_backoff(remaining, settings)

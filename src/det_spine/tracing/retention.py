@@ -5,6 +5,9 @@ from pathlib import Path
 
 from .._utils import validate_non_negative_finite_number, validate_non_negative_int
 
+# Per-run disk bound: once exceeded, further records are dropped after one `truncated_at_bytes` marker
+MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+
 # Count cap: maximum number of trace files to keep in runs_dir
 MAX_TRACE_FILES = 500
 

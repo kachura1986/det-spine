@@ -1,7 +1,7 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from .._utils import is_async_callable, is_non_empty_str, validate_positive_finite_number
 from .tool import Tool
@@ -128,7 +128,7 @@ class Toolset:
             )
 
     @classmethod
-    def static(cls, name: str, tools: Sequence[Tool]) -> 'Toolset':
+    def static(cls, name: str, tools: Sequence[Tool]) -> Self:
         """Create a static toolset whose tools are always visible on every step."""
         return cls(
             name=name,
@@ -148,7 +148,7 @@ class Toolset:
             resolve_timeout_seconds: float | None = None,
             fallback_tools: Sequence[str] = (),
             on_resolve_error: Literal['fallback', 'fail'] = 'fallback',
-    ) -> 'Toolset':
+    ) -> Self:
         """Create a dynamic toolset supporting deferred pull activation, push resolution, or both."""
         return cls(
             name=name,

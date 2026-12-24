@@ -305,6 +305,8 @@ async def finalize_after_max_steps(
             system_prompt=context_window.system,
             known_tools=(),
             dropped_msgs=context_window.dropped_msgs,
+            window_chars=context_window.window_chars,
+            tool_schema_chars=0,
         )
     except Exception as trace_exc:  # noqa: BLE001
         log_internal_exception('Failed to write finalize trace.', trace_exc, step=budget.steps)

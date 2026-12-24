@@ -130,11 +130,13 @@ def test_active_incomplete_tool_turn_is_preserved_when_middle_turns_drop() -> No
 
 def test_prepare_model_history_tracks_dropped_msgs_across_trimming_cases() -> None:
     """prepare_model_history records exact dropped canonical message counts while trim_model_messages keeps list signature."""
-    # (A) Empty history -> dropped_msgs == 0
+    # (A) Empty history -> dropped_msgs == 0, window_chars == 0, tool_schema_chars == 0
     trimmed_empty, win_empty = prepare_model_history([], system_prompt=SYSTEM)
     assert trimmed_empty == []
     assert win_empty.messages == []
     assert win_empty.dropped_msgs == 0
+    assert win_empty.window_chars == 0
+    assert win_empty.tool_schema_chars == 0
 
     # (B) Untrimmed history (even with discarded placeholder filtered out) -> dropped_msgs == 0
     discarded = _discarded_model_response(assistant_resp('ignored'))
@@ -142,6 +144,7 @@ def test_prepare_model_history_tracks_dropped_msgs_across_trimming_cases() -> No
     _, win_short = prepare_model_history(short_history, system_prompt=SYSTEM)
     assert len(win_short.messages) == 2
     assert win_short.dropped_msgs == 0
+    assert win_short.window_chars == sum(cw_mod.estimate_message_size(m) for m in win_short.messages)
 
     # (C) Dropping a middle tool group (4 canonical msgs) + plain middle turn (2 canonical msgs) -> dropped_msgs == 6
     multi_turn: list[ModelMessage] = [
@@ -159,11 +162,14 @@ def test_prepare_model_history_tracks_dropped_msgs_across_trimming_cases() -> No
     trimmed_mid, win_mid = prepare_model_history(multi_turn, system_prompt=SYSTEM, limits=limits_drop_mid)
     assert trimmed_mid == [multi_turn[0], multi_turn[1], multi_turn[-1]]
     assert win_mid.dropped_msgs == 6
+    assert win_mid.window_chars == sum(
+        cw_mod.estimate_message_size(m, limits=limits_drop_mid) for m in win_mid.messages)
     assert trim_model_messages(multi_turn, system_prompt=SYSTEM, limits=limits_drop_mid) == trimmed_mid
 
     # Re-trimming an already-trimmed window reports dropped_msgs == 0
     _, win_idempotent = prepare_model_history(trimmed_mid, system_prompt=SYSTEM, limits=limits_drop_mid)
     assert win_idempotent.dropped_msgs == 0
+    assert win_idempotent.window_chars == win_mid.window_chars
 
     # (D) Soft-pinned group 0 dropped -> dropped_msgs counts group 0's canonical messages (2)
     soft_pin_history: list[ModelMessage] = [
@@ -179,6 +185,68 @@ def test_prepare_model_history_tracks_dropped_msgs_across_trimming_cases() -> No
     )
     assert trimmed_g0 == [soft_pin_history[2], soft_pin_history[3]]
     assert win_g0.dropped_msgs == 2
+
+
+def test_prepare_model_history_and_trim_account_for_tool_schema_chars_and_window_chars() -> None:
+    """tool_schema_chars reduces history headroom consistently across prepare_model_history and trim_model_messages while keeping window_chars exact."""
+    limits = ContextLimits(max_estimated_chars=1_000, reserved_output_chars=200)
+    # after_system = 800 - len(SYSTEM) = 776 chars
+    history: list[ModelMessage] = [
+        user_req('0' * 100),
+        assistant_resp('a' * 100),
+        user_req('m' * 200),
+        assistant_resp('b' * 200),
+        user_req('L' * 100),
+    ]
+
+    # Without tool_schema_chars all 700 chars of history fit
+    trimmed_all, win_all = prepare_model_history(history, system_prompt=SYSTEM, limits=limits, tool_schema_chars=0)
+    assert trimmed_all == history
+    assert win_all.dropped_msgs == 0
+    assert win_all.window_chars == 700
+    assert win_all.tool_schema_chars == 0
+
+    # With tool_schema_chars=400, history headroom shrinks to 376 chars -> middle turn (400 chars) drops
+    trimmed_tight, win_tight = prepare_model_history(
+        history,
+        system_prompt=SYSTEM,
+        limits=limits,
+        tool_schema_chars=400,
+    )
+    assert trimmed_tight == [history[0], history[1], history[4]]
+    assert win_tight.dropped_msgs == 2
+    assert win_tight.window_chars == 300
+    assert win_tight.tool_schema_chars == 400
+    assert win_tight.window_chars == sum(cw_mod.estimate_message_size(m, limits=limits) for m in win_tight.messages)
+    assert trim_model_messages(
+        history,
+        system_prompt=SYSTEM,
+        limits=limits,
+        tool_schema_chars=400,
+    ) == trimmed_tight
+
+    # Exhausting headroom via tool_schema_chars raises tool_schemas_too_large in both helpers
+    for fn in (prepare_model_history, trim_model_messages):
+        with pytest.raises(ContextOverflow) as exc_info:
+            fn(history, system_prompt=SYSTEM, limits=limits, tool_schema_chars=800)
+        assert exc_info.value.code == 'tool_schemas_too_large'
+
+    # Invalid tool_schema_chars fails fast with ValueError
+    for fn in (prepare_model_history, trim_model_messages):
+        with pytest.raises(ValueError, match='tool_schema_chars'):
+            fn(history, system_prompt=SYSTEM, limits=limits, tool_schema_chars=-1)
+
+    # window_chars stays exact even when _preserve_system_prompt_parts changes message count (len(preserved) != len(trimmed))
+    sys_part = SystemPromptPart(content='base system')
+    dup_sys_history: list[ModelMessage] = [
+        ModelRequest(parts=[sys_part]),
+        ModelRequest(parts=[sys_part, UserPromptPart(content='hello')]),
+        assistant_resp('world'),
+    ]
+    trimmed_sys, win_sys = prepare_model_history(dup_sys_history, system_prompt=SYSTEM, limits=limits)
+    assert len(trimmed_sys) == 2
+    assert win_sys.window_chars == sum(cw_mod.estimate_message_size(m, limits=limits) for m in win_sys.messages)
+    assert win_sys.window_chars == len('hello') + len('world')
 
 
 async def test_prepare_model_history_and_multistep_run_hash_binary_content_once(
@@ -528,24 +596,33 @@ def _pydantic_tool_histories(draw: st.DrawFn) -> list[ModelMessage]:
 @given(
     history=_pydantic_tool_histories(),
     max_messages=st.integers(min_value=1, max_value=24),
+    tool_schema_chars=st.integers(min_value=0, max_value=500),
 )
 def test_property_trim_preserves_tool_pairing_active_tail_and_idempotence(
         history: list[ModelMessage],
         max_messages: int,
+        tool_schema_chars: int,
 ) -> None:
-    """Trimmed PydanticAI histories stay paired by tool_call_id, preserve the active tail, count dropped_msgs, and are idempotent."""
+    """Trimmed PydanticAI histories stay paired by tool_call_id, preserve the active tail, count dropped_msgs and window_chars, and are idempotent."""
     orig_calls, orig_returns = _collect_tool_ids(history)
     completed_orig_ids = orig_calls & orig_returns
     orig_canonical_count = len(messages_to_canonical_history(history))
     limits = ContextLimits(max_messages=max_messages)
 
     try:
-        trimmed, window = prepare_model_history(history, system_prompt=SYSTEM, limits=limits)
+        trimmed, window = prepare_model_history(
+            history,
+            system_prompt=SYSTEM,
+            limits=limits,
+            tool_schema_chars=tool_schema_chars,
+        )
     except ContextOverflow:
         return
 
     assert len(window.messages) <= max_messages
     assert window.messages == messages_to_canonical_history(trimmed)
+    assert window.window_chars == sum(cw_mod.estimate_message_size(m, limits=limits) for m in window.messages)
+    assert window.tool_schema_chars == tool_schema_chars
     assert window.dropped_msgs >= 0
     assert len(window.messages) + window.dropped_msgs == orig_canonical_count
     if isinstance(history[-1], ModelRequest) and isinstance(trimmed[-1], ModelRequest):
@@ -562,9 +639,16 @@ def test_property_trim_preserves_tool_pairing_active_tail_and_idempotence(
     assert (trimmed_calls & completed_orig_ids).issubset(trimmed_returns)
 
     # Idempotence: trimming an already-trimmed history yields the exact same list with dropped_msgs == 0
-    re_trimmed, re_window = prepare_model_history(trimmed, system_prompt=SYSTEM, limits=limits)
+    re_trimmed, re_window = prepare_model_history(
+        trimmed,
+        system_prompt=SYSTEM,
+        limits=limits,
+        tool_schema_chars=tool_schema_chars,
+    )
     assert re_trimmed == trimmed
     assert re_window.dropped_msgs == 0
+    assert re_window.window_chars == window.window_chars
+    assert re_window.tool_schema_chars == tool_schema_chars
 
 
 # ---------------------------------------------------------------------------

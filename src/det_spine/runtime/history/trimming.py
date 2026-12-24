@@ -193,7 +193,7 @@ def _trim_model_messages_with_budget(
         tail_observation: str | None = None,
         limits: ContextLimits = DEFAULT_CONTEXT_LIMITS,
         binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
-) -> tuple[list[ModelMessage], list[dict[str, Any]], int]:
+) -> tuple[list[ModelMessage], list[dict[str, Any]], int, int]:
     """
     Trim ``ModelMessage`` groups under ``history_budget_chars`` and ``limits.max_messages``.
 
@@ -207,16 +207,17 @@ def _trim_model_messages_with_budget(
     repeating on the returned list yields an equal list with ``dropped_msgs == 0``.
 
     Returns:
-        Tuple ``(trimmed_messages, canonical_messages, dropped_msgs)`` where ``canonical_messages`` is the canonical
-        projection of ``trimmed_messages`` assembled without a redundant pass and ``dropped_msgs`` is the total number
-        of canonical messages across omitted groups.
+        Tuple ``(trimmed_messages, canonical_messages, dropped_msgs, window_chars)`` where ``canonical_messages`` is
+        the canonical projection of ``trimmed_messages`` assembled without a redundant pass, ``dropped_msgs`` is the
+        total number of canonical messages across omitted groups, and ``window_chars`` is the cumulative estimated
+        character size of ``canonical_messages``.
 
     Raises:
         ContextOverflow: If the hard-pinned active turn alone exceeds ``limits.max_messages`` or
             ``history_budget_chars``.
     """
     if not messages and (tail_observation is None or not tail_observation.strip()):
-        return [], [], 0
+        return [], [], 0, 0
 
     max_messages = limits.max_messages
     hash_cache = binary_hash_cache if binary_hash_cache is not None else {}
@@ -281,7 +282,8 @@ def _trim_model_messages_with_budget(
     preserved = _preserve_system_prompt_parts(normalized, trimmed)
     if len(preserved) != len(trimmed):
         canonical = messages_to_canonical_history(preserved, binary_hash_cache=hash_cache)
-    return preserved, canonical, dropped_msgs
+        kept_chars = sum(estimate_message_size(m, limits=limits) for m in canonical)
+    return preserved, canonical, dropped_msgs, kept_chars
 
 
 def trim_model_messages(
@@ -291,25 +293,31 @@ def trim_model_messages(
         warning: str | None = None,
         tail_observation: str | None = None,
         limits: ContextLimits = DEFAULT_CONTEXT_LIMITS,
+        tool_schema_chars: int = 0,
 ) -> list[ModelMessage]:
     """
     Safely trim PydanticAI ``ModelMessage`` history to fit ``det_spine`` context limits.
 
     CONTRACT: pure and idempotent (``trim(trim(history)) == trim(history)``). Thin wrapper over
     :func:`_trim_model_messages_with_budget` (see its docstring for the trimming algorithm and
-    :func:`prepare_model_history` for parameter descriptions) that first filters out discarded
-    placeholder responses.
+    :func:`prepare_model_history` for parameter descriptions) that first filters out discarded placeholder responses.
 
     Returns:
         Trimmed list of original ``ModelMessage`` objects.
 
     Raises:
-        ContextOverflow: If the system prompt or hard-pinned turns exceed the context budget.
+        ValueError: If ``tool_schema_chars`` is negative or not a strict ``int``.
+        ContextOverflow: If the system prompt, visible tool schemas, or hard-pinned turns exceed the context budget.
     """
-    _, history_budget = prepare_context(system_prompt, warning, limits=limits)
+    _, history_budget = prepare_context(
+        system_prompt,
+        warning,
+        limits=limits,
+        tool_schema_chars=tool_schema_chars,
+    )
     filtered = [m for m in messages if not is_discarded_model_response(m)]
 
-    trimmed, _, _ = _trim_model_messages_with_budget(
+    trimmed, _, _, _ = _trim_model_messages_with_budget(
         filtered,
         history_budget_chars=history_budget,
         tail_observation=tail_observation,
@@ -325,6 +333,7 @@ def prepare_model_history(
         warning: str | None = None,
         tail_observation: str | None = None,
         limits: ContextLimits = DEFAULT_CONTEXT_LIMITS,
+        tool_schema_chars: int = 0,
         binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
 ) -> tuple[list[ModelMessage], AgentContextWindow]:
     """
@@ -345,6 +354,7 @@ def prepare_model_history(
         tail_observation: Optional trailing observation attached to the active turn as a ``UserPromptPart``
             without mutating ``system_prompt``.
         limits: Context window and trimming limits.
+        tool_schema_chars: Non-negative character weight of visible tool JSON schemas sent on this call.
         binary_hash_cache: Optional per-run memoization dict for immutable ``BinaryContent`` SHA-256 digests
             (see :func:`messages_to_canonical_history` for strong-reference and per-run lifetime semantics).
 
@@ -352,11 +362,17 @@ def prepare_model_history(
         Tuple ``(trimmed_messages, context_window)``.
 
     Raises:
-        ContextOverflow: If the system prompt or hard-pinned turns exceed the context budget.
+        ValueError: If ``tool_schema_chars`` is negative or not a strict ``int``.
+        ContextOverflow: If the system prompt, visible tool schemas, or hard-pinned turns exceed the context budget.
     """
-    effective_system, history_budget = prepare_context(system_prompt, warning, limits=limits)
+    effective_system, history_budget = prepare_context(
+        system_prompt,
+        warning,
+        limits=limits,
+        tool_schema_chars=tool_schema_chars,
+    )
     filtered = [m for m in messages if not is_discarded_model_response(m)]
-    trimmed, canonical, dropped_msgs = _trim_model_messages_with_budget(
+    trimmed, canonical, dropped_msgs, window_chars = _trim_model_messages_with_budget(
         filtered,
         history_budget_chars=history_budget,
         tail_observation=tail_observation,
@@ -364,4 +380,10 @@ def prepare_model_history(
         binary_hash_cache=binary_hash_cache,
     )
 
-    return trimmed, AgentContextWindow(system=effective_system, messages=canonical, dropped_msgs=dropped_msgs)
+    return trimmed, AgentContextWindow(
+        system=effective_system,
+        messages=canonical,
+        dropped_msgs=dropped_msgs,
+        window_chars=window_chars,
+        tool_schema_chars=tool_schema_chars,
+    )

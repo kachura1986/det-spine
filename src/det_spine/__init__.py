@@ -16,6 +16,7 @@ Facade boundary with :mod:`det_spine.domain`:
 import logging
 from typing import TYPE_CHECKING, Any
 
+from ._version import __version__
 from .builder import (
     build_agent_services,
     build_agent_services_from_yaml,
@@ -26,9 +27,11 @@ from .builder import (
 from .config import AgentConfig, ModelSettings, ToolSettings, load_agent_configs
 from .context import DEFAULT_CONTEXT_LIMITS, DEFAULT_MAX_ATTACHMENT_BYTES, ContextLimits, ContextOverflow
 from .domain import (
+    DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
     DEFAULT_MAX_TOOL_CALLS_PER_STEP,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_RETRY_SETTINGS,
+    EVENT_SCHEMA_VERSION,
     MIN_EXPECTED_TOKENS,
     AgentEvent,
     AgentPolicy,
@@ -57,13 +60,17 @@ from .domain import (
     ToolCall,
     ToolFinishedEvent,
     ToolStartedEvent,
+    emit_agent_event,
     evaluate_postcondition_async,
     snapshot_initial_messages_async,
+    validate_event_sink,
+    validate_initial_messages,
     validate_postcondition_input,
 )
 from .domain.types import UNSET, MessageContent, MultimodalContentItem, Unset
 from .runner import AgentRunner, StreamingAgentRunner
 from .service import (
+    DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS,
     DEFAULT_EVENT_QUEUE_SIZE,
     AgentEventStream,
     AgentQueueTimeoutError,
@@ -91,7 +98,14 @@ from .tools import (
     create_base_tools,
     create_tool_search_toolset,
 )
-from .tracing import RunIdLogFilter, Trace, TraceWriter, get_current_run_id, prune_old_runs
+from .tracing import (
+    TRACE_SCHEMA_VERSION,
+    RunIdLogFilter,
+    Trace,
+    TraceWriter,
+    get_current_run_id,
+    prune_old_runs,
+)
 
 if TYPE_CHECKING:
     from .runtime import (
@@ -103,14 +117,13 @@ if TYPE_CHECKING:
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 
-__version__ = '0.10.2'
-
 __all__ = [
     '__version__',
     'AgentEventStream',
     'AgentQueueTimeoutError',
     'AgentRunner',
     'AgentService',
+    'DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS',
     'DEFAULT_EVENT_QUEUE_SIZE',
     'Message',
     'MessageContent',
@@ -129,9 +142,11 @@ __all__ = [
     'ModelSettings',
     'ToolSettings',
     'load_agent_configs',
+    'DEFAULT_EVENT_SINK_TIMEOUT_SECONDS',
     'DEFAULT_MAX_TOOL_CALLS_PER_STEP',
     'DEFAULT_REQUEST_TIMEOUT_SECONDS',
     'DEFAULT_RETRY_SETTINGS',
+    'EVENT_SCHEMA_VERSION',
     'MIN_EXPECTED_TOKENS',
     'AgentEvent',
     'AgentPolicy',
@@ -159,8 +174,11 @@ __all__ = [
     'ToolStartedEvent',
     'UNSET',
     'Unset',
+    'emit_agent_event',
     'evaluate_postcondition_async',
     'snapshot_initial_messages_async',
+    'validate_event_sink',
+    'validate_initial_messages',
     'validate_postcondition_input',
     'DEFAULT_CONTEXT_LIMITS',
     'DEFAULT_MAX_ATTACHMENT_BYTES',
@@ -188,6 +206,7 @@ __all__ = [
     'ReasoningEffort',
     'Reply',
     'ToolCall',
+    'TRACE_SCHEMA_VERSION',
     'RunIdLogFilter',
     'Trace',
     'TraceWriter',

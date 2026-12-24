@@ -4,6 +4,7 @@ import hashlib
 import json
 from collections import OrderedDict
 from collections.abc import Sequence
+from typing import Any
 
 import pytest
 from _testing import make_select_ctx, make_tool
@@ -17,8 +18,80 @@ from det_spine.tools.search import (
 )
 
 # ---------------------------------------------------------------------------
-# InMemoryBM25SearchBackend: aliases, inflections, snake_case, weights, tie-break
+# InMemoryBM25SearchBackend: hyperparameter validation, aliases, inflections, weights, tie-break
 # ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    ('k1', 'b'),
+    [
+        (0, 0),
+        (0.0, 0.0),
+        (0.0, 1.0),
+        (1.5, 0.0),
+        (1.5, 1),
+        (2, 0.5),
+    ],
+    ids=['int_zeros', 'float_zeros', 'k1_0_b_1', 'k1_1_5_b_0', 'b_int_1', 'int_k1_mid_b'],
+)
+async def test_bm25_accepts_boundary_hyperparameters_normalizes_to_float_and_searches(
+        k1: int | float,
+        b: int | float,
+) -> None:
+    """InMemoryBM25SearchBackend accepts boundary k1=0.0 and b in [0.0, 1.0], stores floats, and searches safely."""
+    entries = [
+        ToolSearchEntry(
+            tool=make_tool('billing_list_invoices', description='List customer invoices.'),
+            tags=('billing',),
+            aliases=('invoice',),
+        ),
+        ToolSearchEntry(
+            tool=make_tool('crm_get_customer', description='Fetch customer profile.'),
+            tags=('crm',),
+            aliases=('client',),
+        ),
+    ]
+    backend = InMemoryBM25SearchBackend(entries, k1=k1, b=b)
+
+    assert type(backend._k1) is float
+    assert type(backend._b) is float
+    assert backend._k1 == float(k1)
+    assert backend._b == float(b)
+    assert await backend.search('invoice', limit=2) == ['billing_list_invoices']
+
+
+@pytest.mark.parametrize(
+    'bad_k1',
+    [-0.1, -1, True, False, float('nan'), float('inf'), float('-inf'), '1.5', 10 ** 400],
+    ids=['neg_float', 'neg_int', 'bool_true', 'bool_false', 'nan', 'inf', 'neg_inf', 'str', 'overflow_int'],
+)
+def test_bm25_rejects_invalid_k1_fail_fast(bad_k1: Any) -> None:
+    """InMemoryBM25SearchBackend fails fast with ValueError on negative, bool, non-finite, str, or overflowing k1."""
+    with pytest.raises(ValueError, match='k1'):
+        InMemoryBM25SearchBackend([make_tool('entity_a')], k1=bad_k1)
+
+
+@pytest.mark.parametrize(
+    'bad_b',
+    [-0.01, -1, 1.01, 2, True, False, float('nan'), float('inf'), float('-inf'), '0.75', 10 ** 400],
+    ids=[
+        'neg_float',
+        'neg_int',
+        'above_1_float',
+        'above_1_int',
+        'bool_true',
+        'bool_false',
+        'nan',
+        'inf',
+        'neg_inf',
+        'str',
+        'overflow_int',
+    ],
+)
+def test_bm25_rejects_invalid_b_fail_fast(bad_b: Any) -> None:
+    """InMemoryBM25SearchBackend fails fast with ValueError on b outside [0.0, 1.0], bool, non-finite, str, or overflowing int."""
+    with pytest.raises(ValueError, match='b'):
+        InMemoryBM25SearchBackend([make_tool('entity_a')], b=bad_b)
+
 
 async def test_bm25_english_aliases_snake_case_and_word_inflections() -> None:
     """InMemoryBM25SearchBackend matches aliases, case-insensitive queries, snake_case splits, and inflected forms."""

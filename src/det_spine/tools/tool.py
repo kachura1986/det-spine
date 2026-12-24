@@ -326,7 +326,13 @@ class Tool:
     """
     A single tool exposed to the agent.
 
-    CONTRACT: four practical integration risks:
+    CONTRACT: validates field invariants fail-fast at construction — ``name`` (non-empty ``str``), ``description``
+    (``str``; empty string allowed), ``args_model`` (``BaseModel`` subclass), ``truncate`` / ``concurrency_safe`` /
+    ``takes_context`` (``bool``), ``strict`` (``bool | None``), optional positive ``max_output_chars`` /
+    ``timeout_seconds``, and strict JSON Schema when ``strict=True`` (async-callability of ``fn`` is enforced lazily
+    by :class:`ToolRegistry` upon registration).
+
+    Practical integration risks:
 
     - If ``fn`` returns ``str`` (including manually serialized JSON), exceeding the output limit applies text truncation
       via ``truncate_text`` with a ``…[truncated N chars]…`` marker, which breaks JSON validity; for structured JSON
@@ -355,6 +361,24 @@ class Tool:
     strict: bool | None = None
 
     def __post_init__(self) -> None:
+        if not is_non_empty_str(self.name):
+            raise ValueError('Tool name must be a non-empty string.')
+
+        if not isinstance(self.description, str):
+            raise TypeError(
+                f"Tool '{self.name}': description must be a str; got {type(self.description).__name__}."
+            )
+
+        if not (isinstance(self.args_model, type) and issubclass(self.args_model, BaseModel)):
+            raise TypeError(
+                f"Tool '{self.name}': args_model must be a Pydantic BaseModel subclass; got {self.args_model!r}."
+            )
+
+        if not isinstance(self.truncate, bool):
+            raise TypeError(
+                f"Tool '{self.name}': truncate must be a bool; got {type(self.truncate).__name__}."
+            )
+
         if not isinstance(self.concurrency_safe, bool):
             raise TypeError(
                 f"Tool '{self.name}': concurrency_safe must be a bool; got {type(self.concurrency_safe).__name__}."

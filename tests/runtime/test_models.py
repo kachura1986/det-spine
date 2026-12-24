@@ -21,10 +21,11 @@ from det_spine.runtime.models import (
     build_effective_model_settings,
     infer_provider,
     resolve_configured_max_tokens,
+    resolve_model_name,
 )
 
 # ---------------------------------------------------------------------------
-# infer_provider: direct models, WrapperModel unwrapping, and cycle safety
+# infer_provider & resolve_model_name: direct models, WrapperModel unwrapping, and cycle safety
 # ---------------------------------------------------------------------------
 
 async def test_infer_provider_recognizes_direct_and_wrapped_openai_responses_model() -> None:
@@ -79,6 +80,27 @@ def test_infer_provider_terminates_cleanly_on_cyclic_wrapper_models() -> None:
     wrapper_b = WrapperModel(wrapper_a)
     wrapper_a.wrapped = wrapper_b
     assert infer_provider(wrapper_a) is None
+
+
+def test_resolve_model_name_unwraps_wrappers_and_terminates_cleanly_on_cyclic_wrapper_models() -> None:
+    """resolve_model_name unwraps healthy WrapperModel chains and returns None on blank names and cyclic wrappers."""
+    fn_model = make_text_model('ok', model_name='fake-fn', repeat_last=True)
+    assert resolve_model_name(fn_model) == 'fake-fn'
+    assert resolve_model_name(WrapperModel(fn_model)) == 'fake-fn'
+    assert resolve_model_name(WrapperModel(WrapperModel(fn_model))) == 'fake-fn'
+
+    blank_model = make_text_model('ok', model_name='   ', repeat_last=True)
+    assert resolve_model_name(blank_model) is None
+    assert resolve_model_name(WrapperModel(blank_model)) is None
+
+    self_cycle = WrapperModel(fn_model)
+    self_cycle.wrapped = self_cycle
+    assert resolve_model_name(self_cycle) is None
+
+    wrapper_a = WrapperModel(fn_model)
+    wrapper_b = WrapperModel(wrapper_a)
+    wrapper_a.wrapped = wrapper_b
+    assert resolve_model_name(wrapper_a) is None
 
 
 # ---------------------------------------------------------------------------

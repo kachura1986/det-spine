@@ -1,12 +1,18 @@
+import asyncio
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, cast, overload
+from typing import Any, Final, Literal, Protocol, cast, overload
 
 from .._context import get_current_run_id
-from .._utils import is_async_callable, is_non_empty_str
+from .._utils import is_async_callable, is_non_empty_str, validate_positive_finite_number
 from .result import AgentResult
 
 logger = logging.getLogger(__name__)
+
+EVENT_SCHEMA_VERSION: Final[int] = 1
+DEFAULT_EVENT_SINK_TIMEOUT_SECONDS: Final[float] = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,6 +22,7 @@ class RunStartedEvent:
     run_id: str
     agent_name: str | None
     kind: Literal['run_started'] = 'run_started'
+    schema_version: int = EVENT_SCHEMA_VERSION
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +33,7 @@ class StepStartedEvent:
     agent_name: str | None
     step: int
     kind: Literal['step_started'] = 'step_started'
+    schema_version: int = EVENT_SCHEMA_VERSION
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +46,7 @@ class ToolStartedEvent:
     tool_call_id: str
     tool_name: str
     kind: Literal['tool_started'] = 'tool_started'
+    schema_version: int = EVENT_SCHEMA_VERSION
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +64,7 @@ class ToolFinishedEvent:
     retryable: bool | None = None
     truncated: bool = False
     kind: Literal['tool_finished'] = 'tool_finished'
+    schema_version: int = EVENT_SCHEMA_VERSION
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +81,7 @@ class PostconditionCheckedEvent:
     remaining_retries: int
     duration_ms: int
     kind: Literal['postcondition_checked'] = 'postcondition_checked'
+    schema_version: int = EVENT_SCHEMA_VERSION
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +92,7 @@ class FinalizingEvent:
     agent_name: str | None
     step: int
     kind: Literal['finalizing'] = 'finalizing'
+    schema_version: int = EVENT_SCHEMA_VERSION
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +114,7 @@ class FinishedEvent:
     result: AgentResult | None = None
     error_code: str | None = None
     kind: Literal['finished'] = 'finished'
+    schema_version: int = EVENT_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         if self.status == 'completed':
@@ -141,10 +154,12 @@ class EventSink(Protocol):
     Async push consumer for lifecycle :data:`AgentEvent` notifications.
 
     CONTRACT: ``on_event`` MUST be fast and non-blocking (for example, enqueuing onto an in-memory buffer or
-    updating lightweight metrics). :func:`emit_agent_event` does not wrap ``on_event`` in a per-event timeout:
-    in-loop events share the ``BudgetLimits.max_seconds`` scope, whereas boundary events (``RunStartedEvent``,
-    ``FinalizingEvent``, and terminal ``FinishedEvent``, which must still be delivered after ``BUDGET_TIME``)
-    run outside it, so a deadlocked sink can block run completion until external task cancellation.
+    updating lightweight metrics). Direct calls to :func:`emit_agent_event` apply a per-event timeout only when
+    ``timeout_seconds`` is passed explicitly; managed runs (:class:`~det_spine.service.AgentService` and
+    :class:`~det_spine.runtime.PydanticAgentRunner`) wrap user sinks via :func:`guard_event_sink` with a per-event
+    timeout (default :data:`DEFAULT_EVENT_SINK_TIMEOUT_SECONDS`, configurable via ``sink_timeout_seconds``) covering
+    both in-loop events and boundary events (``RunStartedEvent``, ``FinalizingEvent``, and terminal ``FinishedEvent``)
+    so a stalled sink fails open and never blocks semaphore or ``Trace`` release.
     """
 
     async def on_event(self, event: AgentEvent) -> None: ...
@@ -197,21 +212,179 @@ def validate_event_sink(event_sink: Any, *, allow_none: bool = False) -> EventSi
     return cast(EventSink, event_sink)
 
 
-async def emit_agent_event(sink: EventSink | None, event: AgentEvent) -> None:
+class _GuardedEventSink:
+    """Per-run fail-open wrapper enforcing optional per-event timeouts and deduplicating error logs."""
+
+    __slots__ = (
+        '_inner',
+        '_run_id',
+        '_agent_name',
+        '_timeout_seconds',
+        '_error_logged',
+        '_suppressed_count',
+        '_summary_emitted',
+    )
+
+    def __init__(
+            self,
+            inner: EventSink,
+            *,
+            run_id: str,
+            agent_name: str | None = None,
+            timeout_seconds: float | None = None,
+    ) -> None:
+        self._inner = inner
+        self._run_id = run_id
+        self._agent_name = agent_name
+        self._timeout_seconds = timeout_seconds
+        self._error_logged = False
+        self._suppressed_count = 0
+        self._summary_emitted = False
+
+    async def on_event(self, event: AgentEvent) -> None:
+        try:
+            if self._timeout_seconds is not None:
+                async with asyncio.timeout(self._timeout_seconds):
+                    await self._inner.on_event(event)
+            else:
+                await self._inner.on_event(event)
+        except Exception as exc:
+            if not self._error_logged:
+                self._error_logged = True
+                logger.warning(
+                    'EventSink.on_event failed; continuing run | kind=%s | error=%s',
+                    event.kind,
+                    type(exc).__name__,
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                    extra={
+                        'run_id': get_current_run_id() or event.run_id or self._run_id,
+                        'error_code': 'event_sink_error',
+                        'event_kind': event.kind,
+                    },
+                )
+            else:
+                self._suppressed_count += 1
+
+    def emit_suppressed_summary(self) -> None:
+        """Emit one summary WARNING without traceback if subsequent sink errors were suppressed."""
+        if self._suppressed_count <= 0 or self._summary_emitted:
+            return
+
+        self._summary_emitted = True
+        logger.warning(
+            'Suppressed %s additional EventSink.on_event error(s) during run',
+            self._suppressed_count,
+            extra={
+                'run_id': get_current_run_id() or self._run_id,
+                'error_code': 'event_sink_errors_suppressed',
+                'suppressed_count': self._suppressed_count,
+                'agent': self._agent_name,
+            },
+        )
+
+
+@contextmanager
+def guard_event_sink(
+        sink: EventSink,
+        *,
+        run_id: str,
+        agent_name: str | None = None,
+        timeout_seconds: float | None = None,
+) -> Iterator[EventSink]:
+    """
+    Wrap ``sink`` for a single run with optional per-event timeouts and fail-open log deduplication.
+
+    CONTRACT:
+    - Validates ``sink`` via :func:`validate_event_sink`, ``run_id`` (non-empty ``str``), optional
+      ``agent_name`` (non-empty ``str`` or ``None``), and optional ``timeout_seconds`` (positive finite number
+      or ``None``) fail-fast before yielding.
+    - Idempotent: if ``sink`` is already guarded by an outer :func:`guard_event_sink` scope, yields ``sink``
+      unchanged without double-wrapping, without overriding its timeout, and without emitting a duplicate
+      summary log on exit.
+    - For an unguarded sink, continues invoking ``sink.on_event(event)`` on subsequent events (allowing
+      transient recovery), logs only the first ``Exception`` at ``WARNING`` with ``exc_info`` and
+      ``error_code='event_sink_error'``, suppresses tracebacks for later ``Exception`` failures in the same
+      run, never catches ``asyncio.CancelledError`` or other ``BaseException`` subclasses, and emits a single
+      ``WARNING`` without ``exc_info`` (``error_code='event_sink_errors_suppressed'``) in ``finally`` when
+      ``suppressed_count > 0``.
+
+    Args:
+        sink: Async :class:`EventSink` to guard.
+        run_id: Run identifier attached to diagnostic logs.
+        agent_name: Optional agent identifier attached to the suppressed-errors summary log.
+        timeout_seconds: Optional per-event timeout in seconds enforced via ``asyncio.timeout()``
+            (``None`` disables the per-event timeout).
+
+    Yields:
+        A guarded :class:`EventSink` for the duration of the run.
+
+    Raises:
+        TypeError: If ``sink`` does not expose an async callable ``on_event`` method.
+        ValueError: If ``run_id`` is blank/non-string, ``agent_name`` is provided and blank/non-string,
+            or ``timeout_seconds`` is provided and is not a positive finite number.
+    """
+    validated_sink = validate_event_sink(sink)
+    if not is_non_empty_str(run_id):
+        raise ValueError('run_id must be a non-empty string.')
+    if agent_name is not None and not is_non_empty_str(agent_name):
+        raise ValueError('agent_name must be a non-empty string when provided.')
+    if timeout_seconds is not None:
+        validate_positive_finite_number(timeout_seconds, label='timeout_seconds')
+
+    if isinstance(validated_sink, _GuardedEventSink):
+        yield validated_sink
+        return
+
+    guarded = _GuardedEventSink(
+        validated_sink,
+        run_id=run_id,
+        agent_name=agent_name,
+        timeout_seconds=timeout_seconds,
+    )
+    try:
+        yield guarded
+    finally:
+        guarded.emit_suppressed_summary()
+
+
+async def emit_agent_event(
+        sink: EventSink | None,
+        event: AgentEvent,
+        *,
+        timeout_seconds: float | None = None,
+) -> None:
     """
     Deliver a lifecycle ``event`` to ``sink`` fail-open without affecting ``Budget`` or ``Trace``.
 
-    CONTRACT: no-op when ``sink`` is ``None``. Catches ``Exception`` (logging at ``WARNING`` with
-    ``error_code='event_sink_error'``) so a failing sink never aborts the run, alters ``Budget``, or interferes
-    with ``Trace``. Never catches ``asyncio.CancelledError`` (or other ``BaseException`` subclasses) so task
-    cancellation and outer timeouts propagate immediately. Does not wrap ``sink.on_event`` in a per-event
-    timeout; see :class:`EventSink` for non-blocking requirements and timeout scope semantics.
+    CONTRACT: pure and stateless. Validates ``timeout_seconds`` fail-fast via
+    :func:`~det_spine._utils.validate_positive_finite_number` whenever provided (even when ``sink`` is ``None``).
+    No-op when ``sink`` is ``None``. When ``timeout_seconds`` is provided, wraps ``await sink.on_event(event)`` in
+    ``asyncio.timeout(timeout_seconds)``. Catches ``Exception`` (including ``TimeoutError``, logging at ``WARNING``
+    with ``error_code='event_sink_error'``) so a failing or stalled sink never aborts the run, alters ``Budget``,
+    or interferes with ``Trace``. Never catches ``asyncio.CancelledError`` (or other ``BaseException`` subclasses)
+    so task cancellation and outer timeouts propagate immediately. For per-run error-log deduplication and managed
+    timeout enforcement, wrap the sink with :func:`guard_event_sink`.
+
+    Args:
+        sink: Target :class:`EventSink`, or ``None`` for a no-op.
+        event: Lifecycle :data:`AgentEvent` to deliver.
+        timeout_seconds: Optional positive finite per-event timeout in seconds (``None`` disables the timeout).
+
+    Raises:
+        ValueError: If ``timeout_seconds`` is provided and is not a positive finite number.
     """
+    if timeout_seconds is not None:
+        validate_positive_finite_number(timeout_seconds, label='timeout_seconds')
+
     if sink is None:
         return
 
     try:
-        await sink.on_event(event)
+        if timeout_seconds is not None:
+            async with asyncio.timeout(timeout_seconds):
+                await sink.on_event(event)
+        else:
+            await sink.on_event(event)
     except Exception as exc:
         logger.warning(
             'EventSink.on_event failed; continuing run | kind=%s | error=%s',

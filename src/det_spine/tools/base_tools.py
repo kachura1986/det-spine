@@ -31,6 +31,11 @@ class GetDatetimeArgs(BaseModel):
                 "timezone must be a valid IANA name or omitted; empty string is not accepted (omit the field for UTC)."
             )
 
+        if any(ch.isspace() for ch in v):
+            raise ValueError(
+                f"Unknown IANA timezone: {v!r}. Use a name like 'Europe/Moscow' or omit the field for UTC."
+            )
+
         try:
             ZoneInfo(v)
         except ZoneInfoNotFoundError as exc:
@@ -48,10 +53,12 @@ class GetDatetimeArgs(BaseModel):
                 f"Unknown IANA timezone: {v!r}. Use a name like 'Europe/Moscow' or omit the field for UTC."
             ) from exc
 
-        except ValueError:
+        except (ValueError, OSError) as exc:
+            # Python 3.12 on Windows may raise PermissionError/OSError in zoneinfo.load_tzdata
+            # for invalid filename characters or trailing dots/spaces
             raise ValueError(
                 f"Unknown IANA timezone: {v!r}. Use a name like 'Europe/Moscow' or omit the field for UTC."
-            )
+            ) from exc
 
         return v
 

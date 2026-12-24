@@ -193,6 +193,7 @@ def serialize_agent_event(event: AgentEvent) -> dict[str, Any]:
             ).model_dump(mode="json")
         return {
             "kind": event.kind,
+            "schema_version": event.schema_version,
             "run_id": event.run_id,
             "agent_name": event.agent_name,
             "status": event.status,
@@ -209,7 +210,7 @@ async def stream_chat_sse(
         *,
         tenant_id: str = "demo-tenant",
         request: Request | None = None,
-) -> AsyncGenerator[str]:
+) -> AsyncGenerator[str, None]:
     """Stream lifecycle SSE frames over ``async with agent_service.stream(...) as events:``."""
     saw_finished = False
     try:

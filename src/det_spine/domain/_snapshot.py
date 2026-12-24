@@ -27,6 +27,7 @@ def _buffer_nbytes(data: Any) -> int:
         return data.nbytes
     if isinstance(data, (bytes, bytearray)):
         return len(data)
+
     return 0
 
 
@@ -119,6 +120,7 @@ def _estimate_data_uri_bytes(url: str) -> int:
         utf8_len = payload_len
     else:
         utf8_len = len(stripped[payload_start:payload_end].encode('utf-8'))
+
     return max(0, utf8_len - 2 * hex_escapes)
 
 

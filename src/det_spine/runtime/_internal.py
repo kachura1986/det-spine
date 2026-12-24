@@ -40,6 +40,7 @@ def _merge_termination_reason(current: TerminationReason | None, candidate: Term
         return candidate
     current_rank = _TERMINATION_REASON_PRIORITY.get(current, len(_TERMINATION_REASON_PRIORITY))
     candidate_rank = _TERMINATION_REASON_PRIORITY.get(candidate, len(_TERMINATION_REASON_PRIORITY))
+
     return candidate if candidate_rank < current_rank else current
 
 

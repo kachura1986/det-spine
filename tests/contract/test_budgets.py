@@ -7,15 +7,17 @@ from typing import Any
 import pytest
 from _testing import (
     EchoArgs,
+    assert_no_resource_warnings,
     echo_tool,
     make_agent_config,
     make_tool,
+    read_jsonl,
     user_msg,
 )
 from contract._driver import ScriptStep, assert_zero_pii, run_contract_scenario
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
 from det_spine import (
@@ -24,13 +26,17 @@ from det_spine import (
     Budget,
     BudgetLimits,
     Finalization,
+    ModelSettings,
     PydanticAgentRunner,
     TariffRates,
     Task,
     TerminationReason,
     Tool,
+    ToolOutput,
+    Toolset,
     Trace,
     TraceWriter,
+    build_agent_services,
 )
 from det_spine.runtime._internal import _TerminationAbort
 from det_spine.runtime.deps import LLMRunConfig, PydanticRunDeps
@@ -415,6 +421,102 @@ async def test_budget_cost_preflight_blocks_step_zero_multimodal_and_mid_run_too
     assert res_tool.tokens == 15
     assert spy_tool.call_count == 1
     assert any(r.get('kind') == 'preflight_cost' and r.get('step') == 1 for r in rec_tool)
+
+
+async def test_budget_cost_preflight_accounts_for_visible_and_dynamically_activated_tool_schemas(
+        tmp_path: Path,
+) -> None:
+    """Pre-flight cost includes serialized visible function_tools schemas (and dynamically activated deferred tools)."""
+    heavy_tool = make_tool('heavy_tool', description='D' * 4_000)
+
+    # (A) Static visible heavy tool (> 4,000 chars -> > 1,000 est. tokens @ $100/1M = $0.10 > $0.05) blocks step 0
+    cfg_heavy = make_agent_config(
+        system_prompt='sys',
+        model={'tariff': {'input_cost_per_million': 100.0, 'output_cost_per_million': 100.0}},
+        budget={'max_steps': 3, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.05},
+        tools=['heavy_tool'],
+    )
+    res_heavy, rec_heavy, _, spy_heavy = await run_contract_scenario(
+        tmp_path=tmp_path / 'preflight_heavy_tool',
+        steps=[ScriptStep(text='never reached')],
+        config=cfg_heavy,
+        tools=[heavy_tool],
+        dialog=[user_msg('hi')],
+    )
+    assert res_heavy.reason is TerminationReason.BUDGET_COST
+    assert res_heavy.answer is None
+    assert res_heavy.steps == 0
+    assert spy_heavy.call_count == 0
+    assert any(
+        r.get('kind') == 'preflight_cost' and r.get('message') == 'budget_cost' and r.get('step') == 0
+        for r in rec_heavy
+    )
+
+    # (B) Dynamic deferred toolset: hidden heavy tool does not trigger preflight_cost on step 1,
+    #     but once activated via ToolOutput.activate_tools, step 2 aborts pre-flight with BUDGET_COST.
+    async def _discover_fn(value: str = 'ok') -> ToolOutput:
+        del value
+        return ToolOutput(content='ok', activate_tools=('heavy_deferred',))
+
+    discover_tool = Tool(name='discover', description='Find tools', fn=_discover_fn, args_model=EchoArgs)
+    heavy_deferred = make_tool('heavy_deferred', description='H' * 4_000)
+    dyn_ts = Toolset.dynamic(
+        'dyn_heavy',
+        [discover_tool, heavy_deferred],
+        deferred=True,
+        always_visible=('discover',),
+    )
+
+    model_calls = 0
+
+    def _dyn_model_factory(settings: ModelSettings) -> FunctionModel:
+        def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal model_calls
+            del messages, info
+            model_calls += 1
+            if model_calls == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name='discover', args={'value': 'go'}, tool_call_id='c1')],
+                    usage=RequestUsage(input_tokens=10, output_tokens=5),
+                )
+            return ModelResponse(
+                parts=[TextPart(content='never reached')],
+                usage=RequestUsage(input_tokens=10, output_tokens=5),
+            )
+
+        return FunctionModel(_handler, model_name=settings.model_name)
+
+    cfg_dyn = make_agent_config(
+        system_prompt='sys',
+        model={'tariff': {'input_cost_per_million': 100.0, 'output_cost_per_million': 100.0}},
+        budget={'max_steps': 3, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.05},
+        tools=[],
+        toolsets=['dyn_heavy'],
+    )
+
+    with assert_no_resource_warnings():
+        with TraceWriter(tmp_path / 'runs_dyn_preflight') as writer:
+            services = build_agent_services(
+                {'dyn_agent': cfg_dyn},
+                model_factory=_dyn_model_factory,
+                trace_writer=writer,
+                tools=[],
+                toolsets=[dyn_ts],
+                max_concurrent_runs=1,
+            )
+            res_dyn = await services['dyn_agent'].run([user_msg('hi')])
+            assert writer.flush()
+
+    assert res_dyn.reason is TerminationReason.BUDGET_COST
+    assert res_dyn.answer is None
+    assert res_dyn.steps == 1
+    assert model_calls == 1
+    assert res_dyn.trace_path is not None
+    dyn_records = read_jsonl(res_dyn.trace_path)
+    assert any(
+        r.get('kind') == 'preflight_cost' and r.get('message') == 'budget_cost' and r.get('step') == 1
+        for r in dyn_records
+    )
 
 
 async def test_budget_cost_preflight_respects_custom_chars_per_token_and_remaining_cost_boundary(

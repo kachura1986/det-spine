@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .._utils import (
     is_async_callable,
     is_non_empty_str,
+    validate_non_negative_finite_number,
     validate_non_negative_int,
     validate_positive_finite_number,
     validate_positive_int,
@@ -190,6 +191,11 @@ class InMemoryBM25SearchBackend:
     stem inflation), drops zero-score candidates, breaks ties deterministically by ``(-score, catalog_index)``,
     deduplicates, and returns at most ``limit`` tool names. Unsegmented scripts (e.g. CJK) and semantic retrieval
     require a custom :class:`ToolSearchBackend`.
+
+    Raises:
+        ValueError: If ``k1`` is not a non-negative finite number, ``b`` is not a finite number in
+            ``[0.0, 1.0]``, or ``entries`` is empty or contains duplicate tool names.
+        TypeError: If ``entries`` contains items that are neither :class:`Tool` nor :class:`ToolSearchEntry`.
     """
 
     def __init__(
@@ -199,9 +205,14 @@ class InMemoryBM25SearchBackend:
             k1: float = 1.5,
             b: float = 0.75,
     ) -> None:
+        validate_non_negative_finite_number(k1, label='k1')
+        validate_non_negative_finite_number(b, label='b')
+        if b > 1.0:
+            raise ValueError('b must be between 0.0 and 1.0.')
+
         normalized = _normalize_entries(entries)
-        self._k1 = k1
-        self._b = b
+        self._k1 = float(k1)
+        self._b = float(b)
 
         docs: list[_IndexedDoc] = []
         df: Counter[str] = Counter()

@@ -262,7 +262,7 @@ async def test_concurrent_stress_storm_preserves_invariants(
     with bind_run_id('outer-sentinel-run-id'):
         try:
             with assert_no_resource_warnings():
-                with TraceWriter(runs_dir, max_queue_size=8, max_files=max_files) as writer:
+                with TraceWriter(runs_dir, max_queue_size=16, max_files=max_files) as writer:
                     services = build_agent_services(
                         {
                             'verified_agent': verified_cfg,

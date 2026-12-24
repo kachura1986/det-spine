@@ -158,7 +158,7 @@ async def test_hybrid_push_pull_lifecycle_survives_history_trimming(tmp_path: Pa
         },
         context={
             'max_messages': 12,
-            'max_estimated_chars': cw_mod.RESERVED_OUTPUT_CHARS + 2_500,
+            'max_estimated_chars': cw_mod.RESERVED_OUTPUT_CHARS + 3_800,
             'reserved_output_chars': cw_mod.RESERVED_OUTPUT_CHARS,
             'per_tool_msg_limit': 1_000,
             'multimodal_part_weight': 1_000,

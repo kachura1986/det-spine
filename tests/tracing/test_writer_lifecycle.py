@@ -10,6 +10,7 @@ from tracing.conftest import _wait_until
 
 import det_spine.tracing.writer as writer_mod
 from det_spine import Trace, TraceWriter
+from det_spine.tracing import MAX_FILE_BYTES
 
 # ---------------------------------------------------------------------------
 # Ordering and flush
@@ -28,6 +29,28 @@ def test_trace_writer_preserves_order_and_flushes_buffered_records(trace_writer)
         assert [r['i'] for r in t.records()] == list(range(10))
     finally:
         t.close()
+
+
+def test_trace_writer_active_runs_returns_thread_safe_frozenset_snapshot(trace_writer):
+    """TraceWriter._active_runs returns an immutable frozenset snapshot detached from subsequent open/close mutations."""
+    assert trace_writer._active_runs == frozenset()
+    assert isinstance(trace_writer._active_runs, frozenset)
+
+    t1 = Trace(trace_writer)
+    t2 = Trace(trace_writer)
+    try:
+        snapshot = trace_writer._active_runs
+        assert isinstance(snapshot, frozenset)
+        assert snapshot == frozenset({t1.run_id, t2.run_id})
+
+        t1.close()
+        assert snapshot == frozenset({t1.run_id, t2.run_id})
+        assert trace_writer._active_runs == frozenset({t2.run_id})
+    finally:
+        t1.close()
+        t2.close()
+
+    assert trace_writer._active_runs == frozenset()
 
 
 def test_trace_writer_concurrent_flush_and_records_wait_for_inflight_flush(tmp_path, install_write_gate):
@@ -229,8 +252,42 @@ def test_trace_writer_write_after_close_is_noop(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Fail-fast validation
+# Fail-fast validation & max_file_bytes
 # ---------------------------------------------------------------------------
+
+def test_trace_writer_max_file_bytes_default_custom_and_read_only(tmp_path):
+    """TraceWriter defaults max_file_bytes to MAX_FILE_BYTES, accepts custom positive ints, and keeps the property read-only."""
+    with TraceWriter(tmp_path / 'default') as default_writer:
+        assert default_writer.max_file_bytes == MAX_FILE_BYTES
+
+    with TraceWriter(tmp_path / 'custom', max_file_bytes=512) as custom_writer:
+        assert custom_writer.max_file_bytes == 512
+        with pytest.raises(AttributeError):
+            custom_writer.max_file_bytes = 1024  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    'bad_limit',
+    [0, -1, 1.5, True, False, None, float('nan'), float('inf'), float('-inf'), '1024'],
+    ids=['zero', 'neg', 'float', 'bool_true', 'bool_false', 'none', 'nan', 'inf', 'neg_inf', 'str'],
+)
+def test_trace_writer_rejects_invalid_max_file_bytes_without_starting_thread(
+        tmp_path, monkeypatch, bad_limit,
+):
+    """TraceWriter fails fast on invalid max_file_bytes before starting the background worker thread."""
+    started = False
+
+    def _forbid_start(_self):
+        nonlocal started
+        started = True
+
+    monkeypatch.setattr(writer_mod.threading.Thread, 'start', _forbid_start)
+
+    with pytest.raises(ValueError, match='max_file_bytes'):
+        TraceWriter(tmp_path, max_file_bytes=bad_limit)
+
+    assert started is False
+
 
 @pytest.mark.parametrize(
     'bad_size',

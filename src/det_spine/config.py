@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -236,7 +236,7 @@ class AgentConfig(BaseModel):
         return value
 
     @model_validator(mode='after')
-    def _check_budget_tokens(self) -> 'AgentConfig':
+    def _check_budget_tokens(self) -> Self:
         if self.budget.max_tokens < MIN_EXPECTED_TOKENS:
             raise ValueError(
                 f"budget.max_tokens={self.budget.max_tokens} is below MIN_EXPECTED_TOKENS={MIN_EXPECTED_TOKENS}; "
@@ -246,7 +246,7 @@ class AgentConfig(BaseModel):
         return self
 
     @model_validator(mode='after')
-    def _check_tool_defaults(self) -> 'AgentConfig':
+    def _check_tool_defaults(self) -> Self:
         if self.tools == () and self.toolsets == ():
             if self.tool_defaults is not None:
                 raise ValueError(

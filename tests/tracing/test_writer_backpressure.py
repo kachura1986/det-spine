@@ -42,7 +42,7 @@ def test_trace_writer_backpressure_drops_writes_with_single_warning_and_inband_m
 
         def _wave1_drained() -> bool:
             with writer._lock:
-                return writer._data_count == 0 and t.run_id not in writer._inflight_counts
+                return writer._data_count == 0 and t.run_id not in writer._tracker.inflight_counts
 
         _wait_until(_wave1_drained, message='Timed out waiting for wave 1 to drain')
 
@@ -83,15 +83,16 @@ def test_size_cap_under_queue_saturation_latches_truncation_marker_and_ignores_r
     gate = install_write_gate(tmp_path)
 
     writer = TraceWriter(tmp_path, max_queue_size=1)
+    t: Trace | None = None
     try:
-        t = Trace(writer, agent_name='ag', max_file_bytes=400)
+        t = Trace(writer, agent_name='ag', max_file_bytes=450)
         assert writer.flush()
 
-        t._write({'t': 'e1', 'pad': 'x' * 20})  # ~126 bytes -> enters worker and blocks
+        t._write({'t': 'e1', 'pad': 'x' * 20})  # ~147 bytes -> enters worker and blocks
         assert gate.entered.wait(timeout=5.0)
-        t._write({'t': 'e2', 'pad': 'y' * 20})  # ~126 bytes -> fills queue (1/1); _bytes_written ~ 252
+        t._write({'t': 'e2', 'pad': 'y' * 20})  # ~147 bytes -> fills queue (1/1); _bytes_written ~ 294
 
-        # Queue is full: these writes fit under 400 bytes individually, are rejected, and must NOT inflate _bytes_written
+        # Queue is full: these writes fit under 450 bytes individually, are rejected, and must NOT inflate _bytes_written
         for _ in range(5):
             t._write({'t': 'dropped_small'})
         assert t._capped is False
@@ -109,18 +110,19 @@ def test_size_cap_under_queue_saturation_latches_truncation_marker_and_ignores_r
             ('e1', None, None),
             ('e2', None, None),
             ('records_dropped', 5, None),
-            ('truncated_at_bytes', None, 400),
+            ('truncated_at_bytes', None, 450),
         ]
-        t.close()
     finally:
         gate.disarm()
+        if t is not None:
+            t.close()
         assert writer.close()
 
 
 def test_idle_open_run_drains_truncated_marker_immediately_under_foreign_queue_saturation(
         tmp_path, install_write_gate,
 ):
-    """An idle open run (_inflight_counts == 0) drains records_dropped and truncated_at_bytes immediately without close()/flush() and blocks later direct writes."""
+    """An idle open run (inflight_counts == 0) drains ready_truncations immediately in O(1) without close()/flush() and blocks later direct writes."""
     writes_lock = threading.Lock()
     written_events: list[tuple[Path, str, int | None, int | None]] = []
 
@@ -147,22 +149,27 @@ def test_idle_open_run_drains_truncated_marker_immediately_under_foreign_queue_s
         assert gate.entered.wait(timeout=5.0)
         t_other._write({'t': 'other_2', 'pad': 'y' * 20})  # fills the single queue slot (_data_count == 1)
 
-        # Truncate t_other first (inflight == 2 > 0) so _next_cmd() must skip it without busy-spin
+        # Truncate t_other first (inflight == 2 > 0) -> pending_truncations (no busy-spin)
         t_other._write({'t': 'other_oversized', 'pad': 'z' * 250})
         assert t_other._capped is True
 
-        # t_idle has _inflight_counts == 0 while the queue is saturated by t_other
+        # t_idle has inflight_counts == 0 while the queue is saturated by t_other -> ready_truncations
         t_idle._write({'t': 'idle_drop_1'})
         t_idle._write({'t': 'idle_drop_2'})
         t_idle._write({'t': 'idle_oversized', 'pad': 'w' * 250})
         assert t_idle._capped is True
 
         with writer._lock:
-            assert writer._inflight_counts.get(t_idle.run_id, 0) == 0
-            assert writer._inflight_counts.get(t_other.run_id, 0) == 2
-            assert t_idle.run_id in writer._truncated_runs
-            assert t_idle.run_id in writer._truncated_markers
-            assert writer._dropped_counts[t_idle.run_id] == 2
+            tracker = writer._tracker
+            assert tracker.inflight_counts.get(t_idle.run_id, 0) == 0
+            assert tracker.inflight_counts.get(t_other.run_id, 0) == 2
+            assert t_idle.run_id in tracker.truncated_runs
+            assert t_idle.run_id in tracker.ready_truncations
+            assert t_idle.run_id not in tracker.pending_truncations
+            assert t_other.run_id in tracker.truncated_runs
+            assert t_other.run_id in tracker.pending_truncations
+            assert t_other.run_id not in tracker.ready_truncations
+            assert tracker.dropped_counts[t_idle.run_id] == 2
 
         # Release other_1 without calling close() or flush(): t_idle drains ahead of other_2
         gate.disarm()
@@ -189,15 +196,16 @@ def test_idle_open_run_drains_truncated_marker_immediately_under_foreign_queue_s
         assert writer._write(t_idle.run_id, '{"t": "late_direct_write"}\n') is False
         writer._truncate(t_idle.run_id, '{"t": "duplicate_trunc"}\n')
         with writer._lock:
-            assert t_idle.run_id in writer._truncated_runs
-            assert t_idle.run_id not in writer._truncated_markers
-            assert t_idle.run_id not in writer._dropped_counts
+            assert t_idle.run_id in writer._tracker.truncated_runs
+            assert t_idle.run_id not in writer._tracker.pending_truncations
+            assert t_idle.run_id not in writer._tracker.ready_truncations
+            assert t_idle.run_id not in writer._tracker.dropped_counts
 
         t_idle.close()
         t_other.close()
         with writer._lock:
-            assert t_idle.run_id not in writer._truncated_runs
-            assert t_other.run_id not in writer._truncated_runs
+            assert t_idle.run_id not in writer._tracker.truncated_runs
+            assert t_other.run_id not in writer._tracker.truncated_runs
 
         assert [(r['t'], r.get('dropped_count'), r.get('limit_bytes')) for r in t_idle.records()] == [
             ('records_dropped', 2, None),
@@ -214,6 +222,67 @@ def test_idle_open_run_drains_truncated_marker_immediately_under_foreign_queue_s
             t_idle.close()
         if t_other is not None:
             t_other.close()
+        assert writer.close()
+
+
+def test_close_atomically_claims_pending_and_ready_truncation_without_duplicates(
+        tmp_path, install_write_gate,
+):
+    """_close() atomically pops latched markers from pending_truncations and ready_truncations without duplicating truncated_at_bytes."""
+    gate = install_write_gate(tmp_path, armed=False)
+
+    writer = TraceWriter(tmp_path, max_queue_size=1)
+    t_pending: Trace | None = None
+    t_ready: Trace | None = None
+    try:
+        t_pending = Trace(writer, agent_name='pending', max_file_bytes=450)
+        assert writer.flush()
+        t_ready = Trace(writer, agent_name='ready', max_file_bytes=200)
+        assert writer.flush()
+
+        gate.arm()
+        t_pending._write({'t': 'p1', 'pad': 'x' * 20})  # blocks inside worker (inflight=1)
+        assert gate.entered.wait(timeout=5.0)
+        t_pending._write({'t': 'p2', 'pad': 'y' * 20})  # fills data slot (inflight=2)
+
+        t_pending._write({'t': 'p_drop'})
+        t_pending._write({'t': 'p_over', 'pad': 'z' * 250})  # latched in pending_truncations
+
+        t_ready._write({'t': 'r_drop'})
+        t_ready._write({'t': 'r_over', 'pad': 'w' * 250})  # latched in ready_truncations
+
+        with writer._lock:
+            assert t_pending.run_id in writer._tracker.pending_truncations
+            assert t_ready.run_id in writer._tracker.ready_truncations
+
+        # Close t_ready first (fills single close-queue slot) and t_pending second (defers into close_requested)
+        t_ready.close()
+        t_pending.close()
+
+        with writer._lock:
+            assert t_ready.run_id not in writer._tracker.ready_truncations
+            assert t_pending.run_id not in writer._tracker.pending_truncations
+            assert t_pending.run_id in writer._tracker.close_requested
+
+        gate.disarm()
+        assert writer.flush()
+
+        assert [(r['t'], r.get('dropped_count'), r.get('limit_bytes')) for r in t_pending.records()] == [
+            ('p1', None, None),
+            ('p2', None, None),
+            ('records_dropped', 1, None),
+            ('truncated_at_bytes', None, 450),
+        ]
+        assert [(r['t'], r.get('dropped_count'), r.get('limit_bytes')) for r in t_ready.records()] == [
+            ('records_dropped', 1, None),
+            ('truncated_at_bytes', None, 200),
+        ]
+    finally:
+        gate.disarm()
+        if t_ready is not None:
+            t_ready.close()
+        if t_pending is not None:
+            t_pending.close()
         assert writer.close()
 
 
@@ -272,11 +341,11 @@ def test_trace_writer_close_cmd_bypasses_data_cap_and_defers_when_close_cap_is_f
             t1.close()
             assert t1.run_id not in writer._active_runs
 
-            # Close queue is now full: t_inflight (inflight=1) defers via _close_requested; t_idle (inflight=0) via _ready_closes
+            # Close queue is now full: t_inflight (inflight=1) defers via close_requested; t_idle (inflight=0) via ready_closes
             t_inflight.close()
             t_idle.close()
-            assert t_inflight.run_id in writer._close_requested
-            assert t_idle.run_id in writer._ready_closes
+            assert t_inflight.run_id in writer._tracker.close_requested
+            assert t_idle.run_id in writer._tracker.ready_closes
 
         close_warnings = [r for r in caplog.records if getattr(r, 'error_code', None) == 'trace_close_dropped']
         assert len(close_warnings) == 1
@@ -305,6 +374,7 @@ def test_trace_degrades_to_noop_when_open_dropped_on_full_queue(tmp_path, instal
     gate = install_write_gate(tmp_path, once=True)
 
     writer = TraceWriter(tmp_path, max_queue_size=1)
+    t1: Trace | None = None
     try:
         t1 = Trace(writer)
         assert writer.flush()
@@ -334,4 +404,6 @@ def test_trace_degrades_to_noop_when_open_dropped_on_full_queue(tmp_path, instal
         assert list(tmp_path.glob('*.jsonl')) == [t1.path]
     finally:
         gate.disarm()
+        if t1 is not None:
+            t1.close()
         assert writer.close()

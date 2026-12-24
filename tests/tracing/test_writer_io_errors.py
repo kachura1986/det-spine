@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from tracing.conftest import _patch_jsonl_open, emit_all_trace_events
 
-from det_spine import Trace, TraceWriter
+from det_spine import TRACE_SCHEMA_VERSION, Trace, TraceWriter
 
 # ---------------------------------------------------------------------------
 # I/O error isolation and recovery
@@ -54,7 +54,9 @@ def test_trace_writer_shutdown_flushes_pending_drops_and_isolates_marker_oserror
         gate.disarm()
 
         assert writer.close()
-        assert [(r['t'], r.get('dropped_count')) for r in open_on_stop.records()] == [
+        stop_records = open_on_stop.records()
+        assert all(r['schema_version'] == TRACE_SCHEMA_VERSION for r in stop_records)
+        assert [(r['t'], r.get('dropped_count')) for r in stop_records] == [
             ('s1', None),
             ('s2', None),
             ('records_dropped', 1),
@@ -152,7 +154,7 @@ def test_write_swallows_oserror_across_record_methods_and_cap(tmp_path, monkeypa
         fail_writes = False
         with Trace(writer) as recovered:
             recovered._write({'t': 'ok'})
-        assert [r['t'] for r in recovered.records()] == ['ok']
+        assert [r['t'] for r in recovered.records()] == ['start', 'ok']
     finally:
         assert writer.close()
 
@@ -165,7 +167,7 @@ def test_trace_writer_recovers_after_open_oserror_and_recreates_deleted_dir(tmp_
         # 1. Establish initial directory and file
         with Trace(writer) as first:
             first._write({'t': 'first'})
-        assert [r['t'] for r in first.records()] == ['first']
+        assert [r['t'] for r in first.records()] == ['start', 'first']
 
         # 2. Delete runs_dir externally — next Trace must recover from FileNotFoundError and recreate it
         shutil.rmtree(runs_dir)
@@ -173,7 +175,7 @@ def test_trace_writer_recovers_after_open_oserror_and_recreates_deleted_dir(tmp_
 
         with Trace(writer) as recreated:
             recreated._write({'t': 'recreated'})
-        assert [r['t'] for r in recreated.records()] == ['recreated']
+        assert [r['t'] for r in recreated.records()] == ['start', 'recreated']
 
         # 3. Transient OSError on open() logs trace_open_failed without killing the worker
         real_open = Path.open
@@ -198,6 +200,6 @@ def test_trace_writer_recovers_after_open_oserror_and_recreates_deleted_dir(tmp_
 
         with Trace(writer) as healthy:
             healthy._write({'t': 'healthy'})
-        assert [r['t'] for r in healthy.records()] == ['healthy']
+        assert [r['t'] for r in healthy.records()] == ['start', 'healthy']
     finally:
         assert writer.close()
