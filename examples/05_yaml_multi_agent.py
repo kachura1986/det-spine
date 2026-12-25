@@ -2,7 +2,7 @@
 Example 05: Multi-agent composition from YAML and multi-turn conversation history.
 
 Demonstrates:
-  1. Loading multiple immutable AgentConfig definitions from agents.yaml via
+  1. Loading multiple immutable AgentConfig definitions from 05_agents.yaml via
      build_agent_services_from_yaml (tool-less agent + tool-enabled agent).
   2. Sharing a single AsyncOpenAI client, semaphore, and postcondition catalog across agents.
   3. Passing multi-turn conversation history (alternating 'user' and 'assistant' messages)
@@ -10,7 +10,7 @@ Demonstrates:
 
 Environment variables:
   OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name (overrides model_name from agents.yaml)
+  MODEL_NAME       - required model name (overrides model_name from 05_agents.yaml)
   OPENAI_BASE_URL  - optional base URL for Responses API-compatible endpoints (for
                      /v1/chat/completions-only gateways like vLLM, Ollama, TGI, or Mistral,
                      swap create_openai_responses_model to create_openai_chat_model)
@@ -71,7 +71,7 @@ async def main() -> None:
         raise SystemExit(1)
 
     base_url = os.getenv("OPENAI_BASE_URL") or None
-    config_path = Path(__file__).with_name("agents.yaml")
+    config_path = Path(__file__).with_name("05_agents.yaml")
 
     async with AsyncOpenAI(
             api_key=api_key,
@@ -96,7 +96,7 @@ async def main() -> None:
             queue_timeout_seconds=15.0,
         )
 
-        # 1. Single-turn triage using the tool-less agent from agents.yaml.
+        # 1. Single-turn triage using the tool-less agent from 05_agents.yaml.
         triage_result = await services["triage"].run(
             [SimpleNamespace(role="user", content="Can we schedule a standup in Tokyo for tomorrow morning?")]
         )

@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 import pytest
 from _testing import (
+    EchoArgs,
     FailingEventSink,
     FakeRunner,
     RecordingEventSink,
@@ -23,7 +24,9 @@ from _testing import (
     read_jsonl,
     user_msg,
 )
-from pydantic_ai.messages import BinaryContent
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RequestUsage
 
 from det_spine import (
     DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS,
@@ -32,8 +35,10 @@ from det_spine import (
     AgentPolicy,
     AgentQueueTimeoutError,
     AgentResult,
+    TariffRates,
     Task,
     TerminationReason,
+    Tool,
     Trace,
     get_current_run_id,
 )
@@ -45,6 +50,7 @@ from det_spine.domain import (
     FinishedEvent,
     RunStartedEvent,
     StepStartedEvent,
+    ToolStartedEvent,
     emit_agent_event,
 )
 from det_spine.runner import StreamingAgentRunner
@@ -557,8 +563,12 @@ async def test_stream_queue_put_timeout_mid_producer_aborts_and_frees_resources(
     assert not trace_writer._active_runs
 
 
-async def test_stream_queue_put_timeout_on_stream_end_sentinel_frees_resources_and_raises(service_kwargs, trace_writer):
-    """Stalling when the queue is full before _STREAM_END trips queue_put_timeout_seconds, cleans up resources, and raises TimeoutError on next read."""
+async def test_stream_queue_put_timeout_on_stream_end_sentinel_frees_resources_and_raises(
+        service_kwargs,
+        trace_writer,
+        caplog: pytest.LogCaptureFixture,
+):
+    """Stalling before _STREAM_END logs stream_consumer_timeout, preserves stream.result, leaves Trace clean, and raises TimeoutError."""
     producer_done = asyncio.Event()
     global_sem = asyncio.Semaphore(1)
     agent_sem = asyncio.Semaphore(1)
@@ -570,33 +580,284 @@ async def test_stream_queue_put_timeout_on_stream_end_sentinel_frees_resources_a
     )
 
     with assert_no_resource_warnings():
-        async with service.stream(
-                [user_msg("stall-end")],
-                max_queue_size=1,
-                queue_put_timeout_seconds=0.05,
-        ) as stream:
-            # Consume RunStartedEvent; producer puts FinishedEvent into the 1-slot queue, finishes run,
-            # releases semaphores & Trace, then blocks on queue.put(_STREAM_END) until timeout.
-            first = await stream.__anext__()
-            assert isinstance(first, RunStartedEvent)
-            assert stream._task is not None
-            stream._task.add_done_callback(lambda _t: producer_done.set())
+        with caplog.at_level(logging.WARNING, logger="det_spine.service"):
+            async with service.stream(
+                    [user_msg("stall-end")],
+                    max_queue_size=1,
+                    queue_put_timeout_seconds=0.05,
+            ) as stream:
+                # Consume RunStartedEvent; producer puts FinishedEvent into the 1-slot queue, finishes run,
+                # releases semaphores & Trace, then blocks on queue.put(_STREAM_END) until timeout.
+                first = await stream.__anext__()
+                assert isinstance(first, RunStartedEvent)
+                run_id = first.run_id
+                assert stream._task is not None
+                stream._task.add_done_callback(lambda _t: producer_done.set())
 
-            await asyncio.wait_for(producer_done.wait(), timeout=2.0)
+                await asyncio.wait_for(producer_done.wait(), timeout=2.0)
 
-            await assert_free_slots(agent_sem, 1)
-            await assert_free_slots(global_sem, 1)
-            assert trace_writer.flush()
-            assert not trace_writer._active_runs
+                await assert_free_slots(agent_sem, 1)
+                await assert_free_slots(global_sem, 1)
+                assert trace_writer.flush()
+                assert not trace_writer._active_runs
 
-            with pytest.raises(TimeoutError, match="stream end sentinel"):
-                await asyncio.wait_for(stream.__anext__(), timeout=1.0)
-            assert stream.closed is True
+                with pytest.raises(TimeoutError, match="stream end sentinel"):
+                    await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+                assert stream.closed is True
+                assert stream.result is not None
+                assert stream.result.answer == "ok"
 
+    assert stream.result is not None
+    assert stream.result.answer == "ok"
+    warnings_logged = [r for r in caplog.records if getattr(r, "error_code", None) == "stream_consumer_timeout"]
+    assert len(warnings_logged) == 1
+    assert warnings_logged[0].run_id == run_id
+    records = read_jsonl(trace_writer.runs_dir / f"{run_id}.jsonl")
+    assert [r["t"] for r in records] == ["start"]
     await assert_free_slots(agent_sem, 1)
     await assert_free_slots(global_sem, 1)
     assert trace_writer.flush()
     assert not trace_writer._active_runs
+
+
+async def test_stream_end_sentinel_timeout_preserves_run_id_on_unhandled_producer_error(
+        service_kwargs,
+        trace_writer,
+        caplog: pytest.LogCaptureFixture,
+):
+    """When producer crashes with state.result=None and _STREAM_END times out, WARNING retains trace.run_id and original error propagates."""
+    producer_done = asyncio.Event()
+
+    async def _crash(*, task: Task, trace: Trace) -> AgentResult:
+        del task, trace
+        raise RuntimeError("producer-boom")
+
+    global_sem = asyncio.Semaphore(1)
+    agent_sem = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": FakeRunner(_crash)},
+        semaphore=global_sem,
+        agent_semaphore=agent_sem,
+        agent_name="crashing_end_agent",
+    )
+
+    with assert_no_resource_warnings():
+        with bind_run_id("outer-unrelated-run-id"):
+            with caplog.at_level(logging.WARNING, logger="det_spine.service"):
+                async with service.stream(
+                        [user_msg("crash-and-stall")],
+                        max_queue_size=1,
+                        queue_put_timeout_seconds=0.05,
+                ) as stream:
+                    # Consume RunStartedEvent; producer crashes, fills queue(1) with FinishedEvent(status='failed'),
+                    # exits bind_run_id with state.result=None, then times out putting _STREAM_END.
+                    first = await stream.__anext__()
+                    assert isinstance(first, RunStartedEvent)
+                    run_id = first.run_id
+                    assert stream._task is not None
+                    stream._task.add_done_callback(lambda _t: producer_done.set())
+
+                    await asyncio.wait_for(producer_done.wait(), timeout=2.0)
+
+                    assert stream.result is None
+                    assert stream._state.run_id == run_id
+
+                    with pytest.raises(RuntimeError, match="producer-boom"):
+                        await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+                    assert stream.closed is True
+
+    warnings_logged = [r for r in caplog.records if getattr(r, "error_code", None) == "stream_consumer_timeout"]
+    assert len(warnings_logged) == 1
+    assert warnings_logged[0].run_id == run_id
+    assert warnings_logged[0].run_id != "outer-unrelated-run-id"
+    assert warnings_logged[0].agent == "crashing_end_agent"
+    assert get_current_run_id() is None
+    await assert_free_slots(agent_sem, 1)
+    await assert_free_slots(global_sem, 1)
+    assert trace_writer.flush()
+    assert not trace_writer._active_runs
+
+
+async def test_stream_consumer_timeout_vs_external_aclose_in_jsonl_trace(
+        service_kwargs,
+        trace_writer,
+        caplog: pytest.LogCaptureFixture,
+):
+    """Distinguish stalled stream consumer timeout from external aclose() in JSONL across parallel tools, single-step finish, and plain FakeRunner."""
+    tool_entered = asyncio.Event()
+    release_tool = asyncio.Event()
+
+    async def _safe_tool_fn(value: str = "ok") -> str:
+        tool_entered.set()
+        if value == "block":
+            await release_tool.wait()
+        else:
+            await asyncio.sleep(0.02)
+        return f"OK:{value}"
+
+    safe_tool = Tool(
+        name="safe_echo",
+        description="Concurrency-safe echo tool",
+        fn=_safe_tool_fn,
+        args_model=EchoArgs,
+        concurrency_safe=True,
+    )
+    tariff = TariffRates(input_cost_per_million=100.0, output_cost_per_million=200.0)
+    limits = make_budget_limits(max_steps=3, max_seconds=30.0, max_tokens=10_000, max_cost=0.5)
+
+    def _make_parallel_batch_model(block_tools: bool) -> FunctionModel:
+        def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            del messages, info
+            val = "block" if block_tools else "fast"
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(tool_name="safe_echo", args={"value": val}, tool_call_id="p1"),
+                    ToolCallPart(tool_name="safe_echo", args={"value": f"{val}_2"}, tool_call_id="p2"),
+                ],
+                usage=RequestUsage(input_tokens=40, output_tokens=10),
+            )
+
+        return FunctionModel(_handler, model_name="fake-parallel-stream")
+
+    # (A) Parallel tool batch via AgentService.stream() through _GuardedEventSink:
+    #     stalled consumer records ('error', 'stream_consumer_timeout') -> ('unexpected_error', 'CancelledError') with real Budget.
+    parallel_runner = build_pydantic_runner(
+        model=_make_parallel_batch_model(block_tools=False),
+        tools=[safe_tool],
+        registry=ToolRegistry([safe_tool], default_timeout_seconds=5.0, max_output_chars=1000),
+        policy=AgentPolicy(empty_limit=2, repeat_limit=3, max_concurrent_tools=4),
+        max_steps=limits.max_steps,
+        tariff=tariff,
+    )
+    parallel_service = AgentService(
+        runner=parallel_runner,
+        system_prompt="sys",
+        trace_writer=trace_writer,
+        budget_limits=limits,
+        semaphore=asyncio.Semaphore(1),
+        agent_name="parallel_stream_agent",
+    )
+    producer_done = asyncio.Event()
+    with assert_no_resource_warnings():
+        with caplog.at_level(logging.WARNING, logger="det_spine.service"):
+            async with parallel_service.stream(
+                    [user_msg("parallel-stall")],
+                    max_queue_size=1,
+                    queue_put_timeout_seconds=0.05,
+            ) as stream:
+                first = await stream.__anext__()
+                assert isinstance(first, RunStartedEvent)
+                stalled_run_id = first.run_id
+                assert stream._task is not None
+                stream._task.add_done_callback(lambda _t: producer_done.set())
+
+                await asyncio.wait_for(producer_done.wait(), timeout=2.0)
+                with pytest.raises(TimeoutError, match="consumer stopped reading"):
+                    await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+
+    assert trace_writer.flush()
+    stalled_records = read_jsonl(trace_writer.runs_dir / f"{stalled_run_id}.jsonl")
+    assert [(r["t"], r.get("kind")) for r in stalled_records[-2:]] == [
+        ("error", "stream_consumer_timeout"),
+        ("unexpected_error", "CancelledError"),
+    ]
+    timeout_rec = stalled_records[-2]
+    assert timeout_rec["step"] == 1
+    assert timeout_rec["message"] == "TimeoutError"
+    assert timeout_rec["budget"]["steps"] == "1/3"
+    assert timeout_rec["budget"]["tokens"] == "50/10000"
+    assert timeout_rec["budget"]["cost"] == "0.006000/0.5"
+    assert any(getattr(r, "error_code", None) == "stream_consumer_timeout" for r in caplog.records)
+
+    # (B) External aclose() / client disconnect writes only unexpected_error: CancelledError (no stream_consumer_timeout).
+    caplog.clear()
+    tool_entered.clear()
+    disconnect_runner = build_pydantic_runner(
+        model=_make_parallel_batch_model(block_tools=True),
+        tools=[safe_tool],
+        registry=ToolRegistry([safe_tool], default_timeout_seconds=5.0, max_output_chars=1000),
+        policy=AgentPolicy(empty_limit=2, repeat_limit=3, max_concurrent_tools=4),
+        max_steps=limits.max_steps,
+        tariff=tariff,
+    )
+    disconnect_service = AgentService(
+        runner=disconnect_runner,
+        system_prompt="sys",
+        trace_writer=trace_writer,
+        budget_limits=limits,
+        semaphore=asyncio.Semaphore(1),
+        agent_name="disconnect_stream_agent",
+    )
+    disconnected_run_id: str | None = None
+    with assert_no_resource_warnings():
+        with caplog.at_level(logging.WARNING, logger="det_spine.service"):
+            async with disconnect_service.stream([user_msg("external-disconnect")], max_queue_size=4) as stream:
+                async for ev in stream:
+                    disconnected_run_id = ev.run_id
+                    if isinstance(ev, ToolStartedEvent):
+                        await asyncio.wait_for(tool_entered.wait(), timeout=2.0)
+                        break
+
+    assert disconnected_run_id is not None
+    assert trace_writer.flush()
+    disconnect_records = read_jsonl(trace_writer.runs_dir / f"{disconnected_run_id}.jsonl")
+    assert not any(r.get("kind") == "stream_consumer_timeout" for r in disconnect_records)
+    assert disconnect_records[-1]["t"] == "unexpected_error"
+    assert disconnect_records[-1]["kind"] == "CancelledError"
+    assert not any(getattr(r, "error_code", None) == "stream_consumer_timeout" for r in caplog.records)
+
+    # (C) Single-step PydanticAgentRunner that already wrote t='finish' and times out delivering FinishedEvent
+    #     must NOT append stream_consumer_timeout after t='finish'.
+    single_step_runner = build_pydantic_runner(
+        model=make_text_model("done-fast"),
+        tools=[],
+        registry=ToolRegistry([]),
+        policy=AgentPolicy(empty_limit=1, repeat_limit=1),
+        max_steps=1,
+    )
+    single_step_service = AgentService(
+        runner=single_step_runner,
+        system_prompt="sys",
+        trace_writer=trace_writer,
+        budget_limits=make_budget_limits(max_steps=1, max_seconds=10.0, max_tokens=2000, max_cost=0.0),
+        semaphore=asyncio.Semaphore(1),
+        agent_name="post_finish_timeout_agent",
+    )
+    q_post_finish: asyncio.Queue[Any] = asyncio.Queue(maxsize=2)
+    sink_post_finish = _QueueEventSink(q_post_finish, put_timeout_seconds=0.05)
+    with pytest.raises(asyncio.CancelledError):
+        await single_step_service.run([user_msg("hi")], event_sink=sink_post_finish)
+
+    assert sink_post_finish.consumer_timed_out is True
+    post_finish_run_id = q_post_finish.get_nowait().run_id
+    assert trace_writer.flush()
+    post_finish_records = read_jsonl(trace_writer.runs_dir / f"{post_finish_run_id}.jsonl")
+    assert any(r["t"] == "finish" for r in post_finish_records)
+    assert not any(r.get("kind") == "stream_consumer_timeout" for r in post_finish_records)
+
+    # (D) Plain AgentRunner (FakeRunner) with max_queue_size=1 timing out on FinishedEvent before t='finish'
+    #     writes ('error', 'stream_consumer_timeout') with step=0 and synthetic Budget before CancelledError.
+    plain_service = AgentService(
+        **{**service_kwargs, "runner": FakeRunner()},
+        semaphore=asyncio.Semaphore(1),
+        agent_name="plain_timeout_trace_agent",
+    )
+    q_plain: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
+    sink_plain = _QueueEventSink(q_plain, put_timeout_seconds=0.05)
+    with pytest.raises(asyncio.CancelledError):
+        await plain_service.run([user_msg("plain-stall")], event_sink=sink_plain)
+
+    assert sink_plain.consumer_timed_out is True
+    plain_run_id = q_plain.get_nowait().run_id
+    assert trace_writer.flush()
+    plain_records = read_jsonl(trace_writer.runs_dir / f"{plain_run_id}.jsonl")
+    assert [(r["t"], r.get("kind")) for r in plain_records] == [
+        ("start", None),
+        ("error", "stream_consumer_timeout"),
+        ("unexpected_error", "CancelledError"),
+    ]
+    assert plain_records[1]["step"] == 0
+    assert plain_records[1]["message"] == "TimeoutError"
 
 
 @pytest.mark.parametrize(

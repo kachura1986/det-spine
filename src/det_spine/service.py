@@ -14,6 +14,7 @@ from .domain import (
     DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
     AgentEvent,
     AgentResult,
+    Budget,
     BudgetLimits,
     EventSink,
     FinishedEvent,
@@ -83,6 +84,7 @@ _STREAM_END: Final[_StreamEnd] = _StreamEnd()
 class _StreamState:
     """Shared outcome holder letting the background producer avoid strong references to ``AgentEventStream``."""
 
+    run_id: str | None = None
     result: AgentResult | None = None
     error: BaseException | None = None
 
@@ -90,7 +92,7 @@ class _StreamState:
 class _QueueEventSink:
     """Internal :class:`EventSink` pushing lifecycle events onto a bounded queue until closed."""
 
-    __slots__ = ('_queue', '_state', '_put_timeout_seconds', '_closed')
+    __slots__ = ('_queue', '_state', '_put_timeout_seconds', '_closed', '_consumer_timed_out')
 
     def __init__(
             self,
@@ -103,17 +105,25 @@ class _QueueEventSink:
         self._state = state
         self._put_timeout_seconds = put_timeout_seconds
         self._closed = False
+        self._consumer_timed_out = False
 
     @property
     def closed(self) -> bool:
         """Return True once :meth:`close` has been called."""
         return self._closed
 
+    @property
+    def consumer_timed_out(self) -> bool:
+        """Return True once :meth:`on_event` aborted due to ``put_timeout_seconds``."""
+        return self._consumer_timed_out
+
     def close(self) -> None:
         """Stop accepting further events so a cancelling producer never blocks on a full queue."""
         self._closed = True
 
     async def on_event(self, event: AgentEvent) -> None:
+        if self._state is not None and self._state.run_id is None:
+            self._state.run_id = event.run_id
         if self._closed:
             return
         if self._put_timeout_seconds is None:
@@ -123,6 +133,7 @@ class _QueueEventSink:
             async with asyncio.timeout(self._put_timeout_seconds):
                 await self._queue.put(event)
         except TimeoutError as exc:
+            self._consumer_timed_out = True
             self.close()
             if self._state is not None and self._state.error is None:
                 timeout_err = TimeoutError(
@@ -131,6 +142,17 @@ class _QueueEventSink:
                 )
                 timeout_err.__cause__ = exc
                 self._state.error = timeout_err
+            logger.warning(
+                'Stream consumer timed out delivering event after %ss; aborting run | kind=%s',
+                self._put_timeout_seconds,
+                event.kind,
+                extra={
+                    'run_id': event.run_id,
+                    'error_code': 'stream_consumer_timeout',
+                    'event_kind': event.kind,
+                    'agent': event.agent_name,
+                },
+            )
             raise asyncio.CancelledError from exc
 
 
@@ -170,6 +192,19 @@ async def _run_stream_producer(
                         )
                         timeout_err.__cause__ = exc
                         state.error = timeout_err
+                    logger.warning(
+                        'Stream consumer timed out delivering stream end sentinel after %ss',
+                        queue_put_timeout_seconds,
+                        extra={
+                            'run_id': (
+                                state.run_id
+                                if state.run_id is not None
+                                else (state.result.run_id if state.result is not None else None)
+                            ),
+                            'error_code': 'stream_consumer_timeout',
+                            'agent': service._agent_name,
+                        },
+                    )
         if sink.closed and state.error is not None:
             with suppress(asyncio.QueueFull):
                 queue.put_nowait(_STREAM_END)
@@ -686,10 +721,10 @@ class AgentService:
                 agent_name=trace.agent_name,
             ),
         )
-        finished_emitted = False
+        finished_event_attempted = False
         try:
             result = await self._runner.run(task, trace=trace)
-            finished_emitted = True
+            finished_event_attempted = True
             await emit_agent_event(
                 event_sink,
                 FinishedEvent(
@@ -701,7 +736,15 @@ class AgentService:
             )
             return result
         except asyncio.CancelledError:
-            if not finished_emitted:
+            if getattr(event_sink, 'consumer_timed_out', False) and not trace.finished:
+                trace.error(
+                    step=0,
+                    kind='stream_consumer_timeout',
+                    message='TimeoutError',
+                    latency_ms=0,
+                    budget=Budget(limits=task.budget_limits),
+                )
+            if not finished_event_attempted:
                 await emit_agent_event(
                     event_sink,
                     FinishedEvent(
@@ -712,7 +755,7 @@ class AgentService:
                 )
             raise
         except Exception as exc:
-            if not finished_emitted:
+            if not finished_event_attempted:
                 await emit_agent_event(
                     event_sink,
                     FinishedEvent(
@@ -775,6 +818,9 @@ class AgentService:
                     model=runner_model_name,
                     budget_limits=self._budget_limits,
                 )
+
+            if isinstance(event_sink, _QueueEventSink) and event_sink._state is not None:
+                event_sink._state.run_id = trace.run_id
 
             with bind_run_id(trace.run_id):
                 if writer_closed:

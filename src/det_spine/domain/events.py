@@ -241,6 +241,11 @@ class _GuardedEventSink:
         self._suppressed_count = 0
         self._summary_emitted = False
 
+    @property
+    def consumer_timed_out(self) -> bool:
+        """Return True if the wrapped sink aborted due to a stalled stream consumer timeout."""
+        return bool(getattr(self._inner, 'consumer_timed_out', False))
+
     async def on_event(self, event: AgentEvent) -> None:
         try:
             if self._timeout_seconds is not None:

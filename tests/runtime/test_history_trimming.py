@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from _testing import assistant_resp, echo_tool, make_budget_limits, make_task, user_req
+from _testing import EchoArgs, assistant_resp, echo_tool, make_budget_limits, make_task, user_req
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic_ai.messages import (
@@ -28,6 +28,7 @@ from det_spine import (
     ContextLimits,
     ContextOverflow,
     TerminationReason,
+    Tool,
     Trace,
 )
 from det_spine.runtime import build_pydantic_runner
@@ -772,6 +773,97 @@ def test_tool_return_part_truncates_oversized_string_without_mutating_input() ->
     assert isinstance(json.loads(part_over_list.content), list)
 
     assert trim_model_messages(trimmed, system_prompt=SYSTEM) == trimmed
+
+
+async def test_tool_return_part_preserves_valid_json_when_truncating_serialized_json_strings() -> None:
+    """Serialized JSON object/array strings (including ToolRegistry output and leading whitespace) truncate structurally while invalid bracketed text falls back to truncate_text."""
+    limit = 300
+    limits = ContextLimits(per_tool_msg_limit=limit)
+
+    async def _catalog_fn(value: str = 'ok') -> dict[str, Any]:
+        del value
+        return {
+            'sku': 'SKU-100',
+            'rows': [{'code': f'R-{i}', 'spec': 's' * 60} for i in range(25)],
+        }
+
+    catalog_tool = Tool(
+        name='catalog',
+        description='Return structured catalog rows',
+        fn=_catalog_fn,
+        args_model=EchoArgs,
+        max_output_chars=15_000,
+    )
+    registry = ToolRegistry([catalog_tool], default_timeout_seconds=5.0, max_output_chars=15_000)
+    registry_res = await registry.invoke({'name': 'catalog', 'arguments': {'value': 'go'}})
+    assert isinstance(registry_res.content, str)
+    assert len(registry_res.content) > limit
+
+    ws_json_array = '  \n\t' + json.dumps([{'id': i, 'text': 'v' * 40} for i in range(20)])
+    invalid_brace_text = '{not valid json: ' + ('a' * (limit + 200)) + ' tail}'
+    invalid_bracket_text = '[INFO] log entry: ' + ('b' * (limit + 200)) + ' end'
+
+    orig_req = ModelRequest(parts=[
+        ToolReturnPart(tool_name='catalog', content=registry_res.content, tool_call_id='c_dict_str'),
+        ToolReturnPart(tool_name='catalog', content=ws_json_array, tool_call_id='c_list_ws'),
+        ToolReturnPart(tool_name='catalog', content=invalid_brace_text, tool_call_id='c_bad_brace'),
+        ToolReturnPart(tool_name='catalog', content=invalid_bracket_text, tool_call_id='c_bad_bracket'),
+    ])
+    history: list[ModelMessage] = [
+        user_req('inspect catalog'),
+        ModelResponse(parts=[
+            ToolCallPart(tool_name='catalog', args={}, tool_call_id='c_dict_str'),
+            ToolCallPart(tool_name='catalog', args={}, tool_call_id='c_list_ws'),
+            ToolCallPart(tool_name='catalog', args={}, tool_call_id='c_bad_brace'),
+            ToolCallPart(tool_name='catalog', args={}, tool_call_id='c_bad_bracket'),
+        ]),
+        orig_req,
+    ]
+
+    trimmed, window = prepare_model_history(history, system_prompt=SYSTEM, limits=limits)
+
+    # Original ModelRequest must stay untouched
+    assert orig_req.parts[0].content == registry_res.content
+    assert orig_req.parts[1].content == ws_json_array
+
+    trimmed_req = trimmed[-1]
+    assert isinstance(trimmed_req, ModelRequest)
+    part_dict, part_list, part_bad_brace, part_bad_bracket = trimmed_req.parts
+
+    # Serialized JSON dict from ToolRegistry stays valid JSON with preserved outer dict type
+    assert isinstance(part_dict, ToolReturnPart) and isinstance(part_dict.content, str)
+    assert len(part_dict.content) <= limit
+    parsed_dict = json.loads(part_dict.content)
+    assert isinstance(parsed_dict, dict)
+    assert parsed_dict['sku'] == 'SKU-100'
+    assert isinstance(parsed_dict['rows'], list)
+    assert parsed_dict['rows'][-1]['_truncated'] is True
+
+    # Leading-whitespace JSON array string stays valid JSON with preserved outer list type
+    assert isinstance(part_list, ToolReturnPart) and isinstance(part_list.content, str)
+    assert len(part_list.content) <= limit
+    parsed_list = json.loads(part_list.content)
+    assert isinstance(parsed_list, list)
+    assert parsed_list[-1]['_truncated'] is True
+
+    # Non-JSON strings starting with '{' or '[' fall back to plain truncate_text
+    assert isinstance(part_bad_brace, ToolReturnPart) and isinstance(part_bad_brace.content, str)
+    assert len(part_bad_brace.content) <= limit
+    assert '…[truncated ' in part_bad_brace.content
+
+    assert isinstance(part_bad_bracket, ToolReturnPart) and isinstance(part_bad_bracket.content, str)
+    assert len(part_bad_bracket.content) <= limit
+    assert '…[truncated ' in part_bad_bracket.content
+
+    # Context window mirrors trimmed payloads and re-trimming is strictly idempotent
+    tool_msgs = [m for m in window.messages if m.get('role') == 'tool']
+    assert [m['content'] for m in tool_msgs] == [
+        part_dict.content,
+        part_list.content,
+        part_bad_brace.content,
+        part_bad_bracket.content,
+    ]
+    assert trim_model_messages(trimmed, system_prompt=SYSTEM, limits=limits) == trimmed
 
 
 def test_tool_return_truncation_is_idempotent_and_matches_context_window() -> None:

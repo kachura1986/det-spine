@@ -1,4 +1,5 @@
 """Unit tests for det_spine.builder catalog resolution, duplicate checks, and tool name collisions."""
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -98,7 +99,7 @@ def test_select_postcondition_none_and_resolution() -> None:
     ) is spec
 
 
-@pytest.mark.parametrize('source', [Path('/cfg/agents.yaml'), None], ids=['with_source', 'without_source'])
+@pytest.mark.parametrize('source', [Path('/cfg/05_agents.yaml'), None], ids=['with_source', 'without_source'])
 @pytest.mark.parametrize(
     ('kind', 'agent_name', 'expected_unknown', 'expected_available'),
     [
@@ -199,7 +200,7 @@ def test_build_agent_services_unknown_catalog_reference_fails_fast_before_model_
         expected_yaml_avail: str,
 ) -> None:
     """Unknown tools, toolsets, and postconditions fail fast in both entrypoints with config_source before model_factory."""
-    source_path = Path('/cfg/agents.yaml')
+    source_path = Path('/cfg/05_agents.yaml')
     factory_calls = 0
 
     def _forbidden_factory(_m: Any) -> Any:
@@ -264,7 +265,7 @@ def test_build_agent_services_rejects_duplicate_names_in_tools_and_toolsets_cata
 
 def test_build_agent_services_rejects_tool_name_collisions_across_native_and_toolsets() -> None:
     """Duplicate tool names across native tools and toolsets (or across two selected toolsets) fail fast with config_source."""
-    source_path = Path('/cfg/agents.yaml')
+    source_path = Path('/cfg/05_agents.yaml')
     factory_calls = 0
 
     def _counting_factory(_m: Any) -> Any:
@@ -302,3 +303,62 @@ def test_build_agent_services_rejects_tool_name_collisions_across_native_and_too
         "agent 'ag' has duplicate tool name 'shared' across tools and toolset 'ts_second'."
     )
     assert factory_calls == 0
+
+
+@pytest.mark.parametrize(
+    ('second_overrides', 'expected_exc', 'expected_match'),
+    [
+        ({'tools': ('missing_tool',)}, ValueError, "unknown tools \\['missing_tool'\\]"),
+        ({'tools': (), 'toolsets': ('missing_ts',)}, ValueError, "unknown toolsets \\['missing_ts'\\]"),
+        ({'tools': (), 'postcondition': 'missing_rule'}, ValueError, "unknown postcondition 'missing_rule'"),
+        ({'tools': ('alpha',), 'toolsets': ('ts_collision',)}, ValueError, "duplicate tool name 'alpha'"),
+        ({'tools': ('sync_tool',)}, TypeError, 'must be an async callable'),
+    ],
+    ids=[
+        'unknown_tool',
+        'unknown_toolset',
+        'unknown_postcondition',
+        'tool_name_collision',
+        'sync_tool_fn',
+    ],
+)
+def test_build_agent_services_two_phase_validation_skips_model_factory_and_warnings_when_later_agent_invalid(
+        caplog: pytest.LogCaptureFixture,
+        second_overrides: dict[str, Any],
+        expected_exc: type[Exception],
+        expected_match: str,
+) -> None:
+    """When a later agent fails validation or ToolRegistry setup, model_factory and startup warnings are not triggered for earlier agents."""
+    factory_calls = 0
+
+    def _forbidden_factory(_m: Any) -> Any:
+        nonlocal factory_calls
+        factory_calls += 1
+        return make_text_model('ok')
+
+    def _sync_fn(value: str = 'ok') -> str:
+        return value
+
+    configs = {
+        'valid_first': make_agent_config(tools=('alpha',), postcondition='ok_rule'),
+        'broken_second': make_agent_config(**second_overrides),
+    }
+
+    with caplog.at_level(logging.WARNING, logger='det_spine.builder'):
+        with pytest.raises(expected_exc, match=expected_match):
+            build_agent_services(
+                configs,
+                model_factory=_forbidden_factory,
+                provider='UnrecognizedGW',
+                trace_writer=None,
+                tools=[
+                    make_tool('alpha'),
+                    make_tool('sync_tool', fn=_sync_fn),
+                ],
+                toolsets=[Toolset.static('ts_collision', [make_tool('alpha')])],
+                postconditions={'ok_rule': _ok_rule},
+                max_concurrent_runs=1,
+            )
+
+    assert factory_calls == 0
+    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []

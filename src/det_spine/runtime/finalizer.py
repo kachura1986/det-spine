@@ -1,4 +1,5 @@
 import logging
+import math
 from collections.abc import Sequence
 from typing import Any, Final
 
@@ -19,6 +20,7 @@ from ..context import ContextOverflow
 from ..domain import MIN_EXPECTED_TOKENS, Finalization, FinalizingEvent, Reply, emit_agent_event
 from .deps import PydanticRunDeps
 from .history import ensure_system_instructions, messages_to_canonical_history, prepare_model_history
+from .instrumentation import estimate_preflight_min_cost
 from .models import resolve_model_settings
 from .output import extract_response_usage, log_internal_exception, normalize_model_response
 from .retry import RetryFailure, execute_with_retry
@@ -141,8 +143,9 @@ async def finalize_after_max_steps(
     Perform one bounded tool-less synthesis call after ``max_steps``; fall back deterministically on failure.
 
     CONTRACT: does not increment ``budget.steps``, emits :class:`~det_spine.domain.FinalizingEvent`, checks remaining
-    wall-clock and ``MIN_EXPECTED_TOKENS`` pre-flight, closes any unpaired ``ToolCallPart`` before trimming, clamps
-    per-call ``max_tokens`` to ``budget.remaining_tokens()``, retries transient failures according to
+    wall-clock, ``MIN_EXPECTED_TOKENS``, and finite remaining cost (including pre-flight minimum input cost when
+    ``deps.llm.tariff`` is configured), closes any unpaired ``ToolCallPart`` before trimming, clamps per-call
+    ``max_tokens`` to ``budget.remaining_tokens()``, retries transient failures according to
     ``deps.llm.retry_settings``, records ``trace.finalize`` on success (plus ``finalization_overrun`` if
     cost/tokens/time crossed limits), and emits exactly one ``finalization_fallback`` event on fallback. This is the
     only call site that may bypass ``Budget.can_start_step()``.
@@ -162,7 +165,12 @@ async def finalize_after_max_steps(
             ),
         )
 
-    if budget.remaining_seconds() <= 0 or budget.remaining_tokens() < MIN_EXPECTED_TOKENS:
+    remaining_cost = budget.remaining_cost()
+    if (
+            budget.remaining_seconds() <= 0
+            or budget.remaining_tokens() < MIN_EXPECTED_TOKENS
+            or (not math.isinf(remaining_cost) and remaining_cost <= 0.0)
+    ):
         return fallback_only(deps=deps, captured=captured, message='budget_exhausted')
 
     candidate_messages: list[ModelMessage] = _close_unpaired_tool_calls(captured)
@@ -196,6 +204,22 @@ async def finalize_after_max_steps(
             extra={'run_id': get_current_run_id(), 'step': budget.steps},
         )
         return fallback_only(deps=deps, captured=captured, message='context_overflow')
+
+    if not math.isinf(remaining_cost) and llm.tariff is not None:
+        estimated_min_cost = estimate_preflight_min_cost(
+            context_window,
+            tariff=llm.tariff,
+            limits=llm.context_limits,
+        )
+        if estimated_min_cost > remaining_cost:
+            logger.info(
+                'Finalization preflight cost check failed | step=%s | remaining=%.6f | estimated_min=%.6f',
+                budget.steps,
+                remaining_cost,
+                estimated_min_cost,
+                extra={'run_id': get_current_run_id(), 'step': budget.steps, 'error_code': 'preflight_cost'},
+            )
+            return fallback_only(deps=deps, captured=captured, message='budget_exhausted')
 
     finalize_messages = ensure_system_instructions(trimmed_messages, context_window.system, force=True)
     request_params = ModelRequestParameters(function_tools=[], allow_text_output=True)

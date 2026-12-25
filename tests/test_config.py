@@ -377,7 +377,7 @@ def test_load_agent_configs_rejects_non_mapping_root(tmp_path: Path, yaml_text: 
 )
 def test_load_agent_configs_rejects_invalid_agent_names(tmp_path: Path, agent_key: str):
     """Non-string or blank agent keys at the YAML root fail fast with ValueError naming the file."""
-    path = tmp_path / 'agents.yaml'
+    path = tmp_path / '05_agents.yaml'
     path.write_text(f"{agent_key}:\n  system_prompt: hi\n", encoding='utf-8')
 
     with pytest.raises(ValueError) as exc_info:
@@ -507,7 +507,7 @@ def test_load_agent_configs_attaches_source_note_on_validation_error(
         expected_error_type: str,
         expected_loc: tuple[str, ...],
 ):
-    """Validation errors in agents.yaml (including typos like 'tool: []') attach file path and agent name to __notes__."""
+    """Validation errors in 05_agents.yaml (including typos like 'tool: []') attach file path and agent name to __notes__."""
     path = write_agents_yaml(tmp_path, **overrides)
 
     with pytest.raises(ValidationError) as exc_info:

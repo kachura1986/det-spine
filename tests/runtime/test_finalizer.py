@@ -1,6 +1,6 @@
-"""Unit tests for deterministic fallback and unpaired tool-call closing in det_spine.runtime.finalizer."""
+"""Unit tests for deterministic fallback, unpaired tool-call closing, and pre-flight cost checks in det_spine.runtime.finalizer."""
 import pytest
-from _testing import make_run_deps
+from _testing import make_run_deps, read_jsonl
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -13,8 +13,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
-from det_spine import AgentPolicy, Finalization
-from det_spine.runtime.deps import ToolRunState
+from det_spine import AgentPolicy, Finalization, TariffRates, Trace, TraceWriter
+from det_spine.runtime.deps import LLMRunConfig, ToolRunState
 from det_spine.runtime.finalizer import deterministic_fallback, finalize_after_max_steps
 from det_spine.runtime.history import messages_to_canonical_history
 
@@ -204,3 +204,130 @@ async def test_finalize_after_max_steps_closes_unpaired_tool_calls(
     if "c1" in expected_ids:
         c1_return = next(part for part in return_parts if part.tool_call_id == "c1")
         assert c1_return.content == "PAYLOAD:one"
+
+
+# ---------------------------------------------------------------------------
+# Pre-flight cost checks in finalize_after_max_steps
+# ---------------------------------------------------------------------------
+
+async def test_finalize_after_max_steps_enforces_remaining_cost_and_preflight_estimate(
+        trace_writer: TraceWriter,
+) -> None:
+    """finalize_after_max_steps skips LLM when remaining_cost <= 0 or pre-flight estimate exceeds remaining_cost, while allowing max_cost=0 and tariff=None."""
+    captured: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content="x" * 2_000)]),
+        ModelResponse(parts=[ToolCallPart(tool_name="echo", args={"value": "saved"}, tool_call_id="c1")]),
+        ModelRequest(parts=[ToolReturnPart(tool_name="echo", content="PAYLOAD:saved", tool_call_id="c1")]),
+    ]
+    high_tariff = TariffRates(input_cost_per_million=100.0, output_cost_per_million=100.0)
+    policy = AgentPolicy(empty_limit=2, repeat_limit=3, finalize_on_max_steps=True)
+
+    def _make_counting_model(counter: list[int]) -> FunctionModel:
+        def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            del messages, info
+            counter.append(1)
+            return ModelResponse(
+                parts=[TextPart(content="synthesized final answer")],
+                usage=RequestUsage(input_tokens=20, output_tokens=10),
+            )
+
+        return FunctionModel(_handler, model_name="fake-finalizer-cost")
+
+    # (A) remaining_cost <= 0.0 (even with tariff=None) skips LLM and emits single budget_exhausted fallback
+    calls_zero: list[int] = []
+    with Trace(trace_writer) as trace_zero:
+        deps_zero, _ = make_run_deps(
+            trace=trace_zero,
+            policy=policy,
+            llm=LLMRunConfig(tariff=None),
+            tools=ToolRunState.from_policy(policy, has_tool_results=True, last_tool_ok="PAYLOAD:saved"),
+            max_steps=1,
+            max_tokens=5000,
+            max_cost=0.05,
+            steps=1,
+        )
+        deps_zero.budget.cost = 0.05
+        ans_zero, fin_zero = await finalize_after_max_steps(
+            base_model=_make_counting_model(calls_zero),
+            deps=deps_zero,
+            captured=captured,
+        )
+    assert trace_writer.flush()
+    assert calls_zero == []
+    assert fin_zero is Finalization.FALLBACK
+    assert ans_zero is not None and "PAYLOAD:saved" in ans_zero
+    assert trace_zero.path is not None
+    fb_zero = [r for r in read_jsonl(trace_zero.path) if r.get("kind") == "finalization_fallback"]
+    assert len(fb_zero) == 1 and fb_zero[0]["message"] == "budget_exhausted"
+
+    # (B) Positive remaining_cost (0.01) below estimated_min_cost (~0.053) skips LLM with budget_exhausted
+    calls_pre: list[int] = []
+    with Trace(trace_writer) as trace_pre:
+        deps_pre, _ = make_run_deps(
+            trace=trace_pre,
+            policy=policy,
+            llm=LLMRunConfig(tariff=high_tariff),
+            tools=ToolRunState.from_policy(policy, has_tool_results=True, last_tool_ok="PAYLOAD:saved"),
+            max_steps=1,
+            max_tokens=5000,
+            max_cost=0.02,
+            steps=1,
+        )
+        deps_pre.budget.cost = 0.01
+        ans_pre, fin_pre = await finalize_after_max_steps(
+            base_model=_make_counting_model(calls_pre),
+            deps=deps_pre,
+            captured=captured,
+        )
+    assert trace_writer.flush()
+    assert calls_pre == []
+    assert fin_pre is Finalization.FALLBACK
+    assert ans_pre is not None and "PAYLOAD:saved" in ans_pre
+    assert trace_pre.path is not None
+    recs_pre = read_jsonl(trace_pre.path)
+    fb_pre = [r for r in recs_pre if r.get("kind") == "finalization_fallback"]
+    assert len(fb_pre) == 1 and fb_pre[0]["message"] == "budget_exhausted"
+    assert not any(r["t"] == "finalize" for r in recs_pre)
+    assert not any(r.get("kind") == "finalization_overrun" for r in recs_pre)
+
+    # (C) Free model (max_cost=0.0 -> remaining_cost is inf) proceeds even with high tariff
+    calls_free: list[int] = []
+    deps_free, trace_free = make_run_deps(
+        policy=policy,
+        llm=LLMRunConfig(tariff=high_tariff),
+        tools=ToolRunState.from_policy(policy, has_tool_results=True, last_tool_ok="PAYLOAD:saved"),
+        max_steps=1,
+        max_tokens=5000,
+        max_cost=0.0,
+        steps=1,
+    )
+    with trace_free:
+        ans_free, fin_free = await finalize_after_max_steps(
+            base_model=_make_counting_model(calls_free),
+            deps=deps_free,
+            captured=captured,
+        )
+    assert len(calls_free) == 1
+    assert fin_free is Finalization.LLM
+    assert ans_free == "synthesized final answer"
+
+    # (D) Paid model with remaining_cost > 0 and tariff=None skips heuristic estimate and runs LLM
+    calls_no_tariff: list[int] = []
+    deps_no_tariff, trace_no_tariff = make_run_deps(
+        policy=policy,
+        llm=LLMRunConfig(tariff=None),
+        tools=ToolRunState.from_policy(policy, has_tool_results=True, last_tool_ok="PAYLOAD:saved"),
+        max_steps=1,
+        max_tokens=5000,
+        max_cost=0.001,
+        steps=1,
+    )
+    with trace_no_tariff:
+        ans_nt, fin_nt = await finalize_after_max_steps(
+            base_model=_make_counting_model(calls_no_tariff),
+            deps=deps_no_tariff,
+            captured=captured,
+        )
+    assert len(calls_no_tariff) == 1
+    assert fin_nt is Finalization.LLM
+    assert ans_nt == "synthesized final answer"

@@ -46,7 +46,13 @@ def infer_provider(model: Model) -> str | None:
 
 
 def resolve_model_name(model: Model) -> str | None:
-    """Extract ``model_name`` from the innermost non-wrapper ``Model`` layer cycle-safely."""
+    """
+    Extract ``model_name`` from the innermost non-wrapper ``Model`` layer cycle-safely.
+
+    CONTRACT: skips ``WrapperModel`` layers rather than reading ``current.model_name`` on them because
+    ``WrapperModel.model_name`` delegates recursively to ``self.wrapped.model_name`` without cycle detection,
+    which would raise ``RecursionError`` on cyclic wrapper chains.
+    """
     for current in iter_model_chain(model):
         if isinstance(current, WrapperModel):
             continue

@@ -9,6 +9,7 @@ For contract evolution guarantees and core architectural rationales, see:
   - [ADR 0002: Zero-PII Trace Boundary](./adr/0002-zero-pii-trace-boundary.md)
   - [ADR 0003: Verify-Before-Delivery and Result Invariant](./adr/0003-verify-before-delivery.md)
   - [ADR 0004: External Durable Orchestration](./adr/0004-external-durable-orchestration.md)
+  - [ADR 0005: PydanticAI Integration Contract](./adr/0005-pydantic-ai-integration-contract.md)
 
 - [Parallel Tools & Two-Level Concurrency](#parallel-tools--two-level-concurrency)
 - [Tool Contracts](#tool-contracts)
@@ -65,7 +66,7 @@ Enable `concurrency_safe=True` **only** when all of the following hold:
 
 ## Tool Contracts
 
-**Applies to:** `ToolDomainError`, `ToolErrorCode.DOMAIN_REFUSED`, `ToolSettings.temporary_failure_log_level`, `Tool(..., strict=True)`, and tool output truncation
+**Applies to:** `ToolDomainError`, `ToolErrorCode.DOMAIN_REFUSED`, `ToolSettings.temporary_failure_log_level`, `Tool(..., strict=True)`, `ToolOutput`, and tool output truncation
 
 ### Controlled Business Refusals (`ToolDomainError`)
 
@@ -110,6 +111,14 @@ Setting `Tool(..., strict=True)` forwards `strict=True` in the provider `ToolDef
   - **Lists:** drops trailing items and appends `{"_truncated": true, "returned": K, "total": N}` (preserving `total` across repeated history trims).
   - **Dicts:** recurses into the largest nested container first, then truncates long strings (`"...[truncated N chars]"`), then drops whole fields and records their names in `"_truncated_fields"` (or `"_truncated_fields_1"` on key collision).
 - **Rule of thumb:** Return `dict` or `list` from async tools whenever structured data may exceed `max_output_chars` or `ContextLimits.per_tool_msg_limit`.
+
+### Dynamic Tool Activation (`ToolOutput`)
+
+Tools that activate deferred members of a dynamic `Toolset` return `ToolOutput(content=..., activate_tools=...)`. `ToolOutput.__post_init__` validates `activate_tools` fail-fast:
+
+- Rejects `str`, `bytes`, `bytearray`, `memoryview`, `Mapping`, and non-iterable objects with `TypeError` (preventing a bare tool name string such as `activate_tools="my_tool"` from silently splitting into individual characters).
+- Rejects non-string elements with `TypeError` and empty or whitespace-only strings with `ValueError`.
+- Normalizes any other valid iterable of non-empty strings (such as `list[str]`) into an immutable `tuple[str, ...]`.
 
 ### Cancellation, Timeouts & External Side Effects
 
@@ -168,7 +177,7 @@ async with contextlib.aclosing(service.stream(messages)) as events:
 - **Guaranteed cleanup on early exit or disconnect:** Exiting `async with` or `contextlib.aclosing()` (via `break`, an exception, or an SSE/WebSocket client disconnect) immediately awaits `events.aclose()`, which cancels the background producer `asyncio.Task` (interrupting in-flight tools via `asyncio.CancelledError`; see [Cancellation, Timeouts & External Side Effects](#cancellation-timeouts--external-side-effects)) and shields/awaits full resource teardown — releasing both `agent_semaphore` and global `semaphore`, closing `Trace` cleanly without `ResourceWarning`, and resetting the producer task's `run_id` `ContextVar` (without attempting to deliver `FinishedEvent` to an already-closed consumer).
 - **Abandoned stream safety net (`weakref.finalize`):** If an iterated `AgentEventStream` is garbage-collected without calling `aclose()`, a `weakref.finalize` callback closes the internal sink, cancels the in-flight producer task (releasing both semaphores and `Trace`), and emits a diagnostic `ResourceWarning`. Rely on `async with` / `aclosing()` for deterministic cleanup.
 - **Lazy execution & synchronous input staging:** `service.stream(...)` synchronously validates `max_queue_size` (default `DEFAULT_EVENT_QUEUE_SIZE = 64`), `queue_put_timeout_seconds` (default `DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS = 30.0`), `messages` (including `max_attachment_bytes`), `postcondition`, and `metadata`, deep-snapshots all non-binary message containers, and shallow-copies `dict(metadata)`. When the cumulative size of all mutable `bytearray` / `memoryview` buffers in `messages` is below `1 MiB`, all mutable buffers are frozen synchronously too; when the cumulative size reaches `1 MiB`, all mutable buffers are deferred until the start of iteration for `asyncio.to_thread()` freezing. Closing an uniterated `AgentEventStream` never acquires concurrency slots or opens a `Trace`.
-- **Bounded queue, backpressure & stalled-consumer timeout (`queue_put_timeout_seconds`):** `AgentEventStream` buffers events in `asyncio.Queue(maxsize=max_queue_size)`, applying backpressure to the producer when the consumer lags without dropping the terminal `FinishedEvent` on normal completion. Both `queue.put(event)` and the terminal sentinel enqueue are bounded by `queue_put_timeout_seconds` (default `DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS = 30.0`; pass `None` to wait indefinitely). If a stalled consumer stops reading a full queue for longer than `queue_put_timeout_seconds`, the producer closes the internal queue sink, records `TimeoutError`, and aborts via `asyncio.CancelledError` — deterministically releasing both semaphores, `Trace`, and `ContextVar`; if the consumer later resumes reading, its next `__anext__()` immediately closes the stream and raises that `TimeoutError` without hanging.
+- **Bounded queue, backpressure & stalled-consumer timeout (`queue_put_timeout_seconds`):** `AgentEventStream` buffers events in `asyncio.Queue(maxsize=max_queue_size)`, applying backpressure to the producer when the consumer lags without dropping the terminal `FinishedEvent` on normal completion. Both `queue.put(event)` and the terminal sentinel enqueue are bounded by `queue_put_timeout_seconds` (default `DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS = 30.0`; pass `None` to wait indefinitely). If a stalled consumer stops reading a full queue for longer than `queue_put_timeout_seconds`, the producer closes the internal queue sink, logs a `WARNING` (`error_code='stream_consumer_timeout'`), records `TimeoutError`, and aborts via `asyncio.CancelledError` — deterministically releasing both semaphores, `Trace`, and `ContextVar`; if the consumer later resumes reading, its next `__anext__()` immediately closes the stream and raises that `TimeoutError` without hanging. In JSONL traces, a mid-run stalled consumer (before `t='finish'`) records `t='error', kind='stream_consumer_timeout'` immediately before `t='unexpected_error', kind='CancelledError'`, distinguishing it from an external client disconnect / `aclose()` (which records only `t='unexpected_error', kind='CancelledError'`). If the run already delivered `FinishedEvent` (and closed `Trace` with `t='finish'`) before the terminal stream-end sentinel timed out, no extra trace record is written and `stream.result` remains populated (`aclose()` does not clear it) even though the consumer still receives `TimeoutError`.
 
 ### Event Sequence & Tool Pairing Contract
 
@@ -364,6 +373,22 @@ hardened_policy = AgentPolicy(
 - **Leave headroom in `reserved_output_chars`:** When using languages or dense tool schemas with higher token-per-character density, tune `chars_per_token` and keep sufficient headroom in `reserved_output_chars` (or raise `max_estimated_chars` for large-context models).
 - **Truncation behavior:** User and assistant messages are never split mid-text — whole indivisible turns (including `ToolCallPart` ↔ `ToolReturnPart` pairs) are dropped instead. The initial turn (group `0`) is soft-pinned: retained ahead of intermediate turns while budget permits, but dropped cleanly before raising `ContextOverflow` when mandatory active turns need the space. Oversized `ToolReturnPart` payloads are trimmed in place (see [Output Truncation Contract](#output-truncation-contract)).
 
+### Calibrating `chars_per_token` from JSONL Traces
+
+Instead of guessing `ContextLimits.chars_per_token`, calibrate it directly from recorded `t='step'` (and `t='finalize'`) JSONL trace records for a representative workload:
+
+$$\text{observed\_density} = \frac{\text{system\_chars} + \text{window\_chars} + \text{tool\_schema\_chars}}{\text{in\_tokens}}$$
+
+The numerator matches `estimated_chars` in `estimate_preflight_min_cost()` exactly.
+
+- **Direction of tuning:** A **lower** `chars_per_token` produces a **higher** estimated token count and stricter pre-flight `BUDGET_COST` cutoffs. Use a lower percentile (`p10`–`p25` of `observed_density`) when you want strict pre-flight protection on Cyrillic, CJK, or dense JSON workloads, or use `p50` (or slightly above) to keep pre-flight conservative without false `preflight_cost` aborts while relying on exact post-step accounting in `Budget.record_llm()`.
+- **Four sources of systematic bias:**
+  1. **Multimodal attachments:** `window_chars` adds a synthetic `multimodal_part_weight` (default `1000` chars per non-text part), which is not proportional to the provider's image tile tokens.
+  2. **Provider framing overhead:** Message roles, `tool_call_id` fields, and protocol JSON wrappers consume tokens not counted in raw character sums; this bias is most pronounced on very short prompts.
+  3. **Rejected drafts on `postcondition` retries:** `_trim_model_messages_with_budget()` filters out only `is_discarded_model_response`, while `_is_rejected_text_response()` is excluded only from the canonical projection (`messages_to_canonical_history()`). Consequently, the rejected draft text is still sent to the provider and billed in `in_tokens`, but is omitted from `window_chars` — biasing `observed_density` downward on steps following a failed postcondition.
+  4. **Historical `SystemPromptPart` items:** `_preserve_system_prompt_parts()` retains historical `SystemPromptPart` parts in the outgoing messages, whereas `messages_to_canonical_history()` skips them and `system_chars` counts only `len(context_window.system)`.
+- **Practical sampling rule:** Filter to records with `in_tokens > 0` and compute density strictly on clean text-only steps without multimodal attachments and without a preceding `postcondition` failure (`t='postcondition'`, `status='failed'`). Do **not** subtract `cached_tokens` or `cache_write_tokens` from `in_tokens` — `in_tokens` already represents the total input prompt tokens billed for that step.
+
 ### Binary Attachment Limits, `Task.create_async()` & `asyncio.to_thread()` Buffer Ownership
 
 - **Pre-copy cumulative byte accounting (`max_attachment_bytes`):** Attachment sizes are validated **before** copying buffers, acquiring concurrency slots, or opening a `Trace` (via `validate_initial_messages` and `snapshot_initial_messages_async`, both exported from `det_spine` and `det_spine.domain`, as well as `det_spine.domain.stage_initial_messages`):
@@ -411,7 +436,7 @@ Every line written to a `.jsonl` trace file — including regular event records 
 | `step` / `finalize` | One LLM decision step or post-`max_steps` synthesis call | `step`, `model`, `in_tokens`, `out_tokens`, `cached_tokens`, `cache_write_tokens`, `reasoning_tokens`, `cost`, `latency_ms`, `window_hash`, `window_msgs`, `window_chars` (estimated character weight of kept canonical `window` messages), `dropped_msgs` (canonical messages omitted by history trimming), `system_hash`, `system_chars`, `tool_schema_chars` (serialized character weight of visible tool schemas; `0` on `finalize` where tools are disabled), `decision` (`incomplete` / `tool_call` / `answer` / `empty`), `incomplete_reason`, `tools` (unknown/hidden names masked as `<unknown:<12hex>>`), `visible_tools` (sorted unique tool names sent on this step; `[]` means no tools, `null` means unspecified), `budget` snapshot |
 | `tool` | One tool invocation (or `failed_actions` / validation / unknown-tool interception) | `step`, `tool` (`<unknown>` + `tool_name_hash` for unknown tools), `args_hash`, `args_keys` (schema-filtered field names only), `status`, `error_code`, `message` (`null` for user-sourced errors), `error_hash` + `error_chars` (for `ToolDomainError` / returned `ToolError`), `retryable`, `retry_after`, `truncated`, `bytes_out`, `duration_ms` |
 | `postcondition` | Normal postcondition outcome (`passed` / `failed`) | `kind` (`postcondition_passed` / `postcondition_failed`), `step`, `rule`, `status`, `attempt`, `retries`, `remaining_retries`, `diag_hash`, `diag_chars`, `latency_ms`, `budget` |
-| `error` | Diagnostic or terminal runtime error (`llm_transient`, `llm_retry`, `llm_timeout`, `llm_error`, `preflight_tokens`, `preflight_cost`, `context_overflow` with `message` such as `system_prompt_too_large` / `tool_schemas_too_large` / `pinned_turns_too_large`, `tool_fanout_exceeded`, `toolset_resolve_error`, `postcondition_error`, `finalization_fallback`, `finalization_overrun`, etc.) | `step`, `kind`, `message` (machine-readable code or exception type name — never raw `str(exc)`), `latency_ms`, `budget`; `postcondition_error` adds `rule`, `status="error"`, `attempt`, `retries`, `remaining_retries`, `diag_hash`, `diag_chars` |
+| `error` | Diagnostic or terminal runtime error (`llm_transient`, `llm_retry`, `llm_timeout`, `llm_error`, `preflight_tokens`, `preflight_cost`, `context_overflow` with `message` such as `system_prompt_too_large` / `tool_schemas_too_large` / `pinned_turns_too_large`, `tool_fanout_exceeded`, `toolset_resolve_error`, `postcondition_error`, `stream_consumer_timeout`, `finalization_fallback`, `finalization_overrun`, etc.) | `step`, `kind`, `message` (machine-readable code or exception type name — never raw `str(exc)`), `latency_ms`, `budget`; `postcondition_error` adds `rule`, `status="error"`, `attempt`, `retries`, `remaining_retries`, `diag_hash`, `diag_chars` |
 | `unexpected_error` | Best-effort record emitted by `Trace.__exit__` on unhandled exceptions / cancellation | `kind` (exception class name), `message_hash`, `message_chars` |
 | `finish` | Terminal run summary | `reason`, numeric totals (`steps`, `tokens`, `cost`, `seconds` aligned with `AgentResult`), stringified `budget` snapshot, `answer_chars`, `finalization` |
 

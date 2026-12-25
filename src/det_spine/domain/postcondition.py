@@ -129,7 +129,7 @@ def resolve_postcondition_name(postcondition: PostconditionInput, name: str | No
     """
     Resolve a non-empty rule identifier for ``postcondition`` suitable for trace records.
 
-    CONTRACT: an explicit external ``name`` (e.g. catalog key from ``agents.yaml``) must not conflict with
+    CONTRACT: an explicit external ``name`` (e.g. catalog key from ``05_agents.yaml``) must not conflict with
     ``PostconditionSpec.name`` when both are provided; when ``name`` is ``None``, ``PostconditionSpec.name`` is used
     first, falling back to ``fn.__name__`` if it is a non-empty string or ``type(fn).__name__`` for callable instances.
 

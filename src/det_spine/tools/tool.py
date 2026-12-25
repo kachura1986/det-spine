@@ -1,5 +1,5 @@
 import copy
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final, Literal
@@ -183,10 +183,36 @@ class ToolOutput:
     """
     Optional tool return wrapper carrying model-facing ``content`` alongside a side-channel ``activate_tools`` signal
     for dynamic deferred toolsets.
+
+    CONTRACT: validates ``activate_tools`` fail-fast in ``__post_init__`` — rejects ``str``, ``bytes``, ``bytearray``,
+    ``memoryview``, ``Mapping``, and non-iterable objects with ``TypeError``, rejects non-string elements with
+    ``TypeError`` and empty/whitespace-only strings with ``ValueError``, and normalizes any other valid iterable of
+    non-empty strings (e.g. ``list[str]``) into a ``tuple[str, ...]``.
     """
 
     content: Any
     activate_tools: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        raw: Any = self.activate_tools
+        if isinstance(raw, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(raw, Iterable):
+            raise TypeError(
+                'ToolOutput.activate_tools must be an iterable of non-empty strings '
+                f'(not str, bytes-like, or Mapping); got {type(raw).__name__}.'
+            )
+
+        normalized: list[str] = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise TypeError(
+                    f'ToolOutput.activate_tools items must be non-empty strings; got {type(item).__name__}.'
+                )
+            if not is_non_empty_str(item):
+                raise ValueError('ToolOutput.activate_tools items must be non-empty strings.')
+            normalized.append(item)
+
+        if type(raw) is not tuple:
+            object.__setattr__(self, 'activate_tools', tuple(normalized))
 
 
 @dataclass(frozen=True)
@@ -337,8 +363,9 @@ class Tool:
     - If ``fn`` returns ``str`` (including manually serialized JSON), exceeding the output limit applies text truncation
       via ``truncate_text`` with a ``…[truncated N chars]…`` marker, which breaks JSON validity; for structured JSON
       truncation (``truncate_for_model``) in :meth:`ToolRegistry.invoke`, ``fn`` should return a non-string structured
-      object (``dict``, ``list``, Pydantic model, dataclass, etc., after unpacking :class:`ToolOutput`; note that
-      subsequent history re-trimming applies structural truncation only to ``dict`` / ``list``).
+      object (``dict``, ``list``, Pydantic model, dataclass, etc., after unpacking :class:`ToolOutput`). During
+      subsequent history re-trimming to ``per_tool_msg_limit``, both raw ``dict`` / ``list`` payloads and serialized
+      JSON object/array strings are truncated structurally via ``truncate_for_model``.
     - ``args_model`` should use ``ConfigDict(extra='forbid')``: with the default ``extra='ignore'``
       extra fields are silently dropped, while ``extra='allow'`` forwards them into ``fn(**args)`` and
       causes an unrecoverable ``EXECUTION_FAILED`` unless ``fn`` accepts ``**kwargs``.

@@ -241,18 +241,15 @@ ops_assistant:
 
 - **[Operational Manual (`docs/manual.md`)](./docs/manual.md):** Production configuration guide, trace & event schemas, streaming timeouts, context/attachment sizing, BM25 scope, frontier-model tuning, and outcome routing.
 - **[Deprecation & Contract Evolution Policy (`docs/deprecation-policy.md`)](./docs/deprecation-policy.md):** Public contract boundary, minimum one-minor-release `DeprecationWarning` cycle, `frozen=True, extra='forbid'` migration rules, and `TRACE_SCHEMA_VERSION` / `EVENT_SCHEMA_VERSION` evolution.
-- **Architectural Decision Records (`docs/adr/`):**
-  - [ADR 0001: Financially Safe Retries](./docs/adr/0001-financially-safe-retries.md)
-  - [ADR 0002: Zero-PII Trace Boundary](./docs/adr/0002-zero-pii-trace-boundary.md)
-  - [ADR 0003: Verify-Before-Delivery and Result Invariant](./docs/adr/0003-verify-before-delivery.md)
-  - [ADR 0004: External Durable Orchestration](./docs/adr/0004-external-durable-orchestration.md)
+- **[PydanticAI Integration Contract (`ADR 0005`)](./docs/adr/0005-pydantic-ai-integration-contract.md):** Runtime isolation boundary, tested `pydantic-ai-slim` range, private upstream touchpoints, canary defense, and upstream-PR plan.
+- **[Contributing Guide (`CONTRIBUTING.md`)](./CONTRIBUTING.md):** Local setup, CI verification commands (`ruff`, `mypy`, `pytest` markers, packaging smoke checks), architectural invariants, and deprecation rules.
 
 ---
 
 <a id="examples"></a>
 ## Examples
 
-See [`examples/README.md`](./examples/README.md) for 9 runnable end-to-end scripts (`01`–`09`) covering strict JSON classification, tool validation and resilience guards, budget warnings and finalization, read-only NL2SQL with Zero-PII trace auditing, multi-agent YAML configuration, hybrid dynamic tool search, FastAPI HTTP and SSE integration, cancellation-safe idempotent side effects, and local decision-model postconditions via Ollama.
+See [`examples/README.md`](./examples/README.md) for a curated navigator of self-contained runnable end-to-end scripts covering core runtime guardrails, tool resilience and dynamic search, Zero-PII tracing, multimodal VLM inspection, multi-agent YAML composition, FastAPI SSE streaming, durable batch orchestration, and external Temporal worker integration.
 
 ---
 
@@ -273,16 +270,16 @@ See [`examples/README.md`](./examples/README.md) for 9 runnable end-to-end scrip
 From the repository root (via `uv`):
 
 ```bash
-# Default suite: unit, contract (including SQLite crash-recovery), property-based (Hypothesis), stress, and AST guards
+# Default suite: unit, contract (including SQLite crash-recovery & adversarial eval), ENOSPC/EIO fault-injection, property-based/stateful (Hypothesis), stress, and AST guards
 uv run pytest
 
-# Property-based and fuzz invariant tests (Hypothesis) — included in default `uv run pytest`
+# Property-based, stateful (RuleBasedStateMachine), and fuzz invariant tests (Hypothesis) — included in default `uv run pytest`
 uv run pytest -m invariant
 
 # High-concurrency stress tests (semaphores, ToolConcurrencyGate, TraceWriter) — included in default `uv run pytest`
 uv run pytest -m stress
 
-# Opt-in ToolSearch scalability & memoization benchmarks (100 / 1,000 / 10,000 tools) — excluded from default via `-m "not benchmark"`
+# Opt-in benchmarks (ToolSearch scalability, runtime overhead vs. raw PydanticAI, and comparative adversarial eval) — excluded from default via `-m "not benchmark"`
 uv run pytest -m benchmark -s
 
 # FastAPI SSE integration tests (skipped by default without the `examples` dependency group)

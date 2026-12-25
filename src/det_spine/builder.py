@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, overload
 
@@ -21,6 +22,18 @@ logger = logging.getLogger(__name__)
 class _Named(Protocol):
     @property
     def name(self) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedAgentSpec:
+    """Validated per-agent catalogs and ``ToolRegistry`` prepared before calling ``model_factory``."""
+
+    name: str
+    config: AgentConfig
+    selected_tools: list[Tool]
+    selected_toolsets: list[Toolset]
+    selected_postcondition: PostconditionInput | None
+    registry: ToolRegistry
 
 
 def _index_catalog[T: _Named](items: Sequence[T], *, kind: str) -> dict[str, T]:
@@ -257,26 +270,12 @@ def _build_agent_services(
                 raise ValueError("postconditions keys must be non-empty strings.")
             available_postconditions[rule_name] = validate_postcondition_input(verifier, name=rule_name)
 
-    if trace_writer is None:
-        logger.warning(
-            "%sTracing is disabled (trace_writer=None); JSONL audit traces will not be written.",
-            prefix,
-            extra={'error_code': 'tracing_disabled'},
-        )
-
-    build_pydantic_runner_fn = None
-    has_provider_rule_fn = None
-    if configs:
-        from .providers.errors import has_provider_rule as _has_provider_rule
-        from .runtime.runner import build_pydantic_runner as _build_pydantic_runner
-
-        build_pydantic_runner_fn = _build_pydantic_runner
-        has_provider_rule_fn = _has_provider_rule
-
-    services: dict[str, AgentService] = {}
-    warned_providers: set[str] = set()
-
+    # Phase 1: validate all agents and build their ToolRegistry instances fail-fast before any side effects
+    prepared_agents: list[_PreparedAgentSpec] = []
     for name, cfg in configs.items():
+        if not is_non_empty_str(name):
+            raise ValueError(f"{prefix}agent name must be a non-empty string, got {name!r}")
+
         selected = select_tools(
             agent_name=name,
             requested_tools=cfg.tools,
@@ -324,14 +323,43 @@ def _build_agent_services(
             ),
         )
 
-        assert build_pydantic_runner_fn is not None
-        assert has_provider_rule_fn is not None
+        prepared_agents.append(
+            _PreparedAgentSpec(
+                name=name,
+                config=cfg,
+                selected_tools=selected,
+                selected_toolsets=selected_toolsets,
+                selected_postcondition=selected_postcondition,
+                registry=registry,
+            )
+        )
+
+    # Phase 2: log startup warnings, construct models via model_factory, and assemble AgentService instances
+    if trace_writer is None:
+        logger.warning(
+            "%sTracing is disabled (trace_writer=None); JSONL audit traces will not be written.",
+            prefix,
+            extra={'error_code': 'tracing_disabled'},
+        )
+
+    if not prepared_agents:
+        return {}
+
+    from .providers.errors import has_provider_rule as _has_provider_rule
+    from .runtime.runner import build_pydantic_runner as _build_pydantic_runner
+
+    services: dict[str, AgentService] = {}
+    warned_providers: set[str] = set()
+
+    for spec in prepared_agents:
+        name = spec.name
+        cfg = spec.config
         pydantic_model = model_factory(cfg.model)
         effective_provider = cfg.model.provider if cfg.model.provider is not None else provider
         if (
                 effective_provider is not None
                 and effective_provider not in warned_providers
-                and not has_provider_rule_fn(effective_provider)
+                and not _has_provider_rule(effective_provider)
         ):
             warned_providers.add(effective_provider)
             logger.warning(
@@ -341,11 +369,11 @@ def _build_agent_services(
                 name,
                 extra={'provider': effective_provider, 'agent': name},
             )
-        runner: AgentRunner = build_pydantic_runner_fn(
+        runner: AgentRunner = _build_pydantic_runner(
             model=pydantic_model,
-            tools=selected,
-            toolsets=selected_toolsets,
-            registry=registry,
+            tools=spec.selected_tools,
+            toolsets=spec.selected_toolsets,
+            registry=spec.registry,
             policy=cfg.policy,
             max_steps=cfg.budget.max_steps,
             tariff=cfg.model.tariff,
@@ -368,7 +396,7 @@ def _build_agent_services(
             semaphore=semaphore,
             agent_name=name,
             queue_timeout_seconds=queue_timeout_seconds,
-            postcondition=selected_postcondition,
+            postcondition=spec.selected_postcondition,
             postcondition_name=cfg.postcondition,
             agent_semaphore=agent_semaphore,
             max_attachment_bytes=cfg.context.max_attachment_bytes,
@@ -471,9 +499,10 @@ def build_agent_services(
     Raises:
         ValueError: If concurrency, timeout, ``trace_writer`` (closed), ``agent_semaphores`` (unknown agent, same
             instance as global ``semaphore``, or conflicting with ``AgentConfig.max_concurrent_runs``), or factory
-            arguments are invalid, tool or toolset names are duplicated, an agent's native tools collide with toolset
-            tools, ``postconditions`` contains a blank key or a :class:`~det_spine.domain.PostconditionSpec` whose
-            ``name`` conflicts with its catalog key, or an agent references an unknown tool, toolset, or postcondition.
+            arguments are invalid, an agent name in ``configs`` is not a non-empty string, tool or toolset names are
+            duplicated, an agent's native tools collide with toolset tools, ``postconditions`` contains a blank key or
+            a :class:`~det_spine.domain.PostconditionSpec` whose ``name`` conflicts with its catalog key, or an agent
+            references an unknown tool, toolset, or postcondition.
         TypeError: If ``trace_writer`` is not a :class:`TraceWriter` or ``None``, ``agent_semaphores`` is not a
             mapping of ``asyncio.Semaphore`` values, any selected tool is not a :class:`Tool` instance or its
             ``fn`` is not an async callable, or any postcondition is neither callable nor a

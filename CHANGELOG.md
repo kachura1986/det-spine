@@ -5,6 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2026-12-25
+
+### Added
+- **Stream consumer timeout tracing (`det_spine.service`, `det_spine.runtime.runner`, `det_spine.domain.events`, `det_spine.tracing.recorder`):**
+  - Added read-only `Trace.finished` property (set in `Trace.finish()`), `_QueueEventSink.consumer_timed_out`, and pass-through `_GuardedEventSink.consumer_timed_out` so stalled stream consumers hitting `queue_put_timeout_seconds` mid-run (before `t='finish'`) record `t='error', kind='stream_consumer_timeout', message='TimeoutError'` (with live `Budget` in `PydanticAgentRunner._run_impl()` or synthetic `Budget` in `AgentService._run_non_streaming_with_events()` for plain `AgentRunner`s) immediately before `Trace.__exit__` writes `t='unexpected_error', kind='CancelledError'`, distinguishing stalled consumers from external client disconnects / `aclose()`.
+- **Stateful, fault-injection, adversarial eval & overhead benchmark suites (`tests/`):**
+  - Added Hypothesis `RuleBasedStateMachine` suites (`@pytest.mark.invariant`) in `tests/service/test_service_stream_stateful.py` (`AgentEventStreamStateMachine`) and `tests/tracing/test_writer_stateful.py` (`RunMarkerTrackerStateMachine` and `TraceWriterStateMachine`).
+  - Added cross-platform `ENOSPC` / `EIO` fault-injection helpers (`_IOFaultInjector` in `tests/tracing/conftest.py`) and full failure-matrix coverage in `tests/tracing/test_writer_io_errors.py` across `TraceWriter`, `RetentionIndex`, `prune_old_runs()`, and `AgentService.run()` / `stream()`.
+  - Added reusable adversarial `FunctionModel` stubs (`tests/_testing/adversarial.py`), deterministic CI eval suite (`tests/contract/test_adversarial_eval.py`), and opt-in runtime overhead & comparative adversarial eval benchmarks (`tests/contract/test_overhead_benchmark.py`, `@pytest.mark.benchmark`).
+- **Architecture, governance & applied examples (`docs/`, `CONTRIBUTING.md`, `examples/`):**
+  - Added `docs/adr/0005-pydantic-ai-integration-contract.md` (layer isolation, tested `pydantic-ai-slim[openai]>=2.73.0,<3.0.0` range, private upstream touchpoints including `capture_run_messages`, canary defense, and upstream-PR plan) and root `CONTRIBUTING.md` (included in `sdist` via `pyproject.toml`), linked from `README.md` and `docs/manual.md`.
+  - Added runnable applied examples `examples/10_multi_model_consilium.py` (+ `examples/10_consilium.yaml`), `examples/11_concurrent_citation_grounding.py`, `examples/12_durable_batch_and_token_calculator.py`, `examples/13_multimodal_media_and_infostyle_qc.py`, `examples/14_taxonomy_search_and_moderation_sse.py`, and `examples/15_temporal_activity_worker.py` (Temporal Activity integration via `uv run --with temporalio`), and updated `examples/README.md`.
+- **Release CI gate & pinned GitHub Actions (`.github/workflows/`):**
+  - Pinned `actions/checkout`, `astral-sh/setup-uv`, and `pypa/gh-action-pypi-publish` to full commit SHAs in `.github/workflows/ci.yml` and `.github/workflows/release.yml`, and added a `verify-ci` gate job in `release.yml` requiring a passing non-scheduled `ci.yml` run on the release commit before publishing to PyPI.
+
+### Changed
+- **Two-phase fail-fast agent builder (`det_spine.builder`):**
+  - Split `_build_agent_services()` into two phases so all agent names, tool/toolset/postcondition catalogs, cross-toolset name collisions, and `ToolRegistry` instances are validated fail-fast before logging `tracing_disabled`, loading `det_spine.runtime`, or invoking `model_factory()`.
+- **Documentation & docstring hardening (`docs/manual.md`, `det_spine.runtime.models`, `det_spine.tools.tool`):**
+  - Documented all four systematic bias sources in the `ContextLimits.chars_per_token` calibration formula (multimodal weights, provider framing overhead, rejected drafts on postcondition retries, and historical `SystemPromptPart` items) and the `TimeoutError`-after-`FinishedEvent` `stream.result` preservation contract in `docs/manual.md`.
+  - Added a `CONTRACT:` docstring on `resolve_model_name()` explaining why `WrapperModel` layers must be skipped to avoid `RecursionError` on cyclic wrapper chains, and updated `Tool` docstrings for structural JSON string truncation during history re-trimming.
+  - Bumped package version from `0.11.0` to `0.11.1` in `pyproject.toml`, `src/det_spine/_version.py`, and `uv.lock`.
+
+### Fixed
+- **JSON-preserving history re-trimming (`det_spine.runtime.history.trimming`):**
+  - Updated `_truncate_tool_return_parts()` to parse oversized serialized JSON object/array strings (after `lstrip()`) and shrink them structurally via `truncate_for_model()`, preserving valid JSON and idempotence when `ContextLimits.per_tool_msg_limit < max_output_chars` while falling back to `truncate_text()` for non-JSON strings.
+- **Pre-flight cost check in `finalize_after_max_steps()` (`det_spine.runtime.finalizer`, `det_spine.runtime.instrumentation`):**
+  - Promoted `estimate_preflight_min_cost()` for cross-module reuse within `det_spine.runtime` and added finite `remaining_cost <= 0.0` and pre-flight minimum input cost checks in `finalize_after_max_steps()` (skipping paid LLM calls with `finalization_fallback(message='budget_exhausted')` while preserving free-model `max_cost == 0` behavior).
+- **Fail-fast `ToolOutput.activate_tools` validation (`det_spine.tools.tool`, `det_spine.tools.registry`):**
+  - Added `ToolOutput.__post_init__()` rejecting `str`, bytes-like objects, `Mapping`, non-iterables, non-string items, and blank strings (preventing bare tool name strings from splitting into characters) while normalizing valid iterables of non-empty strings into `tuple[str, ...]`.
+- **Transient `OSError` recovery in `RetentionIndex` (`det_spine.tracing.retention`):**
+  - Updated `RetentionIndex._seed()` to return a success flag, merge disk entries with in-memory tracked runs, and retry seeding after transient `os.scandir()` errors (treating `FileNotFoundError` as an empty directory), and updated `evict_stale()` to retain entries in `_known_files` for retry when `unlink()` fails with a non-`FileNotFoundError` `OSError`.
+- **Stream sentinel timeout `run_id` preservation (`det_spine.service`):**
+  - Stored `run_id` on `_StreamState` at `Trace` creation (with fallback in `_QueueEventSink.on_event()`) so `stream_consumer_timeout` warnings on `_STREAM_END` retain the run's `run_id` even when the producer exited with an unhandled exception (`state.result is None`).
+- **Deterministic Windows CI stress test (`tests/contract/test_concurrency_stress.py`):**
+  - Adjusted `max_files = 6` (`< max_concurrent`) and `max_queue_size = 32` in `test_concurrent_stress_storm_preserves_invariants` so retention eviction (`len(trace_paths) > max_files`) is guaranteed deterministically under slow Windows NTFS I/O.
+
 ## [0.11.0] - 2026-12-24
 
 ### Added

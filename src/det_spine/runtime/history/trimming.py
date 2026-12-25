@@ -1,3 +1,4 @@
+import json
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, cast
@@ -150,10 +151,12 @@ def _truncate_tool_return_parts(
     """
     Trim oversized ``ToolReturnPart`` payloads to ``limits.per_tool_msg_limit`` without mutating input.
 
-    CONTRACT: trims ``str`` payloads exceeding ``limits.per_tool_msg_limit`` (preserving 2/3 head + 1/3 tail
-    within ``limits.per_tool_msg_limit``) and serializes oversized ``dict`` / ``list`` payloads via
-    ``truncate_for_model`` (leaving small structured payloads untouched) so re-trimming stays strictly
-    idempotent; all other message and part types are returned unchanged.
+    CONTRACT: trims ``str`` payloads exceeding ``limits.per_tool_msg_limit`` structurally via
+    ``truncate_for_model`` when the trimmed string parses as a JSON object or array (preserving valid JSON
+    and staying idempotent in O(1) on subsequent steps), falling back to ``truncate_text`` (2/3 head + 1/3
+    tail within ``limits.per_tool_msg_limit``) for non-JSON strings, and serializes oversized ``dict`` /
+    ``list`` payloads via ``truncate_for_model`` (leaving small structured payloads untouched); all other
+    message and part types are returned unchanged.
     """
     if not isinstance(message, ModelRequest):
         return message
@@ -168,7 +171,18 @@ def _truncate_tool_return_parts(
             continue
         tool_part = cast(ToolReturnPart, part)
         if isinstance(tool_part.content, str) and len(tool_part.content) > limit:
-            new_parts.append(replace(tool_part, content=truncate_text(tool_part.content, limit)))
+            trimmed_content: str | None = None
+            stripped = tool_part.content.lstrip()
+            if stripped.startswith(('{', '[')):
+                try:
+                    parsed = json.loads(stripped)
+                except (ValueError, RecursionError):
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    trimmed_content, _ = truncate_for_model(parsed, limit)
+            if trimmed_content is None:
+                trimmed_content = truncate_text(tool_part.content, limit)
+            new_parts.append(replace(tool_part, content=trimmed_content))
             changed = True
         elif isinstance(tool_part.content, (dict, list)):
             serialized, was_truncated = truncate_for_model(tool_part.content, limit)

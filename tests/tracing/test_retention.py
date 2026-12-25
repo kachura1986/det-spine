@@ -1,4 +1,5 @@
 """Retention tests for automatic TraceWriter pruning and standalone prune_old_runs."""
+import errno
 import os
 import time
 from pathlib import Path
@@ -6,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from det_spine import Trace, TraceWriter, prune_old_runs
+from det_spine.tracing.retention import RetentionIndex
 
 INVALID_RETENTION_KWARGS = [
     ({'max_files': -1}, 'max_files'),
@@ -116,6 +118,120 @@ def test_trace_writer_zero_max_files_evicts_on_close(tmp_path):
         t.close()
         assert writer.flush()
         assert not t.path.exists()
+
+
+# ---------------------------------------------------------------------------
+# RetentionIndex transient OSError recovery
+# ---------------------------------------------------------------------------
+
+def test_retention_index_seed_retries_after_transient_oserror_and_merges_open_runs(tmp_path, monkeypatch):
+    """Transient scandir OSError leaves _seeded=False; subsequent retry merges disk files with in-memory runs."""
+    stale_old = tmp_path / '20240101_000000_aaaa0000.jsonl'
+    stale_mid = tmp_path / '20240101_000001_bbbb0000.jsonl'
+    stale_old.write_text('{}\n', encoding='utf-8')
+    stale_mid.write_text('{}\n', encoding='utf-8')
+    os.utime(stale_old, (0, 0))
+    os.utime(stale_mid, (100, 100))
+
+    fail_scandir = True
+    real_scandir = os.scandir
+
+    def flaky_scandir(path='.'):
+        if fail_scandir and Path(os.fspath(path)) == tmp_path:
+            raise OSError(errno.EMFILE, 'too many open files')
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, 'scandir', flaky_scandir)
+
+    index = RetentionIndex(tmp_path, max_files=2, ttl_days=7)
+    live_a = tmp_path / '20261224_120000_live0001.jsonl'
+    live_a.write_text('{}\n', encoding='utf-8')
+
+    # First open fails to seed -> stays unseeded while still tracking live_a in memory
+    index.record_open('20261224_120000_live0001', live_a, {'20261224_120000_live0001'})
+    assert index._seeded is False
+    assert '20261224_120000_live0001' in index._known_files
+    assert stale_old.exists() and stale_mid.exists()
+
+    # Storage recovers before the second open -> _seed() retries, keeps live_a, and evicts stale files
+    fail_scandir = False
+    live_b = tmp_path / '20261224_120001_live0002.jsonl'
+    live_b.write_text('{}\n', encoding='utf-8')
+    index.record_open(
+        '20261224_120001_live0002',
+        live_b,
+        {'20261224_120000_live0001', '20261224_120001_live0002'},
+    )
+    assert index._seeded is True
+    assert not stale_old.exists()
+    assert not stale_mid.exists()
+    assert live_a.exists() and live_b.exists()
+    assert list(index._known_files) == ['20261224_120000_live0001', '20261224_120001_live0002']
+
+    # Also verify record_close() retries seeding when the outage clears before close
+    stale_c = tmp_path / '20240101_000002_cccc0000.jsonl'
+    stale_c.write_text('{}\n', encoding='utf-8')
+    os.utime(stale_c, (0, 0))
+    index_close = RetentionIndex(tmp_path, max_files=2, ttl_days=7)
+    fail_scandir = True
+    index_close.record_open('20261224_120000_live0001', live_a, {'20261224_120000_live0001'})
+    assert index_close._seeded is False
+    assert stale_c.exists()
+
+    fail_scandir = False
+    index_close.record_close('20261224_120000_live0001', set())
+    assert index_close._seeded is True
+    assert not stale_c.exists()
+
+
+def test_retention_index_seed_treats_missing_dir_as_seeded(tmp_path):
+    """FileNotFoundError during _seed() is treated as a clean empty directory without dropping tracked runs."""
+    missing_dir = tmp_path / 'does_not_exist'
+    index = RetentionIndex(missing_dir, max_files=2, ttl_days=7)
+
+    index.record_open('run_1', missing_dir / 'run_1.jsonl', {'run_1'})
+    assert index._seeded is True
+    assert 'run_1' in index._known_files
+
+
+def test_retention_index_evict_stale_retries_after_transient_unlink_oserror(tmp_path, monkeypatch):
+    """Non-FileNotFoundError unlink OSError keeps the entry in _known_files for retry; FileNotFoundError pops it."""
+    locked_stale = tmp_path / '20240101_000000_locked00.jsonl'
+    gone_stale = tmp_path / '20240101_000001_gone0000.jsonl'
+    fresh = tmp_path / '20261224_120000_fresh000.jsonl'
+    for p in (locked_stale, gone_stale, fresh):
+        p.write_text('{}\n', encoding='utf-8')
+    os.utime(locked_stale, (0, 0))
+    os.utime(gone_stale, (50, 50))
+
+    block_locked = True
+    real_unlink = Path.unlink
+
+    def flaky_unlink(self, missing_ok=False):
+        if self == locked_stale and block_locked:
+            raise PermissionError('file is locked by another process')
+        if self == gone_stale:
+            real_unlink(self, missing_ok=True)
+            raise FileNotFoundError(str(self))
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, 'unlink', flaky_unlink)
+
+    index = RetentionIndex(tmp_path, max_files=1, ttl_days=7)
+    index.record_open('20261224_120000_fresh000', fresh, {'20261224_120000_fresh000'})
+
+    # locked_stale failed with PermissionError -> kept at head of _known_files; gone_stale popped on FileNotFoundError
+    assert locked_stale.exists()
+    assert not gone_stale.exists()
+    assert fresh.exists()
+    assert list(index._known_files) == ['20240101_000000_locked00', '20261224_120000_fresh000']
+
+    # Lock releases before close -> locked_stale is retried and removed while fresh is preserved
+    block_locked = False
+    index.record_close('20261224_120000_fresh000', set())
+    assert not locked_stale.exists()
+    assert fresh.exists()
+    assert list(index._known_files) == ['20261224_120000_fresh000']
 
 
 # ---------------------------------------------------------------------------

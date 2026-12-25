@@ -176,6 +176,114 @@ async def test_tool_registry_unpacks_tool_output_with_truncation() -> None:
 
 
 @pytest.mark.parametrize(
+    'bad_container',
+    [
+        'my_tool',
+        '',
+        b'my_tool',
+        bytearray(b'my_tool'),
+        memoryview(b'my_tool'),
+        {'my_tool': True},
+        None,
+        123,
+        object(),
+    ],
+    ids=[
+        'str',
+        'empty_str',
+        'bytes',
+        'bytearray',
+        'memoryview',
+        'dict',
+        'none',
+        'int',
+        'object',
+    ],
+)
+def test_tool_output_rejects_string_bytes_mapping_and_non_iterable_activate_tools(
+        bad_container: Any,
+) -> None:
+    """ToolOutput.__post_init__ rejects str, bytes-like, Mapping, and non-iterable activate_tools with TypeError."""
+    with pytest.raises(TypeError, match='ToolOutput.activate_tools'):
+        ToolOutput(content='ok', activate_tools=bad_container)
+
+
+@pytest.mark.parametrize(
+    ('bad_items', 'expected_exc'),
+    [
+        ((123,), TypeError),
+        (['tool_a', None], TypeError),
+        ([True], TypeError),
+        (('',), ValueError),
+        (['   '], ValueError),
+        (['tool_a', '\n\t '], ValueError),
+    ],
+    ids=[
+        'int_item',
+        'none_item',
+        'bool_item',
+        'empty_str_item',
+        'spaces_str_item',
+        'whitespace_str_item',
+    ],
+)
+def test_tool_output_rejects_invalid_activate_tools_items(
+        bad_items: Any,
+        expected_exc: type[Exception],
+) -> None:
+    """ToolOutput.__post_init__ rejects non-string items with TypeError and blank strings with ValueError."""
+    with pytest.raises(expected_exc, match='ToolOutput.activate_tools items'):
+        ToolOutput(content='ok', activate_tools=bad_items)
+
+
+async def test_tool_output_normalizes_valid_iterables_and_registry_handles_string_mistake() -> None:
+    """Valid iterables normalize to hashable tuple[str, ...]; returning str activate_tools fails as EXECUTION_FAILED."""
+    from_list = ToolOutput(content='ok', activate_tools=['tool_a', 'tool_b'])  # type: ignore[arg-type]
+    assert from_list.activate_tools == ('tool_a', 'tool_b')
+    assert type(from_list.activate_tools) is tuple
+    assert isinstance(hash(from_list), int)
+
+    from_gen = ToolOutput(
+        content='ok',
+        activate_tools=(name for name in ('tool_x', 'tool_y')),  # type: ignore[arg-type]
+    )
+    assert from_gen.activate_tools == ('tool_x', 'tool_y')
+    assert type(from_gen.activate_tools) is tuple
+
+    from_frozenset = ToolOutput(
+        content='ok',
+        activate_tools=frozenset({'only_tool'}),  # type: ignore[arg-type]
+    )
+    assert from_frozenset.activate_tools == ('only_tool',)
+
+    async def _list_discover(value: str = 'ok') -> ToolOutput:
+        return ToolOutput(content=value, activate_tools=['tool_a', 'tool_b'])  # type: ignore[arg-type]
+
+    async def _str_mistake(value: str = 'ok') -> ToolOutput:
+        return ToolOutput(content=value, activate_tools='my_tool')  # type: ignore[arg-type]
+
+    registry = ToolRegistry(
+        [
+            Tool(name='list_discover', description='', fn=_list_discover, args_model=EchoArgs),
+            Tool(name='str_mistake', description='', fn=_str_mistake, args_model=EchoArgs),
+        ],
+        default_timeout_seconds=5.0,
+        max_output_chars=1000,
+    )
+
+    ok_res = await registry.invoke({'name': 'list_discover', 'arguments': {'value': 'hi'}})
+    assert ok_res.status is ToolStatus.OK
+    assert ok_res.activated_tools == ('tool_a', 'tool_b')
+
+    err_res = await registry.invoke({'name': 'str_mistake', 'arguments': {'value': 'hi'}})
+    assert err_res.status is ToolStatus.ERROR
+    assert err_res.error is not None
+    assert err_res.error.error_code is ToolErrorCode.EXECUTION_FAILED
+    assert err_res.activated_tools == ()
+    assert err_res.args_keys == ('value',)
+
+
+@pytest.mark.parametrize(
     ('mode', 'expected_code', 'expected_retryable', 'expected_retry_after'),
     [
         ('raise_permanent', ToolErrorCode.DOMAIN_REFUSED, False, None),

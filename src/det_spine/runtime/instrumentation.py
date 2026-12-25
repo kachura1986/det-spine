@@ -66,7 +66,7 @@ def _estimate_tool_definition_chars(tool_def: ToolDefinition) -> int:
         return len(repr(payload))
 
 
-def _estimate_preflight_min_cost(
+def estimate_preflight_min_cost(
         context_window: AgentContextWindow,
         *,
         tariff: TariffRates,
@@ -236,7 +236,7 @@ class InstrumentedModel(WrapperModel):
         remaining_cost = budget.remaining_cost()
         if not math.isinf(remaining_cost):
             estimated_min_cost = (
-                _estimate_preflight_min_cost(
+                estimate_preflight_min_cost(
                     context_window,
                     tariff=tariff,
                     limits=deps.llm.context_limits,

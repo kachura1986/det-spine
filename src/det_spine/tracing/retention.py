@@ -33,8 +33,10 @@ class RetentionIndex:
     Worker-owned ``st_mtime``-ordered index of ``*.jsonl`` trace files in ``runs_dir``.
 
     CONTRACT: owned exclusively by the single ``TraceWriter`` worker thread (not thread-safe).
-    Seeds lazily once via ``os.scandir`` on the first opened run and maintains oldest-first insertion
-    order on run open/close while never unlinking files whose ``run_id`` is currently open in ``open_runs``.
+    Seeds lazily via ``os.scandir`` on the first opened run (retrying on subsequent opens/closes if a
+    transient ``OSError`` prevented seeding), maintains oldest-first insertion order on run open/close,
+    retains entries whose ``unlink()`` fails with a non-``FileNotFoundError`` ``OSError`` for retry on
+    subsequent evictions, and never unlinks files whose ``run_id`` is currently open in ``open_runs``.
     """
 
     def __init__(
@@ -61,12 +63,11 @@ class RetentionIndex:
         self._known_files.clear()
         self._seeded = False
 
-    def _seed(self) -> None:
-        """Populate ``_known_files`` from existing ``*.jsonl`` files in ``runs_dir`` ordered oldest-first."""
-        self._known_files.clear()
+    def _seed(self) -> bool:
+        """Scan ``runs_dir`` for existing ``*.jsonl`` files and merge them into ``_known_files`` oldest-first."""
+        entries: list[tuple[str, Path, float]] = []
         try:
             with os.scandir(self._runs_dir) as it:
-                entries: list[tuple[str, Path, float]] = []
                 for entry in it:
                     if not entry.name.endswith('.jsonl'):
                         continue
@@ -77,12 +78,19 @@ class RetentionIndex:
                     except OSError:
                         continue
                     entries.append((entry.name[:-6], Path(entry.path), mtime))
+        except FileNotFoundError:
+            return True
         except OSError:
-            return
+            return False
 
-        entries.sort(key=lambda item: item[2])
-        for stem, path, mtime in entries:
-            self._known_files[stem] = (path, mtime)
+        merged: dict[str, tuple[Path, float]] = {
+            stem: (path, mtime)
+            for stem, path, mtime in entries
+        }
+        # Preserve runs tracked in memory while earlier _seed() attempts failed
+        merged.update(self._known_files)
+        self._known_files = dict(sorted(merged.items(), key=lambda item: item[1][1]))
+        return True
 
     def evict_stale(self, open_runs: Container[str]) -> None:
         """Evict closed trace files exceeding ``max_files`` or older than ``ttl_days``."""
@@ -105,11 +113,14 @@ class RetentionIndex:
                 break
 
         for stem, path in to_remove:
-            self._known_files.pop(stem, None)
             try:
                 path.unlink()
+            except FileNotFoundError:
+                self._known_files.pop(stem, None)
             except OSError:
                 pass
+            else:
+                self._known_files.pop(stem, None)
 
     def record_open(self, run_id: str, path: Path, open_runs: Container[str]) -> None:
         """Seed the index if needed, register a newly opened trace file, and evict stale closed files."""
@@ -117,17 +128,19 @@ class RetentionIndex:
             return
 
         if not self._seeded:
-            self._seed()
-            self._seeded = True
+            self._seeded = self._seed()
 
         self._known_files.pop(run_id, None)
         self._known_files[run_id] = (path, time.time())
         self.evict_stale(open_runs)
 
     def record_close(self, run_id: str, open_runs: Container[str]) -> None:
-        """Refresh ``run_id`` timestamp on close and evict stale closed files."""
+        """Seed the index if needed, refresh ``run_id`` timestamp on close, and evict stale closed files."""
         if not self.enabled:
             return
+
+        if not self._seeded:
+            self._seeded = self._seed()
 
         existing = self._known_files.pop(run_id, None)
         if existing is not None:

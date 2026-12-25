@@ -15,12 +15,8 @@ from .._utils import (
     validate_positive_finite_number,
     validate_positive_int,
 )
-from .._version import (
-    TRACE_SCHEMA_VERSION as TRACE_SCHEMA_VERSION,
-)
-from .._version import (
-    __version__,
-)
+from .._version import TRACE_SCHEMA_VERSION as TRACE_SCHEMA_VERSION
+from .._version import __version__
 from ..domain import Budget, BudgetLimits, Finalization, Reply, TerminationReason
 from ..tools import ToolErrorCode, ToolResult
 from .retention import MAX_FILE_BYTES as MAX_FILE_BYTES
@@ -117,6 +113,7 @@ class Trace:
         self._max_file_bytes = resolved_max_file_bytes
         self._run_id = self.generate_run_id()
         self._started = False
+        self._finished = False
         self._closed = False
         self._capped = False
         self._bytes_written = 0
@@ -174,6 +171,11 @@ class Trace:
     def closed(self) -> bool:
         """True once :meth:`close` has been called."""
         return self._closed
+
+    @property
+    def finished(self) -> bool:
+        """True once :meth:`finish` has recorded the terminal ``t='finish'`` event."""
+        return self._finished
 
     @property
     def _is_active(self) -> bool:
@@ -717,6 +719,7 @@ class Trace:
             return
 
         elapsed = budget.elapsed() if elapsed_seconds is None else float(elapsed_seconds)
+        self._finished = True
         self._write({
             't': 'finish',
             'reason': reason.value,

@@ -56,7 +56,7 @@ async def test_concurrent_stress_storm_preserves_invariants(
     tasks_per_wave = 20
     total_tasks = waves * tasks_per_wave
     max_concurrent = 8
-    max_files = 10
+    max_files = 6
 
     observed_run_ids: dict[str, list[str]] = {}
     tool_flaky_seen: set[str] = set()
@@ -262,7 +262,7 @@ async def test_concurrent_stress_storm_preserves_invariants(
     with bind_run_id('outer-sentinel-run-id'):
         try:
             with assert_no_resource_warnings():
-                with TraceWriter(runs_dir, max_queue_size=16, max_files=max_files) as writer:
+                with TraceWriter(runs_dir, max_queue_size=32, max_files=max_files) as writer:
                     services = build_agent_services(
                         {
                             'verified_agent': verified_cfg,
@@ -366,7 +366,7 @@ async def test_concurrent_stress_storm_preserves_invariants(
             assert res.reason is TerminationReason.DONE
             assert res.answer is not None and res.answer.startswith(f'VERIFIED:{req_id}:')
 
-    # 5. TraceWriter retention (max_files=10) and JSONL structural + zero-PII + parallel trace completeness
+    # 5. TraceWriter retention (max_files=6) and JSONL structural + zero-PII + parallel trace completeness
     trace_paths = [Path(res.trace_path) for _, _, res, _ in completed if res.trace_path is not None]
     existing_paths = [path for path in trace_paths if path.exists()]
     missing_paths = [path for path in trace_paths if not path.exists()]

@@ -631,6 +631,19 @@ class PydanticAgentRunner:
                 )
             return result
         except asyncio.CancelledError:
+            if (
+                    event_sink is not None
+                    and getattr(event_sink, 'consumer_timed_out', False)
+                    and not finished_emitted
+                    and not trace.finished
+            ):
+                trace.error(
+                    step=budget.steps,
+                    kind='stream_consumer_timeout',
+                    message='TimeoutError',
+                    latency_ms=0,
+                    budget=budget,
+                )
             if event_sink is not None and not finished_emitted:
                 await emit_agent_event(
                     event_sink,

@@ -286,7 +286,8 @@ async def test_finalization_cost_semantics_free_and_paid_overrun(
     assert not any(r.get('kind') == 'finalization_overrun' for r in rec_free)
     assert not any(r.get('kind') == 'finalization_fallback' for r in rec_free)
 
-    # (B) Paid model: step 1 stays below max_cost; finalization crosses max_cost -> BUDGET_STEPS + overrun record.
+    # (B) Paid model: step 1 leaves enough room for pre-flight input cost ($0.006 >= ~$0.0045),
+    #     then actual finalization tokens cross max_cost -> BUDGET_STEPS + overrun record.
     cfg_paid = make_agent_config(
         model={'tariff': {'input_cost_per_million': 100.0, 'output_cost_per_million': 100.0}},
         budget={'max_steps': 1, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.01},
@@ -298,8 +299,8 @@ async def test_finalization_cost_semantics_free_and_paid_overrun(
         steps=[
             ScriptStep(
                 tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': {'value': 'ok'}}],
-                in_tokens=50,
-                out_tokens=40,
+                in_tokens=20,
+                out_tokens=20,
             ),
         ],
         finalize_step=ScriptStep(text='Paid synthesized answer', in_tokens=50, out_tokens=50),
@@ -508,6 +509,42 @@ async def test_finalization_skips_llm_when_tokens_below_minimum(
     fallbacks = [r for r in records if r.get('kind') == 'finalization_fallback']
     assert len(fallbacks) == 1
     assert fallbacks[0]['message'] == 'budget_exhausted'
+
+
+async def test_finalization_skips_llm_when_preflight_cost_exceeds_remaining(
+        tmp_path: Path,
+) -> None:
+    """If pre-flight input cost for finalization exceeds remaining_cost, skip LLM and emit budget_exhausted."""
+    cfg = make_agent_config(
+        model={'tariff': {'input_cost_per_million': 100.0, 'output_cost_per_million': 100.0}},
+        budget={'max_steps': 1, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.01},
+        policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
+        tools=['echo'],
+    )
+
+    res, records, _, spy = await run_contract_scenario(
+        tmp_path=tmp_path,
+        steps=[
+            ScriptStep(
+                tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': {'value': 'saved'}}],
+                in_tokens=50,
+                out_tokens=40,
+            ),
+        ],
+        finalize_step=ScriptStep(text='must not be called'),
+        config=cfg,
+        tools=[echo_tool()],
+    )
+
+    assert res.reason is TerminationReason.BUDGET_STEPS
+    assert res.finalization is Finalization.FALLBACK
+    assert res.answer is not None and 'PAYLOAD:saved' in res.answer
+    assert spy.call_count == 1
+    fallbacks = [r for r in records if r.get('kind') == 'finalization_fallback']
+    assert len(fallbacks) == 1
+    assert fallbacks[0]['message'] == 'budget_exhausted'
+    assert not any(r['t'] == 'finalize' for r in records)
+    assert not any(r.get('kind') == 'finalization_overrun' for r in records)
 
 
 async def test_finalization_accounting_failure_falls_back_without_retry(
@@ -782,4 +819,9 @@ async def test_finalization_context_overflow_falls_back_cleanly(
 
     assert res.reason is TerminationReason.BUDGET_STEPS
     assert res.finalization is Finalization.FALLBACK
-    assert res
+    assert res.answer is not None and 'PAYLOAD:saved' in res.answer
+    assert calls == 1
+    assert spy.call_count == 1
+    fallbacks = [r for r in records if r.get('kind') == 'finalization_fallback']
+    assert len(fallbacks) == 1
+    assert fallbacks[0]['message'] == 'context_overflow'

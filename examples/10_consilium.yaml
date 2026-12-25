@@ -1,0 +1,117 @@
+# Multi-model consilium configuration for examples/10_multi_model_consilium.py.
+#
+# Notes:
+# - `model_name` encodes a route prefix (`<route>::<default_wire_model>`) parsed by model_factory.
+# - `provider` is intentionally omitted (null) so infer_provider() recognizes OpenAIChatModel
+#   as 'openai' and keeps financially safe HTTP 429 retries active without startup warnings.
+# - `max_concurrent_runs` is intentionally omitted here because per-family semaphores are injected
+#   explicitly via `agent_semaphores` in Python (XOR contract in build_agent_services_from_yaml).
+# - Tariff rates and budget.max_cost are denominated in Russian Rubles (RUB).
+
+primary_extractor:
+  model:
+    model_name: primary::gpt-4o-mini
+    temperature: 0.0
+    reasoning_effort: null
+    max_tokens: 512
+    strict_usage: true
+    request_timeout_seconds: 30.0
+    tariff:
+      input_cost_per_million: 15.0
+      output_cost_per_million: 60.0
+      cached_input_cost_per_million: 7.5
+  policy:
+    empty_limit: 2
+    repeat_limit: 1
+    truncation_limit: 1
+    postcondition_limit: 1
+    fail_closed_on_budget: true
+    finalize_on_max_steps: false
+  budget:
+    max_steps: 3
+    max_seconds: 25.0
+    max_tokens: 6000
+    max_cost: 2.0
+  retry:
+    max_retries: 1
+    backoff_seconds: 1.0
+    min_timeout_seconds: 5.0
+  system_prompt: >
+    You are a precision catalog attribute extractor (Primary model).
+    Extract the requested product specifications strictly from the provided card text.
+    Return ONLY a single raw JSON object without markdown fences with keys:
+    voltage_v (int), power_w (int), ip_rating (string like "IP65"), material (lowercase English string).
+  tools: []
+  postcondition: strict_spec_json
+
+secondary_extractor:
+  model:
+    model_name: secondary::qwen2.5-72b-instruct
+    temperature: 0.0
+    reasoning_effort: null
+    max_tokens: 512
+    strict_usage: true
+    request_timeout_seconds: 30.0
+    tariff:
+      input_cost_per_million: 25.0
+      output_cost_per_million: 75.0
+      cached_input_cost_per_million: 12.5
+  policy:
+    empty_limit: 2
+    repeat_limit: 1
+    truncation_limit: 1
+    postcondition_limit: 1
+    fail_closed_on_budget: true
+    finalize_on_max_steps: false
+  budget:
+    max_steps: 3
+    max_seconds: 25.0
+    max_tokens: 6000
+    max_cost: 3.0
+  retry:
+    max_retries: 1
+    backoff_seconds: 1.0
+    min_timeout_seconds: 5.0
+  system_prompt: >
+    You are an independent catalog attribute verifier (Secondary model).
+    Extract the requested product specifications strictly from the provided card text.
+    Return ONLY a single raw JSON object without markdown fences with keys:
+    voltage_v (int), power_w (int), ip_rating (string like "IP65"), material (lowercase English string).
+  tools: []
+  postcondition: strict_spec_json
+
+arbiter:
+  model:
+    model_name: arbiter::gpt-4o
+    temperature: 0.0
+    reasoning_effort: null
+    max_tokens: 512
+    strict_usage: true
+    request_timeout_seconds: 45.0
+    tariff:
+      input_cost_per_million: 250.0
+      output_cost_per_million: 1000.0
+      cached_input_cost_per_million: 125.0
+  policy:
+    empty_limit: 2
+    repeat_limit: 1
+    truncation_limit: 1
+    postcondition_limit: 1
+    fail_closed_on_budget: true
+    finalize_on_max_steps: false
+  budget:
+    max_steps: 3
+    max_seconds: 35.0
+    max_tokens: 8000
+    max_cost: 10.0
+  retry:
+    max_retries: 1
+    backoff_seconds: 1.0
+    min_timeout_seconds: 5.0
+  system_prompt: >
+    You are a senior catalog arbiter resolving disagreements between two extractors.
+    Re-read the raw product card text carefully and determine the true attribute values.
+    Return ONLY a single raw JSON object without markdown fences with keys:
+    voltage_v (int), power_w (int), ip_rating (string like "IP65"), material (lowercase English string).
+  tools: []
+  postcondition: strict_spec_json

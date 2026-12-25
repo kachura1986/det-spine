@@ -5,7 +5,27 @@ on:
     types: [ published ]
 
 jobs:
+  verify-ci:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Verify CI passed on release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SUCCESS_COUNT=$(gh api \
+            -H "Accept: application/vnd.github+json" \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&status=completed&per_page=100" \
+            --jq '[.workflow_runs[] | select(.event != "schedule" and .conclusion == "success")] | length')
+          if [ "${SUCCESS_COUNT}" -lt 1 ]; then
+            echo "No successful non-scheduled CI workflow run found for commit ${GITHUB_SHA}."
+            exit 1
+          fi
+
   pypi-publish:
+    needs: [ verify-ci ]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -14,8 +34,8 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
       - name: Verify tag matches package version
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
@@ -28,4 +48,4 @@ jobs:
       - run: uv run --frozen pytest
       - run: uv build
       - run: uvx twine check --strict dist/*
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

@@ -305,7 +305,7 @@ class ToolRegistry:
 
         activated_tools: tuple[str, ...] = ()
         if isinstance(out, ToolOutput):
-            activated_tools = tuple(out.activate_tools)
+            activated_tools = out.activate_tools
             out = out.content
 
         do_truncate = tool.truncate if truncate is None else truncate
