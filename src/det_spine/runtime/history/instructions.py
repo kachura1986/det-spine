@@ -61,7 +61,6 @@ def _preserve_system_prompt_parts(original: Sequence[ModelMessage], kept: list[M
     if latest_sys_part is None:
         return kept
 
-    # Deduplicate SystemPromptPart across kept requests, preserving the latest occurrence
     seen_keys: set[tuple[str, Any]] = set()
     deduped_reversed: list[ModelMessage] = []
 

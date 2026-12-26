@@ -2,6 +2,7 @@
 import importlib.util
 import sys
 from typing import Any
+from unittest.mock import MagicMock
 
 import httpx2
 import openai
@@ -293,6 +294,71 @@ def test_429_with_quota_or_billing_code_never_retries(quota_code: str) -> None:
     fake_err = _FakeAPIStatusError(429)
     fake_err.code = quota_code  # type: ignore[attr-defined]
     assert classify_retry(fake_err, provider='openai') is False
+
+
+def test_429_quota_check_reads_content_only_when_stream_consumed_true() -> None:
+    """_has_quota_or_billing_error reads response.content when is_stream_consumed is True, skips unread streams, and falls back to _content."""
+    quota_bytes = b'{"error": {"code": "insufficient_quota"}}'
+
+    # (A) is_stream_consumed is True -> reads public response.content without needing private _content
+    consumed_reads = 0
+
+    class _ConsumedResponse:
+        is_stream_consumed = True
+
+        @property
+        def content(self) -> bytes:
+            nonlocal consumed_reads
+            consumed_reads += 1
+            return quota_bytes
+
+    exc_consumed = _FakeAPIStatusError(429)
+    exc_consumed.response = _ConsumedResponse()  # type: ignore[attr-defined]
+    assert classify_retry(exc_consumed, provider='openai') is False
+    assert consumed_reads == 1
+
+    # (B) is_stream_consumed is False or truthy non-bool (MagicMock) -> never accesses response.content
+    for stream_flag in (False, MagicMock()):
+        unread_reads = 0
+
+        class _UnreadResponse:
+            is_stream_consumed = stream_flag
+
+            @property
+            def content(self) -> bytes:
+                nonlocal unread_reads
+                unread_reads += 1
+                raise AssertionError('must not access response.content when is_stream_consumed is not True')
+
+        exc_unread = _FakeAPIStatusError(429)
+        exc_unread.response = _UnreadResponse()  # type: ignore[attr-defined]
+        assert classify_retry(exc_unread, provider='openai') is True
+        assert unread_reads == 0
+
+    # (C) Fallback to _content when is_stream_consumed is False or when response.content raises
+    class _FallbackUnreadResponse:
+        is_stream_consumed = False
+        _content = quota_bytes
+
+        @property
+        def content(self) -> bytes:
+            raise AssertionError('must not access response.content when is_stream_consumed is False')
+
+    exc_fb_unread = _FakeAPIStatusError(429)
+    exc_fb_unread.response = _FallbackUnreadResponse()  # type: ignore[attr-defined]
+    assert classify_retry(exc_fb_unread, provider='openai') is False
+
+    class _RaisingContentResponse:
+        is_stream_consumed = True
+        _content = quota_bytes
+
+        @property
+        def content(self) -> bytes:
+            raise RuntimeError('content getter failed')
+
+    exc_fb_raising = _FakeAPIStatusError(429)
+    exc_fb_raising.response = _RaisingContentResponse()  # type: ignore[attr-defined]
+    assert classify_retry(exc_fb_raising, provider='openai') is False
 
 
 def test_provider_retry_hint_false_and_should_retry_header_false_veto_every_error() -> None:

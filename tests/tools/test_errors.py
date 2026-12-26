@@ -74,16 +74,19 @@ def test_is_temporary_failure_checks_mro_and_class_name():
         (500, True),
         (502, True),
         (503, True),
+        (599, True),
         (400, False),
         (401, False),
         (403, False),
         (404, False),
         (408, False),
         (422, False),
+        (600, False),
+        (999, False),
     ],
 )
 def test_is_temporary_failure_http_status_codes(status: int, expected: bool):
-    """HTTP 429 and 5xx on status_code, status (aiohttp), or response.status_code (httpx) are temporary; other 4xx are permanent."""
+    """HTTP 429 and 5xx (500..599) on status_code, status (aiohttp), or response.status_code (httpx) are temporary; other codes are permanent."""
     assert is_temporary_failure(_StatusError(status_code=status)) is expected
     assert is_temporary_failure(_StatusError(status=status)) is expected
     assert is_temporary_failure(_StatusError(response=SimpleNamespace(status_code=status))) is expected

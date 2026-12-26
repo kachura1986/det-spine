@@ -4,6 +4,7 @@ import functools
 import logging
 from dataclasses import FrozenInstanceError
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from _testing import (
@@ -35,6 +36,7 @@ from det_spine.domain import (
     guard_event_sink,
     validate_event_sink,
 )
+from det_spine.domain.events import _GuardedEventSink
 from det_spine.runner import StreamingAgentRunner
 
 # ---------------------------------------------------------------------------
@@ -376,6 +378,49 @@ def test_guard_event_sink_validates_arguments_fail_fast() -> None:
         with pytest.raises(ValueError, match='timeout_seconds'):
             with guard_event_sink(valid_sink, run_id='r1', timeout_seconds=bad_timeout):  # type: ignore[arg-type]
                 pass
+
+
+def test_guarded_event_sink_consumer_timed_out_tracks_internal_marker_only() -> None:
+    """_GuardedEventSink.consumer_timed_out mirrors inner _det_spine_consumer_timed_out and ignores user attributes."""
+
+    class _InternalStreamSink:
+        def __init__(self) -> None:
+            self._det_spine_consumer_timed_out = False
+
+        async def on_event(self, event: AgentEvent) -> None:
+            del event
+
+    class _UserCollidingSink:
+        consumer_timed_out = True
+
+        async def on_event(self, event: AgentEvent) -> None:
+            del event
+
+    class _TruthyMockMarkerSink:
+        _det_spine_consumer_timed_out = MagicMock()
+
+        async def on_event(self, event: AgentEvent) -> None:
+            del event
+
+    internal_sink = _InternalStreamSink()
+    with guard_event_sink(internal_sink, run_id='run-ct-1') as guarded:
+        assert isinstance(guarded, _GuardedEventSink)
+        assert guarded.consumer_timed_out is False
+        assert guarded._det_spine_consumer_timed_out is False
+
+        internal_sink._det_spine_consumer_timed_out = True
+        assert guarded.consumer_timed_out is True
+        assert guarded._det_spine_consumer_timed_out is True
+
+    with guard_event_sink(_UserCollidingSink(), run_id='run-ct-2') as guarded_user:
+        assert isinstance(guarded_user, _GuardedEventSink)
+        assert guarded_user.consumer_timed_out is False
+        assert guarded_user._det_spine_consumer_timed_out is False
+
+    with guard_event_sink(_TruthyMockMarkerSink(), run_id='run-ct-3') as guarded_mock:
+        assert isinstance(guarded_mock, _GuardedEventSink)
+        assert guarded_mock.consumer_timed_out is False
+        assert guarded_mock._det_spine_consumer_timed_out is False
 
 
 async def test_guard_event_sink_logs_first_error_continues_for_recovery_and_emits_summary(

@@ -35,7 +35,19 @@ class Toolset:
     CONTRACT: ``mode`` is explicit (``STATIC`` vs ``DYNAMIC``) and validated fail-fast in ``__post_init__``. Static
     toolsets expose all their tools on every step and forbid dynamic options. Dynamic toolsets must enable at least one
     dynamic mechanism: ``deferred=True`` (pull activation via ``ToolOutput.activate_tools``) and/or an async
-    ``resolver`` with a positive finite ``resolve_timeout_seconds`` (push selection before each LLM step).
+    ``resolver`` with a positive finite ``resolve_timeout_seconds`` (push selection before each LLM step). Item
+    validation for ``tools`` (``isinstance(..., Tool)`` and async-callability of ``tool.fn``) is enforced by
+    :class:`~det_spine.tools.registry.ToolRegistry` upon registration.
+
+    Raises:
+        ValueError: If ``name`` is blank, ``on_resolve_error`` is neither ``'fallback'`` nor ``'fail'``, ``tools`` is
+            empty or has duplicate tool names, ``always_visible`` or ``fallback_tools`` references unknown tools,
+            ``mode=STATIC`` sets any dynamic option (``deferred``, ``resolver``, ``resolve_timeout_seconds``,
+            ``always_visible``, or ``fallback_tools``), ``mode=DYNAMIC`` enables neither ``deferred`` nor
+            ``resolver``, ``resolver`` is set without ``resolve_timeout_seconds``, or ``resolve_timeout_seconds``
+            is not a positive finite number.
+        TypeError: If ``mode`` is not a :class:`ToolsetMode`, ``deferred`` is not a ``bool``, or ``resolver`` is
+            provided and is not an async callable.
     """
 
     name: str
@@ -45,7 +57,8 @@ class Toolset:
     # - deferred=True: hides tools except always_visible; remaining tools open via ToolOutput.activate_tools (Pull).
     # - resolver != None: selects tool names before each LLM step (Push).
     # - deferred=True + resolver != None: Hybrid (Push resolver before each LLM step + Pull activation).
-    # - on_resolve_error: applies only when resolver is set.
+    # - resolve_timeout_seconds (validated if provided), fallback_tools, and on_resolve_error are ignored at
+    #   runtime when resolver is None.
     deferred: bool = False
     always_visible: tuple[str, ...] = ()
     resolver: ToolResolver | None = None

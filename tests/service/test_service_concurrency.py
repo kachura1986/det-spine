@@ -58,7 +58,7 @@ async def test_semaphore_limits_concurrent_runs(service_kwargs):
 async def test_queue_wait_not_counted_in_budget(service_kwargs):
     """Budget.started is captured at slot acquisition, not at run() entry.
 
-    Capturing it before the semaphore would burn the 0.2s limit on the 0.3s queue wait
+    Capturing it before the semaphore would burn the 0.35s limit on the 0.5s queue wait
     and terminate the run with BUDGET_TIME instead of DONE_UNVERIFIED.
     """
     first_entered = asyncio.Event()
@@ -88,7 +88,7 @@ async def test_queue_wait_not_counted_in_budget(service_kwargs):
     kwargs = {
         **service_kwargs,
         "runner": runner,
-        "budget_limits": make_budget_limits(max_steps=1, max_seconds=0.2, max_tokens=1000, max_cost=0),
+        "budget_limits": make_budget_limits(max_steps=1, max_seconds=0.35, max_tokens=1000, max_cost=0),
     }
 
     semaphore = asyncio.Semaphore(1)
@@ -101,7 +101,7 @@ async def test_queue_wait_not_counted_in_budget(service_kwargs):
     # Second run queues on the semaphore; the wait exceeds max_seconds.
     second = asyncio.create_task(service.run([user_msg()]))
 
-    await asyncio.sleep(0.3)
+    await asyncio.sleep(0.5)
     release_first.set()
 
     _, result = await asyncio.gather(first, second)

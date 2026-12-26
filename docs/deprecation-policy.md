@@ -2,7 +2,7 @@
 
 This document defines the rules governing changes to the public API, YAML configuration models, versioned wire schemas, and behavioral defaults of `det_spine` across the `0.x` release series on the path to `1.0.0`.
 
-> **Effective baseline:** The runtime `DeprecationWarning` cycle in this policy applies to changes introduced **after** the `0.11.0` baseline (starting with `0.12.0+`). No runtime `DeprecationWarning` is emitted in `0.11.0`.
+> **Effective baseline:** The runtime `DeprecationWarning` cycle in this policy applies to changes introduced **after** the `0.11.x` baseline (starting with `0.12.0+`). No runtime `DeprecationWarning` is emitted in `0.11.x`.
 
 ## 1. Public Contract Boundary
 

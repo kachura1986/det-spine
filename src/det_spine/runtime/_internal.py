@@ -1,6 +1,7 @@
+import asyncio
 from typing import TYPE_CHECKING, Final, Literal
 
-from ..domain import TerminationReason, ToolFinishedEvent, ToolStartedEvent, emit_agent_event
+from ..domain import Budget, TerminationReason, ToolFinishedEvent, ToolStartedEvent, emit_agent_event
 from ..tools import ToolResult, ToolStatus
 
 if TYPE_CHECKING:
@@ -42,6 +43,11 @@ def _merge_termination_reason(current: TerminationReason | None, candidate: Term
     candidate_rank = _TERMINATION_REASON_PRIORITY.get(candidate, len(_TERMINATION_REASON_PRIORITY))
 
     return candidate if candidate_rank < current_rank else current
+
+
+def _is_budget_time_expired(budget_cm: asyncio.Timeout | None, budget: Budget) -> bool:
+    """Return True if the wall-clock budget timeout scope expired or remaining wall-clock time is exhausted."""
+    return (budget_cm is not None and budget_cm.expired()) or budget.remaining_seconds() <= 0
 
 
 async def _emit_tool_started(deps: 'PydanticRunDeps', *, step: int, tool_call_id: str, tool_name: str) -> None:

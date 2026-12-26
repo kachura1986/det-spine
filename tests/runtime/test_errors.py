@@ -1,45 +1,82 @@
 """Unit tests for the PydanticAI retry classifier adapter (det_spine.runtime.errors)."""
+import inspect
 from typing import Any
 
 import httpx2
 import pytest
 from _testing import _FakeAPIStatusError, with_cause, with_context
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelConnectionError,
+    ModelHTTPError,
+    ModelQuotaExceededError,
+    ModelRateLimitError,
+)
 
-import det_spine.runtime.errors as pai_errors_mod
 from det_spine.providers import RetryDecision
 from det_spine.runtime.errors import classify_pydantic_llm_error
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Canary contract for PydanticAI exception classes, signatures, and attributes
 # ---------------------------------------------------------------------------
 
 
-def _make_pydantic_exc(
-        monkeypatch: pytest.MonkeyPatch,
-        attr_name: str,
-        *,
-        message: str = 'pydantic error',
-        **attrs: Any,
-) -> Exception:
-    """Instantiate an optional PydanticAI exception class, stubbing it when absent in pydantic-ai-slim."""
-    # det_spine.runtime.errors looks up ModelConnectionError / ModelQuotaExceededError / ModelRateLimitError
-    # via getattr(..., None) as forward/backward compatibility hooks; pydantic-ai-slim>=2.73.0 currently
-    # exposes ModelHTTPError / ModelAPIError instead, so absent hooks are monkeypatched here to cover them.
-    exc_cls = getattr(pai_errors_mod, attr_name)
-    if exc_cls is None:
-        exc_cls = type(attr_name.lstrip('_'), (Exception,), {})
-        monkeypatch.setattr(pai_errors_mod, attr_name, exc_cls)
+def test_pydantic_exception_contracts_canary() -> None:
+    """Canary: verify upstream pydantic_ai.exceptions classes, signatures, and attributes relied on by runtime.errors."""
+    common_params = {'model_name', 'message', 'body', 'provider_error_code', 'provider_error_type', 'in_stream'}
+    expected_contracts: tuple[tuple[type[BaseException], set[str]], ...] = (
+        (ModelConnectionError, common_params | {'phase'}),
+        (ModelQuotaExceededError, common_params),
+        (ModelRateLimitError, common_params),
+    )
 
-    exc = exc_cls.__new__(exc_cls)
-    Exception.__init__(exc, message)
-    for key, val in attrs.items():
-        setattr(exc, key, val)
-    return exc
+    for exc_cls, required_params in expected_contracts:
+        assert issubclass(exc_cls, ModelAPIError)
+        actual_params = set(inspect.signature(exc_cls.__init__).parameters)
+        missing = sorted(required_params - actual_params)
+        assert not missing, (
+            f'pydantic_ai.exceptions.{exc_cls.__name__}.__init__ is missing expected parameters {missing}; '
+            'update det_spine/runtime/errors.py and det_spine/providers/errors.py.'
+        )
+
+    conn_exc = ModelConnectionError(
+        'gpt-4o-mini',
+        'connect failed',
+        phase='connect',
+        provider_error_code='conn_reset',
+        provider_error_type='connection_error',
+        in_stream=True,
+    )
+    assert conn_exc.phase == 'connect'
+    assert conn_exc.in_stream is True
+    assert conn_exc.provider_error_code == 'conn_reset'
+    assert conn_exc.provider_error_type == 'connection_error'
+
+    quota_exc = ModelQuotaExceededError(
+        'gpt-4o-mini',
+        'quota exceeded',
+        provider_error_code='insufficient_quota',
+        provider_error_type='insufficient_quota',
+        in_stream=True,
+    )
+    assert quota_exc.in_stream is True
+    assert quota_exc.provider_error_code == 'insufficient_quota'
+    assert quota_exc.provider_error_type == 'insufficient_quota'
+
+    rl_exc = ModelRateLimitError(
+        'gpt-4o-mini',
+        'rate limited',
+        provider_error_code='rate_limit_exceeded',
+        provider_error_type='rate_limit_error',
+        in_stream=True,
+    )
+    assert rl_exc.in_stream is True
+    assert rl_exc.provider_error_code == 'rate_limit_exceeded'
+    assert rl_exc.provider_error_type == 'rate_limit_error'
 
 
 # ---------------------------------------------------------------------------
-# Optional PydanticAI compatibility hooks: ModelConnectionError, ModelQuotaExceededError, ModelRateLimitError
+# ModelConnectionError, ModelQuotaExceededError, and ModelRateLimitError
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
@@ -49,37 +86,66 @@ def _make_pydantic_exc(
         ('read', False),
         ('write', False),
         ('pool', False),
+        ('other', False),
         (None, False),
     ],
-    ids=['phase_connect', 'phase_read', 'phase_write', 'phase_pool', 'phase_none'],
+    ids=['phase_connect', 'phase_read', 'phase_write', 'phase_pool', 'phase_other', 'phase_none'],
 )
-def test_pydantic_model_connection_error_phase_classification(
-        monkeypatch: pytest.MonkeyPatch, phase: str | None, expected: bool,
-) -> None:
-    """Optional ModelConnectionError hook allows retry only for phase='connect'; read/write/pool/None return False."""
-    exc = _make_pydantic_exc(monkeypatch, '_ModelConnectionError', phase=phase)
+def test_pydantic_model_connection_error_phase_classification(phase: Any, expected: bool) -> None:
+    """ModelConnectionError allows retry only for phase='connect'; any other non-None phase or None returns False."""
+    exc = ModelConnectionError('gpt-4o-mini', 'connection error', phase=phase)
     assert classify_pydantic_llm_error(exc, provider='openai') is expected
     assert classify_pydantic_llm_error(exc, provider=None) is expected
 
 
-def test_pydantic_model_connection_error_phase_none_defers_to_cause(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Optional ModelConnectionError(phase=None) allows retry only if its causal chain confirms ConnectError/ConnectTimeout."""
+def test_pydantic_model_connection_error_phase_none_defers_to_cause() -> None:
+    """ModelConnectionError(phase=None) allows retry only if its causal chain confirms ConnectError/ConnectTimeout."""
     exc = with_cause(
-        _make_pydantic_exc(monkeypatch, '_ModelConnectionError', phase=None),
+        ModelConnectionError('gpt-4o-mini', 'connection error', phase=None),
         httpx2.ConnectError('dial failed'),
     )
     assert classify_pydantic_llm_error(exc, provider='openai') is True
 
 
-def test_pydantic_model_quota_and_rate_limit_delegation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Optional ModelQuotaExceededError hook is always False; ModelRateLimitError delegates final verdict to provider_rules."""
-    quota_exc = _make_pydantic_exc(monkeypatch, '_ModelQuotaExceededError', status_code=429)
+def test_pydantic_in_stream_vetoes_retry() -> None:
+    """in_stream=True vetoes retry for ModelConnectionError(phase='connect'), ModelRateLimitError, and sibling connect errors."""
+    always_retry = {'openai': lambda _exc, _cat: RetryDecision.RETRY}
+
+    conn_in_stream = ModelConnectionError('gpt-4o-mini', 'stream dropped', phase='connect', in_stream=True)
+    assert classify_pydantic_llm_error(conn_in_stream, provider='openai', provider_rules=always_retry) is False
+    assert classify_pydantic_llm_error(conn_in_stream, provider=None) is False
+
+    rl_in_stream = ModelRateLimitError('gpt-4o-mini', 'rate limited mid-stream', in_stream=True)
+    assert classify_pydantic_llm_error(rl_in_stream, provider='openai', provider_rules=always_retry) is False
+
+    sibling_connect = with_context(httpx2.ConnectError('connect failed'), conn_in_stream)
+    assert classify_pydantic_llm_error(sibling_connect, provider='openai', provider_rules=always_retry) is False
+
+
+def test_pydantic_model_quota_and_rate_limit_delegation() -> None:
+    """ModelQuotaExceededError is always False; ModelRateLimitError delegates to provider_rules and vetoes quota codes."""
+    quota_exc = ModelQuotaExceededError('gpt-4o-mini', 'quota exceeded')
     assert classify_pydantic_llm_error(quota_exc, provider='openai') is False
 
-    rl_exc = _make_pydantic_exc(monkeypatch, '_ModelRateLimitError')
+    rl_exc = ModelRateLimitError('gpt-4o-mini', 'rate limited')
     assert classify_pydantic_llm_error(rl_exc, provider='openai') is True
     assert classify_pydantic_llm_error(rl_exc, provider=None) is False
     assert classify_pydantic_llm_error(rl_exc, provider='unknown') is False
+
+    # Quota/billing codes in provider_error_code or provider_error_type veto ModelRateLimitError even with empty body
+    rl_quota_code = ModelRateLimitError(
+        'gpt-4o-mini',
+        'rate limited',
+        provider_error_code='insufficient_quota',
+    )
+    assert classify_pydantic_llm_error(rl_quota_code, provider='openai') is False
+
+    rl_quota_type = ModelRateLimitError(
+        'gpt-4o-mini',
+        'rate limited',
+        provider_error_type='billing_hard_limit_reached',
+    )
+    assert classify_pydantic_llm_error(rl_quota_type, provider='openai') is False
 
     # A custom provider rule denying retry overrides ModelRateLimitError (adapter does not grant RETRY prematurely)
     forbid_rule = {'openai': lambda _exc, _cat: RetryDecision.NO_RETRY}
@@ -124,15 +190,13 @@ def test_pydantic_model_http_error_delegates_to_classify_retry() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Sibling branch veto from optional PydanticAI read phase
+# Sibling branch veto from PydanticAI read phase
 # ---------------------------------------------------------------------------
 
-def test_global_veto_from_pydantic_read_phase_beats_sibling_429_and_connect(
-        monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Optional ModelConnectionError(phase='read') in a sibling branch vetoes 429 and ConnectError."""
+def test_global_veto_from_pydantic_read_phase_beats_sibling_429_and_connect() -> None:
+    """ModelConnectionError(phase='read') in a sibling branch vetoes 429 and ConnectError."""
     always_retry = {'openai': lambda _exc, _cat: RetryDecision.RETRY}
-    read_phase_exc = _make_pydantic_exc(monkeypatch, '_ModelConnectionError', phase='read')
+    read_phase_exc = ModelConnectionError('gpt-4o-mini', 'read failed', phase='read')
 
     exc = with_context(httpx2.ConnectError('connect failed'), read_phase_exc)
     assert classify_pydantic_llm_error(exc, provider='openai', provider_rules=always_retry) is False

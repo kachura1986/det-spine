@@ -8,7 +8,7 @@ from typing import Any, Final
 import httpx2
 from openai import APITimeoutError
 
-from det_spine._utils import get_header_ci
+from det_spine._utils import extract_http_status_code, get_header_ci
 
 _httpx: ModuleType | None
 try:
@@ -48,6 +48,7 @@ NON_RETRYABLE_QUOTA_CODES: Final[frozenset[str]] = frozenset({
 })
 
 _MAX_QUOTA_INSPECTION_DEPTH: Final[int] = 6
+_MAX_QUOTA_SCAN_ITEMS: Final[int] = 16
 _MAX_MESSAGE_SCAN_CHARS: Final[int] = 4096
 
 
@@ -168,15 +169,7 @@ def extract_http_status(exc: BaseException) -> int | None:
     Returns:
         HTTP status code as an ``int`` (excluding ``bool``), or ``None`` when absent.
     """
-    status = getattr(exc, 'status_code', None)
-    if status is None:
-        response = getattr(exc, 'response', None)
-        status = getattr(response, 'status_code', None)
-
-    if isinstance(status, int) and not isinstance(status, bool):
-        return status
-
-    return None
+    return extract_http_status_code(exc)
 
 
 def _headers_forbid_retry(headers: Any) -> bool:
@@ -234,7 +227,7 @@ def _contains_quota_code(value: Any, *, _depth: int = 0) -> bool:
         return False
 
     if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
-        return any(_contains_quota_code(item, _depth=_depth + 1) for item in value[:16])
+        return any(_contains_quota_code(item, _depth=_depth + 1) for item in value[:_MAX_QUOTA_SCAN_ITEMS])
 
     for attr in ('code', 'type', 'error_code', 'error'):
         attr_val = getattr(value, attr, None)
@@ -244,21 +237,39 @@ def _contains_quota_code(value: Any, *, _depth: int = 0) -> bool:
     return False
 
 
+def _read_buffered_response_content(response: Any) -> bytes | bytearray | None:
+    """Return already-buffered response bytes without triggering unread stream I/O."""
+    if response is None:
+        return None
+
+    # Require strict ``is True`` so truthy mocks or custom descriptors never trigger stream reads
+    if getattr(response, 'is_stream_consumed', False) is True:
+        try:
+            content = response.content
+        except Exception:  # noqa: BLE001
+            content = None
+        if isinstance(content, (bytes, bytearray)):
+            return content
+
+    raw_content = getattr(response, '_content', None)
+    return raw_content if isinstance(raw_content, (bytes, bytearray)) else None
+
+
 def _has_quota_or_billing_error(exc: BaseException) -> bool:
     """
     Return True if ``exc`` carries any permanent quota or billing exhaustion indicator.
 
-    CONTRACT: inspects ``code``, ``type``, ``error``, ``body``, already-buffered ``response`` JSON payloads
-    (never triggering unread stream I/O), and bounded exception text so quota 429 errors are rejected even
-    when not mapped to a dedicated SDK subclass.
+    CONTRACT: inspects ``code``, ``type``, ``error``, ``body``, ``provider_error_code``, ``provider_error_type``,
+    already-buffered ``response`` JSON payloads (never triggering unread stream I/O), and bounded exception text
+    so quota 429 errors are rejected even when not mapped to a dedicated SDK subclass.
     """
-    for attr in ('code', 'type', 'error', 'body'):
+    for attr in ('code', 'type', 'error', 'body', 'provider_error_code', 'provider_error_type'):
         if _contains_quota_code(getattr(exc, attr, None)):
             return True
 
     response = getattr(exc, 'response', None)
-    raw_content = getattr(response, '_content', None)
-    if isinstance(raw_content, (bytes, bytearray)) and 0 < len(raw_content) <= _MAX_MESSAGE_SCAN_CHARS:
+    raw_content = _read_buffered_response_content(response)
+    if raw_content is not None and 0 < len(raw_content) <= _MAX_MESSAGE_SCAN_CHARS:
         try:
             decoded = raw_content.decode('utf-8', errors='ignore')
         except Exception:  # noqa: BLE001
@@ -278,15 +289,13 @@ def _openai_retry_rule(exc: BaseException, category: ErrorCategory | None = None
     """
     Classify HTTP status and categorized rate-limit errors for the ``'openai'`` provider.
 
-    CONTRACT:
-        - ``429`` or ``ErrorCategory.RATE_LIMIT`` (after global veto checks have ruled out quota/billing
-          exhaustion and ``x-should-retry: false``) is retryable because request-rate/token-rate limiters
-          reject requests before model inference.
-        - ``502``, ``503``, and ``504`` return ``NO_RETRY`` even if an ``Idempotency-Key`` header is present on
-          the outgoing request: client header presence alone does not establish server-side deduplication on the
-          standard OpenAI APIs (Responses / Chat Completions — ``infer_provider`` applies this rule to both
-          ``OpenAIResponsesModel`` and ``OpenAIChatModel``), and an intermediary gateway may fail after upstream
-          billing.
+    CONTRACT: applies to both ``OpenAIResponsesModel`` and ``OpenAIChatModel`` (via ``infer_provider``);
+    see ADR 0001 (``docs/adr/0001-financially-safe-retries.md``) for the financial-safety rationale:
+        - ``429`` or ``ErrorCategory.RATE_LIMIT`` (after global veto checks rule out quota/billing
+          exhaustion and ``x-should-retry: false``) returns ``RETRY``.
+        - ``502``, ``503``, and ``504`` return ``NO_RETRY`` (even when an ``Idempotency-Key`` request header
+          is present).
+        - Nodes without an HTTP status and without ``ErrorCategory.RATE_LIMIT`` return ``UNKNOWN``.
     """
     status = extract_http_status(exc)
     if status is None:
@@ -297,8 +306,6 @@ def _openai_retry_rule(exc: BaseException, category: ErrorCategory | None = None
     if status == 429:
         return RetryDecision.RETRY
 
-    # 502 / 503 / 504: forbidden until provider + endpoint server-side idempotency, key reuse,
-    # and identical retry payload guarantees are all established
     return RetryDecision.NO_RETRY
 
 
@@ -398,7 +405,6 @@ def classify_retry(
         if isinstance(cur, _GLOBAL_VETO_EXCEPTIONS):
             return False
 
-        # 7. Adapter inspection, transport connect signals, and explicit provider rule
         category: ErrorCategory | None = None
         if node_inspector is not None:
             inspected = node_inspector(cur)
@@ -422,7 +428,6 @@ def classify_retry(
             if rule_decision is RetryDecision.RETRY:
                 has_retry_signal = True
 
-        # 8. Walk remaining causal and contextual edges
         if cur.__cause__ is not None:
             queue.append(cur.__cause__)
         if cur.__context__ is not None:

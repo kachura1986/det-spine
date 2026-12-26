@@ -1,5 +1,6 @@
 """Unit tests for AsyncOpenAI client validation in det_spine.providers.openai."""
 import math
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2
@@ -7,6 +8,12 @@ import openai
 import pytest
 
 from det_spine.providers import validate_openai_client
+
+try:
+    import httpx
+except ImportError:
+    httpx = None  # type: ignore[assignment]
+
 
 # ---------------------------------------------------------------------------
 # validate_openai_client: fail-fast AsyncOpenAI retry & timeout checks
@@ -68,6 +75,55 @@ async def test_validate_openai_client_rejects_misconfigured_client(
             assert repr(client.timeout) in msg
     finally:
         await client.close()
+
+
+async def test_validate_openai_client_error_distinguishes_httpx_and_httpx2_timeout_types() -> None:
+    """Error message reports the qualified timeout type (distinguishing httpx.Timeout from httpx2.Timeout) and mentions asyncio.timeout."""
+
+    class _ForeignTimeout:
+        __module__ = 'httpx'
+        __qualname__ = 'Timeout'
+
+        def __init__(self) -> None:
+            self.connect = 5.0
+            self.read = None
+            self.write = None
+            self.pool = None
+
+        def __repr__(self) -> str:
+            return 'Timeout(connect=5.0, read=None, write=None, pool=None)'
+
+    httpx2_timeout = httpx2.Timeout(None, read=5.0)
+    httpx2_type = f'{type(httpx2_timeout).__module__}.{type(httpx2_timeout).__qualname__}'
+    client = openai.AsyncOpenAI(api_key='test-key', timeout=httpx2_timeout, max_retries=0)
+    try:
+        with pytest.raises(ValueError) as exc_httpx2:
+            validate_openai_client(client)
+    finally:
+        await client.close()
+
+    msg_httpx2 = str(exc_httpx2.value)
+    assert f'(type {httpx2_type})' in msg_httpx2
+    assert 'asyncio.timeout' in msg_httpx2
+    assert 'asyncio.wait_for' not in msg_httpx2
+
+    foreign_timeouts: list[Any] = [_ForeignTimeout()]
+    if httpx is not None:
+        foreign_timeouts.append(httpx.Timeout(None, connect=5.0))
+
+    for foreign_timeout in foreign_timeouts:
+        foreign_type = f'{type(foreign_timeout).__module__}.{type(foreign_timeout).__qualname__}'
+        assert foreign_type != httpx2_type
+        fake_client = SimpleNamespace(max_retries=0, timeout=foreign_timeout)
+
+        with pytest.raises(ValueError) as exc_foreign:
+            validate_openai_client(fake_client)  # type: ignore[arg-type]
+
+        msg_foreign = str(exc_foreign.value)
+        assert repr(foreign_timeout) in msg_foreign
+        assert f'(type {foreign_type})' in msg_foreign
+        assert 'httpx2.Timeout' in msg_foreign
+        assert 'asyncio.timeout' in msg_foreign
 
 
 @pytest.mark.parametrize(

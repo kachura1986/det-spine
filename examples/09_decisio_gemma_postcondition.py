@@ -290,8 +290,7 @@ def make_decisio_gemma_postcondition(
 
     When ``deterministic_check`` is provided, it runs first at ~0 ms to reject obvious numeric mismatches
     before invoking the local 12B decision model. Pass ``deterministic_check=None`` to run ``decisio-gemma``
-    standalone. Note: ``threshold=0.85`` is a starting reference point that should be calibrated on target data
-    (base ``aminroudaki/decisio-gemma`` is an undertrained Gemma 4 12B with fixed temperature 3.592).
+    standalone. See the module docstring for model requirements and ``threshold`` calibration notes.
     """
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
         raise TypeError(f"threshold must be a finite number in [0.0, 1.0], got {type(threshold).__name__}.")

@@ -10,7 +10,12 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, UserContent, UserPr
 from pydantic_ai.models import Model, infer_model
 
 from .._context import get_current_run_id
-from .._utils import is_non_empty_str, strip_reasoning_tags, validate_positive_finite_number
+from .._utils import (
+    CONSUMER_TIMED_OUT_ATTR,
+    is_non_empty_str,
+    strip_reasoning_tags,
+    validate_positive_finite_number,
+)
 from ..context import DEFAULT_CONTEXT_LIMITS, ContextLimits, ContextOverflow
 from ..domain import (
     DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
@@ -35,7 +40,12 @@ from ..domain import (
 )
 from ..tools import Tool, ToolErrorCode, ToolRegistry, Toolset, ToolsetMode
 from ..tracing import Trace
-from ._internal import _TERMINATION_REASON_PRIORITY, _PostconditionAbort, _TerminationAbort
+from ._internal import (
+    _TERMINATION_REASON_PRIORITY,
+    _is_budget_time_expired,
+    _PostconditionAbort,
+    _TerminationAbort,
+)
 from .deps import LLMRunConfig, PydanticRunDeps
 from .finalizer import finalize_after_max_steps
 from .history import adapt_initial_messages, messages_to_canonical_history, prepare_model_history
@@ -390,12 +400,8 @@ class PydanticAgentRunner:
         budget = deps.budget
         instrumented_model = InstrumentedModel(base_model, deps)
 
-        # Defense-in-depth ceiling against Budget regressions: scaling by (max_retries + 1) leaves headroom
-        # if future pydantic-ai versions count internal wrapper retries separately. total_tokens_limit=None keeps
-        # Budget as the sole authority for BUDGET_TOKENS inside InstrumentedModel._record_usage_and_trace()
-        # (recording Trace.step and preserving the last-step candidate answer when fail_closed_on_budget=False)
-        # without PydanticAI prematurely raising UsageLimitExceeded (finalize_after_max_steps runs outside
-        # self._agent.run(...) directly via base_model.request(...))
+        # Defense-in-depth ceiling; total_tokens_limit=None keeps Budget authoritative for BUDGET_TOKENS
+        # (and last-step answer retention) without premature UsageLimitExceeded (see ADR 0005)
         usage_limits = UsageLimits(
             request_limit=task.budget_limits.max_steps * (deps.llm.retry_settings.max_retries + 1) + 3,
             total_tokens_limit=None,
@@ -405,6 +411,8 @@ class PydanticAgentRunner:
         reason: TerminationReason
         answer: str | None = None
         finalization = Finalization.NONE
+        # True when history_len needs +1 because the returned answer was never appended to capture_run_messages()
+        # (finalize_after_max_steps() or post-step budget overrun; POSTCONDITION_FAILED is already captured — ADR 0005)
         answer_outside_captured = False
         run_timeout: asyncio.Timeout | None = None
 
@@ -468,7 +476,7 @@ class PydanticAgentRunner:
 
                 except TimeoutError as exc:
                     log_internal_exception('PydanticAI run timed out.', exc, step=budget.steps)
-                    if (run_timeout is not None and run_timeout.expired()) or budget.remaining_seconds() <= 0:
+                    if _is_budget_time_expired(run_timeout, budget):
                         trace.error(
                             step=budget.steps,
                             kind='budget_time',
@@ -572,6 +580,22 @@ class PydanticAgentRunner:
             )
 
         finished_emitted = False
+
+        def _record_consumer_timeout() -> None:
+            if (
+                    event_sink is not None
+                    and getattr(event_sink, CONSUMER_TIMED_OUT_ATTR, False) is True
+                    and not finished_emitted
+                    and not trace.finished
+            ):
+                trace.error(
+                    step=budget.steps,
+                    kind='stream_consumer_timeout',
+                    message='TimeoutError',
+                    latency_ms=0,
+                    budget=budget,
+                )
+
         try:
             overflow_result = self._preflight_context(
                 task,
@@ -631,19 +655,7 @@ class PydanticAgentRunner:
                 )
             return result
         except asyncio.CancelledError:
-            if (
-                    event_sink is not None
-                    and getattr(event_sink, 'consumer_timed_out', False)
-                    and not finished_emitted
-                    and not trace.finished
-            ):
-                trace.error(
-                    step=budget.steps,
-                    kind='stream_consumer_timeout',
-                    message='TimeoutError',
-                    latency_ms=0,
-                    budget=budget,
-                )
+            _record_consumer_timeout()
             if event_sink is not None and not finished_emitted:
                 await emit_agent_event(
                     event_sink,
@@ -656,16 +668,20 @@ class PydanticAgentRunner:
             raise
         except Exception as exc:
             if event_sink is not None and not finished_emitted:
-                await emit_agent_event(
-                    event_sink,
-                    FinishedEvent(
-                        run_id=trace.run_id,
-                        agent_name=trace.agent_name,
-                        status='failed',
-                        result=None,
-                        error_code=type(exc).__name__,
-                    ),
-                )
+                try:
+                    await emit_agent_event(
+                        event_sink,
+                        FinishedEvent(
+                            run_id=trace.run_id,
+                            agent_name=trace.agent_name,
+                            status='failed',
+                            result=None,
+                            error_code=type(exc).__name__,
+                        ),
+                    )
+                except asyncio.CancelledError:
+                    _record_consumer_timeout()
+                    raise
             raise
 
     @staticmethod

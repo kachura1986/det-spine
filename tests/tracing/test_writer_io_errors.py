@@ -110,6 +110,101 @@ def test_trace_writer_shutdown_flushes_pending_drops_and_isolates_marker_oserror
         writer.close()
 
 
+def test_trace_writer_drain_on_shutdown_logs_warning_and_closes_fd_on_unexpected_error(
+        tmp_path: Path,
+        install_io_fault_injector,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unexpected exception in _close_run during _drain_on_shutdown logs WARNING, closes fallback FD, and stops worker cleanly."""
+    faults = install_io_fault_injector(tmp_path)
+
+    with assert_no_resource_warnings():
+        writer = TraceWriter(tmp_path)
+        t = Trace(writer, agent_name='drain_err_agent')
+        try:
+            t._write({'t': 'evt'})
+            assert writer.flush() is True
+            assert len(faults.open_handles) == 1
+            assert t.path is not None
+
+            def _failing_close_run(*_args, **_kwargs) -> None:
+                raise RuntimeError('simulated shutdown close_run failure')
+
+            monkeypatch.setattr(writer, '_close_run', _failing_close_run)
+
+            with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
+                assert writer.close() is True
+
+            assert writer.is_alive() is False
+            assert faults.open_handles == set()
+            assert t.path in faults.closed_paths
+
+            drain_warnings = [
+                r for r in caplog.records
+                if r.levelno == logging.WARNING and getattr(r, 'error_code', None) == 'trace_shutdown_drain_failed'
+            ]
+            assert len(drain_warnings) == 1
+            assert drain_warnings[0].run_id == t.run_id
+        finally:
+            t.close()
+            writer.close()
+
+
+def test_trace_writer_handle_open_defensive_reopen_and_failed_run_branches(
+        tmp_path: Path,
+        install_io_fault_injector,
+) -> None:
+    """_handle_open closes the previous handle on duplicate run_id open and ignores run_ids already in failed_runs."""
+    faults = install_io_fault_injector(tmp_path)
+
+    with assert_no_resource_warnings():
+        with TraceWriter(tmp_path) as writer:
+            # 1. Re-opening an already open run_id closes the old descriptor without leaking FDs
+            reopen_id = '20261225_120000_aaaa0001'
+            path_v1 = tmp_path / f'{reopen_id}_v1.jsonl'
+            path_v2 = tmp_path / f'{reopen_id}_v2.jsonl'
+
+            assert writer._open(reopen_id, path_v1) is True
+            assert writer._write(reopen_id, '{"t": "first"}\n') is True
+            assert writer.flush() is True
+            assert len(faults.open_handles) == 1
+
+            assert writer._open(reopen_id, path_v2) is True
+            assert writer._write(reopen_id, '{"t": "second"}\n') is True
+            assert writer.flush() is True
+            assert path_v1 in faults.closed_paths
+            assert len(faults.open_handles) == 1
+            assert read_jsonl(path_v1) == [{'t': 'first'}]
+            assert read_jsonl(path_v2) == [{'t': 'second'}]
+
+            writer._close(reopen_id)
+            assert writer.flush() is True
+            assert faults.open_handles == set()
+
+            # 2. Re-opening a run_id already recorded in state.failed_runs is ignored without opening a new FD
+            failed_id = '20261225_120000_bbbb0002'
+            failed_path_1 = tmp_path / f'{failed_id}_1.jsonl'
+            failed_path_2 = tmp_path / f'{failed_id}_2.jsonl'
+
+            faults.fail_on_open(errno.EIO, paths={failed_path_1})
+            assert writer._open(failed_id, failed_path_1) is True
+            assert writer.flush() is True
+            assert faults.open_handles == set()
+
+            faults.clear()
+            assert writer._open(failed_id, failed_path_2) is True
+            assert writer._write(failed_id, '{"t": "ignored"}\n') is True
+            assert writer.flush() is True
+            assert faults.open_handles == set()
+            assert not failed_path_2.exists()
+
+            writer._close(failed_id)
+            assert writer.flush() is True
+
+    assert faults.open_handles == set()
+
+
 def test_trace_writer_close_swallows_handle_close_oserror(tmp_path, monkeypatch, caplog):
     """A handle close OSError in TraceWriter logs trace_write_failed and keeps the worker alive."""
 

@@ -3,13 +3,13 @@ import asyncio
 from collections import Counter, deque
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from _testing import EchoArgs, make_run_deps
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from pydantic_ai import ToolFailed
+from pydantic_ai import ModelRetry, ToolFailed
 from pydantic_ai.messages import BinaryContent, ImageUrl, ModelRequest, UserPromptPart
 
 from det_spine import (
@@ -302,7 +302,7 @@ def test_property_fp_locks_enforce_repeat_limit_and_failed_actions_invariants(
         failing_keys: frozenset[str],
         calls: list[tuple[str, int]],
 ) -> None:
-    """Under concurrent duplicate/distinct calls, fp_locks serializes identical fingerprints and enforces repeat_limit and failed_actions."""
+    """Under concurrent duplicate/distinct calls, fp_locks serializes identical fingerprints, enforces repeat_limit/failed_actions, and empties on exit."""
 
     async def _run_batch() -> None:
         occurrences = Counter(key for key, _ in calls)
@@ -377,7 +377,7 @@ def test_property_fp_locks_enforce_repeat_limit_and_failed_actions_invariants(
                         and outcome.reason is TerminationReason.REPEATED_ACTION
                 )
 
-        assert not any(lock.locked() for lock in deps.tools.fp_locks.values())
+        assert deps.tools.fp_locks == {}
         assert deps.tools.gate._active_safe == 0
         assert deps.tools.gate._exclusive_active is False
         assert deps.tools.gate._exclusive_waiters == 0
@@ -385,9 +385,63 @@ def test_property_fp_locks_enforce_repeat_limit_and_failed_actions_invariants(
     asyncio.run(_run_batch())
 
 
+async def test_fp_locks_do_not_accumulate_across_distinct_arguments() -> None:
+    """A series of unique tool calls (sequential and concurrent, OK and errors) leaves zero retained entries in fp_locks."""
+    deps_holder: list[Any] = []
+    observed_in_flight_counts: list[int] = []
+
+    async def _fn(value: str = 'ok') -> str:
+        deps = deps_holder[0]
+        observed_in_flight_counts.append(len(deps.tools.fp_locks))
+        await asyncio.sleep(0)
+        if value.startswith('temp_'):
+            raise TimeoutError('transient')
+        if value.startswith('perm_'):
+            raise RuntimeError('permanent')
+        return f'OK:{value}'
+
+    tool = Tool(name='echo', description='Echo', fn=_fn, args_model=EchoArgs, concurrency_safe=True)
+    registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
+    handler = _make_tool_handler(tool, registry)
+    deps, trace = make_run_deps(max_concurrent_tools=4, repeat_limit=3)
+    deps.budget.steps = 1
+    deps_holder.append(deps)
+
+    with trace:
+        for idx in range(30):
+            if idx % 5 == 1:
+                arg = f'temp_{idx}'
+                with pytest.raises(ModelRetry):
+                    await handler(SimpleNamespace(deps=deps, tool_call_id=f's{idx}'), value=arg)
+            elif idx % 5 == 2:
+                arg = f'perm_{idx}'
+                with pytest.raises(ToolFailed):
+                    await handler(SimpleNamespace(deps=deps, tool_call_id=f's{idx}'), value=arg)
+            else:
+                arg = f'ok_{idx}'
+                res = await handler(SimpleNamespace(deps=deps, tool_call_id=f's{idx}'), value=arg)
+                assert res == f'OK:{arg}'
+
+            assert deps.tools.fp_locks == {}
+
+        batch_outcomes = await asyncio.gather(
+            *(
+                handler(SimpleNamespace(deps=deps, tool_call_id=f'b{idx}'), value=f'batch_{idx}')
+                for idx in range(12)
+            )
+        )
+
+    assert batch_outcomes == [f'OK:batch_{idx}' for idx in range(12)]
+    assert observed_in_flight_counts[:30] == [1] * 30
+    assert len(deps.tools.action_counts) == 42
+    assert deps.tools.fp_locks == {}
+
+
 async def test_fp_lock_releases_cleanly_when_first_identical_call_is_cancelled() -> None:
-    """When the first identical call holding fp_lock is cancelled, the waiting second call acquires it and completes."""
+    """When the active owner of fp_lock is cancelled, the waiting duplicate acquires the same lock instance and evicts it on exit."""
     first_entered = asyncio.Event()
+    second_entered = asyncio.Event()
+    release_second = asyncio.Event()
     calls = 0
 
     async def _fn(value: str = 'ok') -> str:
@@ -396,30 +450,200 @@ async def test_fp_lock_releases_cleanly_when_first_identical_call_is_cancelled()
         if calls == 1:
             first_entered.set()
             await asyncio.Event().wait()
+        second_entered.set()
+        await release_second.wait()
         return f'second:{value}'
 
     tool = Tool(name='echo', description='Echo', fn=_fn, args_model=EchoArgs, concurrency_safe=True)
     registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
     handler = _make_tool_handler(tool, registry)
     deps, trace = make_run_deps(max_concurrent_tools=4, repeat_limit=3)
+    fp = registry.fingerprint({'name': 'echo', 'arguments': {'value': 'dup'}})
 
     with trace:
         t1 = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='c1'), value='dup'))
         await asyncio.wait_for(first_entered.wait(), timeout=2.0)
 
+        assert list(deps.tools.fp_locks) == [fp]
+        entry = deps.tools.fp_locks[fp]
+        assert entry.ref_count == 1
+        assert entry.lock.locked() is True
+
         t2 = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='c2'), value='dup'))
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0)
         assert not t2.done()
         assert calls == 1
+        assert deps.tools.fp_locks[fp] is entry
+        assert entry.ref_count == 2
 
         t1.cancel()
         with pytest.raises(asyncio.CancelledError):
             await t1
 
+        await asyncio.wait_for(second_entered.wait(), timeout=2.0)
+        assert deps.tools.fp_locks[fp] is entry
+        assert entry.ref_count == 1
+        assert entry.lock.locked() is True
+
+        release_second.set()
         result = await asyncio.wait_for(t2, timeout=2.0)
 
     assert result == 'second:dup'
     assert calls == 2
+    assert deps.tools.fp_locks == {}
+
+
+async def test_fp_lock_cancelling_queued_waiter_keeps_owner_lock_until_owner_finishes() -> None:
+    """Cancelling a duplicate waiter blocked in acquire() decrements ref_count without releasing or evicting the active owner's lock."""
+    owner_entered = asyncio.Event()
+    release_owner = asyncio.Event()
+    calls = 0
+
+    async def _fn(value: str = 'ok') -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            owner_entered.set()
+            await release_owner.wait()
+        return f'owner:{value}:{calls}'
+
+    tool = Tool(name='echo', description='Echo', fn=_fn, args_model=EchoArgs, concurrency_safe=True)
+    registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
+    handler = _make_tool_handler(tool, registry)
+    deps, trace = make_run_deps(max_concurrent_tools=4, repeat_limit=3)
+    fp = registry.fingerprint({'name': 'echo', 'arguments': {'value': 'dup'}})
+
+    with trace:
+        t_owner = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='c1'), value='dup'))
+        await asyncio.wait_for(owner_entered.wait(), timeout=2.0)
+
+        entry = deps.tools.fp_locks[fp]
+        assert entry.ref_count == 1
+        assert entry.lock.locked() is True
+
+        t_waiter = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='c2'), value='dup'))
+        await asyncio.sleep(0)
+        assert not t_waiter.done()
+        assert deps.tools.fp_locks[fp] is entry
+        assert entry.ref_count == 2
+
+        t_waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_waiter
+
+        assert deps.tools.fp_locks[fp] is entry
+        assert entry.ref_count == 1
+        assert entry.lock.locked() is True
+        assert deps.tools.action_counts[fp] == 1
+
+        release_owner.set()
+        owner_result = await asyncio.wait_for(t_owner, timeout=2.0)
+        assert owner_result == 'owner:dup:1'
+        assert deps.tools.fp_locks == {}
+
+        follow_up = await asyncio.wait_for(
+            handler(SimpleNamespace(deps=deps, tool_call_id='c3'), value='dup'),
+            timeout=2.0,
+        )
+
+    assert follow_up == 'owner:dup:2'
+    assert calls == 2
+    assert deps.tools.action_counts[fp] == 2
+    assert deps.tools.fp_locks == {}
+
+
+async def test_fp_lock_cascades_across_three_identical_calls_when_middle_waiter_is_cancelled() -> None:
+    """With three identical calls [t1, t2, t3], cancelling middle waiter t2 hands the same lock from t1 to t3 and empties fp_locks."""
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    third_entered = asyncio.Event()
+    release_third = asyncio.Event()
+    sim_first_entered = asyncio.Event()
+    executed: list[str] = []
+
+    async def _fn(value: str = 'ok') -> str:
+        executed.append(value)
+        if value == 'dup_a':
+            if executed.count('dup_a') == 1:
+                first_entered.set()
+                await release_first.wait()
+                return 'first:dup_a'
+            third_entered.set()
+            await release_third.wait()
+            return 'third:dup_a'
+
+        if executed.count('dup_b') == 1:
+            sim_first_entered.set()
+            await asyncio.Event().wait()
+        return 'third:dup_b'
+
+    tool = Tool(name='echo', description='Echo', fn=_fn, args_model=EchoArgs, concurrency_safe=True)
+    registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
+    handler = _make_tool_handler(tool, registry)
+    deps, trace = make_run_deps(max_concurrent_tools=4, repeat_limit=3)
+    fp_a = registry.fingerprint({'name': 'echo', 'arguments': {'value': 'dup_a'}})
+    fp_b = registry.fingerprint({'name': 'echo', 'arguments': {'value': 'dup_b'}})
+
+    with trace:
+        # (A) Middle waiter cancelled while t1 still owns the lock, then t1 finishes -> t3 acquires and cleans up.
+        t1 = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='a1'), value='dup_a'))
+        await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+        entry_a = deps.tools.fp_locks[fp_a]
+        assert entry_a.ref_count == 1
+
+        t2 = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='a2'), value='dup_a'))
+        t3 = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='a3'), value='dup_a'))
+        await asyncio.sleep(0)
+        assert deps.tools.fp_locks[fp_a] is entry_a
+        assert entry_a.ref_count == 3
+        assert not t2.done() and not t3.done()
+
+        t2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t2
+
+        assert deps.tools.fp_locks[fp_a] is entry_a
+        assert entry_a.ref_count == 2
+        assert entry_a.lock.locked() is True
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not t3.done()
+        assert executed == ['dup_a']
+
+        release_first.set()
+        assert await asyncio.wait_for(t1, timeout=2.0) == 'first:dup_a'
+
+        await asyncio.wait_for(third_entered.wait(), timeout=2.0)
+        assert deps.tools.fp_locks[fp_a] is entry_a
+        assert entry_a.ref_count == 1
+        assert entry_a.lock.locked() is True
+
+        release_third.set()
+        assert await asyncio.wait_for(t3, timeout=2.0) == 'third:dup_a'
+        assert deps.tools.action_counts[fp_a] == 2
+        assert deps.tools.fp_locks == {}
+
+        # (B) Simultaneous same-tick cancellation of active t1 and middle waiter t2 still wakes t3 cleanly.
+        b1 = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='b1'), value='dup_b'))
+        await asyncio.wait_for(sim_first_entered.wait(), timeout=2.0)
+        entry_b = deps.tools.fp_locks[fp_b]
+
+        b2 = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='b2'), value='dup_b'))
+        b3 = asyncio.create_task(handler(SimpleNamespace(deps=deps, tool_call_id='b3'), value='dup_b'))
+        await asyncio.sleep(0)
+        assert entry_b.ref_count == 3
+
+        b1.cancel()
+        b2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await b1
+        with pytest.raises(asyncio.CancelledError):
+            await b2
+
+        assert await asyncio.wait_for(b3, timeout=2.0) == 'third:dup_b'
+
+    assert deps.tools.action_counts[fp_b] == 2
+    assert deps.tools.fp_locks == {}
 
 
 async def test_invoke_under_gate_registers_active_call_without_lock_and_aborts_on_zero_remaining(
@@ -742,3 +966,100 @@ async def test_tool_handler_and_dynamic_resolver_use_budget_cm_expired_on_coarse
         )
 
     assert resolved_tools == {'first': 'TOOL_FIRST'}
+
+
+@pytest.mark.parametrize('on_resolve_error', ['fallback', 'fail'])
+@pytest.mark.parametrize(
+    'bad_return',
+    [None, 123, {'my_tool': True}, 'my_tool', ['my_tool', 123]],
+    ids=['none', 'int', 'dict', 'bare_str', 'non_str_item'],
+)
+async def test_dynamic_toolset_resolver_invalid_return_honors_on_resolve_error(
+        trace_writer: TraceWriter,
+        monkeypatch: pytest.MonkeyPatch,
+        on_resolve_error: Literal['fallback', 'fail'],
+        bad_return: Any,
+) -> None:
+    """Invalid resolver returns (None, int, dict, bare str, or non-str item) route through on_resolve_error and trace toolset_resolve_error."""
+
+    async def _noop(value: str = 'ok') -> str:
+        return value
+
+    t_main = Tool(name='my_tool', description='Main', fn=_noop, args_model=EchoArgs)
+    t_fb = Tool(name='fallback_tool', description='Fallback', fn=_noop, args_model=EchoArgs)
+    registry = ToolRegistry([t_main, t_fb], default_timeout_seconds=5.0, max_output_chars=1000)
+
+    async def _bad_resolver(_ctx: ToolSelectContext) -> Any:
+        return bad_return
+
+    async def _stub_all_tools(_ctx: Any) -> dict[str, Any]:
+        return {'my_tool': 'TOOL_MAIN', 'fallback_tool': 'TOOL_FALLBACK'}
+
+    dyn_ts = Toolset.dynamic(
+        'dyn_invalid',
+        [t_main, t_fb],
+        deferred=False,
+        resolver=_bad_resolver,
+        resolve_timeout_seconds=1.0,
+        fallback_tools=('fallback_tool',),
+        on_resolve_error=on_resolve_error,
+    )
+    wrapped_ts = build_registry_toolset([], registry, max_retries=2, toolsets=[dyn_ts])
+    monkeypatch.setattr(wrapped_ts.wrapped, 'get_tools', _stub_all_tools)  # type: ignore[attr-defined]
+
+    with Trace(trace_writer) as trace:
+        deps, _ = make_run_deps(trace=trace)
+        if on_resolve_error == 'fallback':
+            resolved = await wrapped_ts.get_tools(SimpleNamespace(deps=deps, messages=[]))  # type: ignore[arg-type]
+            assert resolved == {'fallback_tool': 'TOOL_FALLBACK'}
+        else:
+            with pytest.raises(_TerminationAbort) as exc_info:
+                await wrapped_ts.get_tools(SimpleNamespace(deps=deps, messages=[]))  # type: ignore[arg-type]
+            assert exc_info.value.reason is TerminationReason.LLM_ERROR
+
+    records = trace.records()
+    assert any(
+        r.get('t') == 'error' and r.get('kind') == 'toolset_resolve_error' and r.get('message') == 'dyn_invalid'
+        for r in records
+    )
+
+
+@pytest.mark.parametrize('on_resolve_error', ['fallback', 'fail'])
+async def test_dynamic_toolset_resolver_accepts_set_of_strings(
+        trace_writer: TraceWriter,
+        monkeypatch: pytest.MonkeyPatch,
+        on_resolve_error: Literal['fallback', 'fail'],
+) -> None:
+    """Valid set[str] returns from Toolset.resolver resolve matching tools without errors under both error policies."""
+
+    async def _noop(value: str = 'ok') -> str:
+        return value
+
+    t_main = Tool(name='my_tool', description='Main', fn=_noop, args_model=EchoArgs)
+    t_fb = Tool(name='fallback_tool', description='Fallback', fn=_noop, args_model=EchoArgs)
+    registry = ToolRegistry([t_main, t_fb], default_timeout_seconds=5.0, max_output_chars=1000)
+
+    async def _set_resolver(_ctx: ToolSelectContext) -> Any:
+        return {'my_tool', 'unknown_ignored'}
+
+    async def _stub_all_tools(_ctx: Any) -> dict[str, Any]:
+        return {'my_tool': 'TOOL_MAIN', 'fallback_tool': 'TOOL_FALLBACK'}
+
+    dyn_ts = Toolset.dynamic(
+        'dyn_set',
+        [t_main, t_fb],
+        deferred=False,
+        resolver=_set_resolver,
+        resolve_timeout_seconds=1.0,
+        fallback_tools=('fallback_tool',),
+        on_resolve_error=on_resolve_error,
+    )
+    wrapped_ts = build_registry_toolset([], registry, max_retries=2, toolsets=[dyn_ts])
+    monkeypatch.setattr(wrapped_ts.wrapped, 'get_tools', _stub_all_tools)  # type: ignore[attr-defined]
+
+    with Trace(trace_writer) as trace:
+        deps, _ = make_run_deps(trace=trace)
+        resolved = await wrapped_ts.get_tools(SimpleNamespace(deps=deps, messages=[]))  # type: ignore[arg-type]
+
+    assert resolved == {'my_tool': 'TOOL_MAIN'}
+    assert not any(r.get('kind') == 'toolset_resolve_error' for r in trace.records())

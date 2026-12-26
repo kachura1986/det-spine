@@ -1,14 +1,10 @@
 from collections.abc import Mapping
 
-import pydantic_ai.exceptions as _pai_exceptions
+from pydantic_ai.exceptions import ModelConnectionError, ModelQuotaExceededError, ModelRateLimitError
 
 from det_spine.providers import ErrorCategory, ProviderRetryRule, RetryDecision, classify_retry
 
 __all__ = ['classify_pydantic_llm_error']
-
-_ModelConnectionError: type[BaseException] | None = getattr(_pai_exceptions, 'ModelConnectionError', None)
-_ModelQuotaExceededError: type[BaseException] | None = getattr(_pai_exceptions, 'ModelQuotaExceededError', None)
-_ModelRateLimitError: type[BaseException] | None = getattr(_pai_exceptions, 'ModelRateLimitError', None)
 
 
 def _inspect_pydantic_exception(exc: BaseException) -> RetryDecision | ErrorCategory:
@@ -18,20 +14,24 @@ def _inspect_pydantic_exception(exc: BaseException) -> RetryDecision | ErrorCate
     if getattr(exc, 'provider_retry_hint', None) is False:
         return RetryDecision.NO_RETRY
 
-    if _ModelQuotaExceededError is not None and isinstance(exc, _ModelQuotaExceededError):
+    # An error raised after response streaming began is strictly post-connect and must never retry
+    if getattr(exc, 'in_stream', None) is True:
         return RetryDecision.NO_RETRY
 
-    if _ModelConnectionError is not None and isinstance(exc, _ModelConnectionError):
+    if isinstance(exc, ModelQuotaExceededError):
+        return RetryDecision.NO_RETRY
+
+    if isinstance(exc, ModelConnectionError):
         phase = getattr(exc, 'phase', None)
         if phase == 'connect':
             return RetryDecision.RETRY
-        if phase in ('read', 'write', 'pool'):
+        if phase is not None:
             return RetryDecision.NO_RETRY
         return RetryDecision.UNKNOWN
 
     # Report the category instead of granting RETRY directly: the final decision is delegated to the
     # registered provider rule in classify_retry, which owns provider-specific rate-limit policy
-    if _ModelRateLimitError is not None and isinstance(exc, _ModelRateLimitError):
+    if isinstance(exc, ModelRateLimitError):
         return ErrorCategory.RATE_LIMIT
 
     return RetryDecision.UNKNOWN

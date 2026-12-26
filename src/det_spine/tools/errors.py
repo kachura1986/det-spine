@@ -5,7 +5,7 @@ from dataclasses import replace
 from typing import Any, Final
 
 from .._context import get_current_run_id
-from .._utils import get_header_ci
+from .._utils import extract_http_status_code, get_header_ci
 from .tool import TemporaryFailureLogLevel, ToolDomainError, ToolError, ToolErrorCode, ToolResult, ToolStatus
 
 logger = logging.getLogger(__name__)
@@ -66,18 +66,17 @@ def is_temporary_failure(exc: Exception) -> bool:
     if any(cls.__name__ in _TEMPORARY_EXCEPTION_NAMES for cls in type(exc).__mro__):
         return True
 
-    status = getattr(exc, 'status_code', None)
-    if status is None:
-        status = getattr(exc, 'status', None)
-    if status is None:
-        response = getattr(exc, 'response', None)
-        status = getattr(response, 'status_code', None)
-
-    return isinstance(status, int) and not isinstance(status, bool) and (status == 429 or status >= 500)
+    status = extract_http_status_code(exc, include_status_attr=True)
+    return status is not None and (status == 429 or 500 <= status < 600)
 
 
 def retry_after_seconds(exc: Exception) -> float | None:
-    """Return the retry delay in seconds from the exception, or None if unavailable."""
+    """
+    Return the numeric retry delay in seconds from the exception or ``Retry-After`` header, or ``None`` if unavailable.
+
+    CONTRACT: accepts non-negative finite delta-seconds only; HTTP-date ``Retry-After`` values are intentionally
+    unsupported and return ``None``.
+    """
     value = getattr(exc, 'retry_after', None)
 
     if value is None:
@@ -154,7 +153,7 @@ def validation_hint(errors: Sequence[Mapping[str, Any]]) -> str:
 
 
 def validation_error_result(message: str, hint: str) -> ToolResult:
-    """Create a validation error result."""
+    """Build a ``VALIDATION`` error result (``retryable=True``; not cached in ``failed_actions``)."""
     return ToolResult(
         status=ToolStatus.ERROR,
         error=ToolError(
@@ -167,7 +166,7 @@ def validation_error_result(message: str, hint: str) -> ToolResult:
 
 
 def unknown_tool_result(name: str, available: str) -> ToolResult:
-    """Create an error result for an unknown tool."""
+    """Build an ``UNKNOWN_TOOL`` error result (``retryable=True``; not cached in ``failed_actions``)."""
     return ToolResult(
         status=ToolStatus.ERROR,
         error=ToolError(
@@ -184,7 +183,7 @@ def unknown_tool_result(name: str, available: str) -> ToolResult:
 
 
 def execution_failed_result(tool_name: str) -> ToolResult:
-    """Create a result for an internal tool execution failure."""
+    """Build an ``EXECUTION_FAILED`` error result (``retryable=False``; cached in ``failed_actions``)."""
     return ToolResult(
         status=ToolStatus.ERROR,
         error=ToolError(
@@ -200,7 +199,7 @@ def execution_failed_result(tool_name: str) -> ToolResult:
 
 
 def temporary_failure_result(tool_name: str, retry_after: float | None) -> ToolResult:
-    """Create a result for a temporary tool failure."""
+    """Build a ``TEMPORARY_FAILURE`` error result (``retryable=True``; not cached in ``failed_actions``)."""
     if retry_after is None:
         hint = (
             f"Tool '{tool_name}' is temporarily unavailable. "
@@ -238,8 +237,8 @@ def domain_refusal_result(
     :class:`ToolErrorCode`:
     - ``EXECUTION_FAILED``: ``WARNING`` on every call.
     - ``TEMPORARY_FAILURE``: ``temporary_failure_log_level`` (``'warning'``, ``'info'``, or ``'debug'``;
-      default ``'warning'``, configurable via :class:`~det_spine.config.ToolSettings` / :class:`ToolRegistry`)
-      so flapping upstreams stay visible without ``ERROR`` tracebacks.
+      default ``'warning'``, configurable via :class:`~det_spine.config.ToolSettings` /
+      :class:`~det_spine.tools.registry.ToolRegistry`) so flapping upstreams stay visible without ``ERROR`` tracebacks.
     - ``DOMAIN_REFUSED`` and ``VALIDATION``: ``DEBUG``.
     """
     temp_log_level = _resolve_temporary_failure_log_level(temporary_failure_log_level)
@@ -249,45 +248,28 @@ def domain_refusal_result(
         else (error if error.is_user_message else replace(error, is_user_message=True))
     )
     if tool_error.error_code is ToolErrorCode.TEMPORARY_FAILURE:
-        logger.log(
-            temp_log_level,
-            'Tool returned error | tool=%s | error_code=%s | retryable=%s',
-            tool_name,
-            tool_error.error_code.value,
-            tool_error.retryable,
-            extra={
-                'run_id': get_current_run_id(),
-                'tool': tool_name,
-                'error_code': tool_error.error_code.value,
-                'retryable': tool_error.retryable,
-            },
-        )
+        log_level = temp_log_level
+        log_message = 'Tool returned error | tool=%s | error_code=%s | retryable=%s'
     elif tool_error.error_code is ToolErrorCode.EXECUTION_FAILED:
-        logger.warning(
-            'Tool returned error | tool=%s | error_code=%s | retryable=%s',
-            tool_name,
-            tool_error.error_code.value,
-            tool_error.retryable,
-            extra={
-                'run_id': get_current_run_id(),
-                'tool': tool_name,
-                'error_code': tool_error.error_code.value,
-                'retryable': tool_error.retryable,
-            },
-        )
+        log_level = logging.WARNING
+        log_message = 'Tool returned error | tool=%s | error_code=%s | retryable=%s'
     else:
-        logger.debug(
-            'Tool domain refusal | tool=%s | error_code=%s | retryable=%s',
-            tool_name,
-            tool_error.error_code.value,
-            tool_error.retryable,
-            extra={
-                'run_id': get_current_run_id(),
-                'tool': tool_name,
-                'error_code': tool_error.error_code.value,
-                'retryable': tool_error.retryable,
-            },
-        )
+        log_level = logging.DEBUG
+        log_message = 'Tool domain refusal | tool=%s | error_code=%s | retryable=%s'
+
+    logger.log(
+        log_level,
+        log_message,
+        tool_name,
+        tool_error.error_code.value,
+        tool_error.retryable,
+        extra={
+            'run_id': get_current_run_id(),
+            'tool': tool_name,
+            'error_code': tool_error.error_code.value,
+            'retryable': tool_error.retryable,
+        },
+    )
     return ToolResult(
         status=ToolStatus.ERROR,
         error=tool_error,

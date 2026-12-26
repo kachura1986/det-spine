@@ -8,7 +8,7 @@ import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Self, TextIO
+from typing import Any, Final, Self, TextIO
 
 from .._utils import validate_positive_finite_number, validate_positive_int
 from .._version import TRACE_SCHEMA_VERSION
@@ -22,6 +22,26 @@ from .retention import (
 )
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_TRACE_FLUSH_TIMEOUT_SECONDS: Final[float] = 5.0
+
+
+def _format_system_marker(
+        run_id: str,
+        marker_type: str,
+        *,
+        ts: str | None = None,
+        **fields: Any,
+) -> str:
+    """Format an in-band system JSONL marker (without ``agent``) terminated by a newline."""
+    marker: dict[str, Any] = {
+        'schema_version': TRACE_SCHEMA_VERSION,
+        'run_id': run_id,
+        'ts': ts if ts is not None else time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        't': marker_type,
+        **fields,
+    }
+    return json.dumps(marker, ensure_ascii=False) + '\n'
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +86,7 @@ def _atexit_close_writer(writer_ref: weakref.ReferenceType['TraceWriter']) -> No
 
     if writer is not None and writer.is_alive():
         try:
-            writer.close(timeout=5.0)
+            writer.close(timeout=_DEFAULT_TRACE_FLUSH_TIMEOUT_SECONDS)
         except Exception:  # noqa: BLE001
             pass
 
@@ -85,7 +105,8 @@ class TraceWriter:
         - Automatic retention (``max_files`` and ``ttl_days``, ``None`` disables each bound) protects every open
           handle owned by this writer (see :class:`RetentionIndex`). Assumes a single ``TraceWriter`` instance owns
           ``runs_dir``; when multiple processes share one directory without external coordination, disable automatic
-          retention (``max_files=None, ttl_days=None``) and run :func:`prune_old_runs` out-of-band.
+          retention (``max_files=None, ttl_days=None``) and run
+          :func:`~det_spine.tracing.retention.prune_old_runs` out-of-band.
         - Writes rely on standard ``TextIO`` buffering by default (with opt-in per-write ``fh.flush()``, used for
           ``t='start'``); buffers are otherwise flushed on file close, explicit :meth:`flush`, clean :meth:`close`,
           or best-effort ``atexit`` shutdown. Unflushed tail records may be lost on ``SIGKILL``/OOM.
@@ -111,8 +132,9 @@ class TraceWriter:
                 count-based retention. Defaults to ``MAX_TRACE_FILES``.
             ttl_days: Retention window in days for closed trace files, or ``None`` to disable
                 age-based retention. Defaults to ``TRACE_TTL_DAYS``.
-            max_file_bytes: Default per-run payload byte limit inherited by :class:`Trace` instances
-                created with this writer unless overridden explicitly. Defaults to ``MAX_FILE_BYTES``.
+            max_file_bytes: Default per-run payload byte limit inherited by
+                :class:`~det_spine.tracing.recorder.Trace` instances created with this writer unless overridden
+                explicitly. Defaults to ``MAX_FILE_BYTES``.
 
         Raises:
             ValueError: If ``max_queue_size`` or ``max_file_bytes`` is not a positive ``int``,
@@ -159,7 +181,7 @@ class TraceWriter:
 
     @property
     def max_file_bytes(self) -> int:
-        """Default per-run byte limit inherited by :class:`Trace` instances backed by this writer."""
+        """Default per-run byte limit inherited by :class:`~det_spine.tracing.recorder.Trace` instances."""
         return self._max_file_bytes
 
     @property
@@ -281,7 +303,7 @@ class TraceWriter:
                 extra={'run_id': run_id, 'error_code': 'trace_close_dropped'},
             )
 
-    def flush(self, timeout: float = 5.0) -> bool:
+    def flush(self, timeout: float = _DEFAULT_TRACE_FLUSH_TIMEOUT_SECONDS) -> bool:
         """
         Block until all commands, drop/truncation markers, and deferred closes queued so far are processed and flushed.
 
@@ -329,7 +351,7 @@ class TraceWriter:
 
         return done.wait(remaining)
 
-    def close(self, timeout: float = 5.0) -> bool:
+    def close(self, timeout: float = _DEFAULT_TRACE_FLUSH_TIMEOUT_SECONDS) -> bool:
         """
         Stop the background worker after draining queued commands, pending markers, and open files.
 
@@ -381,14 +403,32 @@ class TraceWriter:
     @staticmethod
     def _format_dropped_marker(run_id: str, dropped_count: int) -> str:
         """Format an in-band JSONL marker recording the count of dropped trace events."""
-        marker = {
-            'schema_version': TRACE_SCHEMA_VERSION,
-            'run_id': run_id,
-            'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-            't': 'records_dropped',
-            'dropped_count': dropped_count,
-        }
-        return json.dumps(marker, ensure_ascii=False) + '\n'
+        return _format_system_marker(run_id, 'records_dropped', dropped_count=dropped_count)
+
+    @staticmethod
+    def _fail_run_handle(
+            run_id: str,
+            fh: TextIO,
+            state: _WorkerState,
+            message: str,
+            exc: OSError,
+    ) -> None:
+        """Isolate a failed run, close its descriptor best-effort, and log the original OSError."""
+        state.failed_runs.add(run_id)
+        state.handles.pop(run_id, None)
+        try:
+            fh.close()
+        except Exception:
+            logger.debug(
+                'Failed to close trace handle after I/O error',
+                exc_info=True,
+                extra={'run_id': run_id},
+            )
+        logger.warning(
+            message,
+            exc_info=(type(exc), exc, exc.__traceback__),
+            extra={'run_id': run_id, 'error_code': 'trace_write_failed'},
+        )
 
     @staticmethod
     def _write_line(run_id: str, line: str, state: _WorkerState) -> bool:
@@ -403,17 +443,13 @@ class TraceWriter:
         try:
             fh.write(line)
             return True
-        except OSError:
-            state.failed_runs.add(run_id)
-            state.handles.pop(run_id, None)
-            try:
-                fh.close()
-            except Exception:  # noqa: BLE001
-                pass
-            logger.warning(
+        except OSError as exc:
+            TraceWriter._fail_run_handle(
+                run_id,
+                fh,
+                state,
                 'Trace write failed; diagnostics may be incomplete',
-                exc_info=True,
-                extra={'run_id': run_id, 'error_code': 'trace_write_failed'},
+                exc,
             )
             return False
 
@@ -423,17 +459,13 @@ class TraceWriter:
         try:
             fh.flush()
             return True
-        except OSError:
-            state.failed_runs.add(run_id)
-            state.handles.pop(run_id, None)
-            try:
-                fh.close()
-            except Exception:  # noqa: BLE001
-                pass
-            logger.warning(
+        except OSError as exc:
+            TraceWriter._fail_run_handle(
+                run_id,
+                fh,
+                state,
                 'Trace flush failed; diagnostics may be incomplete',
-                exc_info=True,
-                extra={'run_id': run_id, 'error_code': 'trace_write_failed'},
+                exc,
             )
             return False
 
@@ -448,8 +480,12 @@ class TraceWriter:
                 exc_info=True,
                 extra={'run_id': run_id, 'error_code': 'trace_write_failed'},
             )
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:
+            logger.debug(
+                'Unexpected error closing trace handle',
+                exc_info=True,
+                extra={'run_id': run_id},
+            )
 
     def _emit_deferred_markers(
             self,
@@ -617,7 +653,12 @@ class TraceWriter:
                     pending_truncations.pop(run_id, None),
                     state,
                 )
-            except Exception:  # noqa: BLE001
+            except Exception:
+                logger.warning(
+                    'Unexpected error draining trace run on shutdown; closing handle best-effort',
+                    exc_info=True,
+                    extra={'run_id': run_id, 'error_code': 'trace_shutdown_drain_failed'},
+                )
                 fh = state.handles.pop(run_id, None)
                 if fh is not None:
                     self._close_handle(run_id, fh)

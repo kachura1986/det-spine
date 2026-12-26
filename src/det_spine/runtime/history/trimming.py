@@ -84,7 +84,6 @@ def _group_model_messages(messages: Sequence[ModelMessage]) -> list[tuple[int, i
 
     preliminary.append((start, n - 1))
 
-    # Collect contiguous [min_idx, max_idx] spans per tool_call_id
     id_spans: dict[str, tuple[int, int]] = {}
     for idx, msg in enumerate(messages):
         for part in getattr(msg, 'parts', ()):
@@ -152,10 +151,12 @@ def _truncate_tool_return_parts(
     Trim oversized ``ToolReturnPart`` payloads to ``limits.per_tool_msg_limit`` without mutating input.
 
     CONTRACT: trims ``str`` payloads exceeding ``limits.per_tool_msg_limit`` structurally via
-    ``truncate_for_model`` when the trimmed string parses as a JSON object or array (preserving valid JSON
-    and staying idempotent in O(1) on subsequent steps), falling back to ``truncate_text`` (2/3 head + 1/3
-    tail within ``limits.per_tool_msg_limit``) for non-JSON strings, and serializes oversized ``dict`` /
-    ``list`` payloads via ``truncate_for_model`` (leaving small structured payloads untouched); all other
+    ``truncate_for_model`` when the stripped string parses as a JSON object or array (preserving valid JSON and
+    staying idempotent in O(1) on already-trimmed ``ModelMessage`` lists; within ``Agent.run()``, PydanticAI keeps
+    untrimmed history across steps so ``json.loads`` re-runs on raw oversized parts — see ADR 0005,
+    ``docs/adr/0005-pydantic-ai-integration-contract.md``), falling back to ``truncate_text`` (2/3 head + 1/3 tail
+    within ``limits.per_tool_msg_limit``) for non-JSON or excessively nested strings, and serializes oversized
+    ``dict`` / ``list`` payloads via ``truncate_for_model`` (leaving small structured payloads untouched); all other
     message and part types are returned unchanged.
     """
     if not isinstance(message, ModelRequest):
@@ -249,7 +250,6 @@ def _trim_model_messages_with_budget(
         group_canonicals.append(group_canonical)
         group_stats.append((len(group_canonical), char_size))
 
-    # Hard-pin only the active/latest turn
     pinned_idx: set[int] = {len(groups) - 1}
 
     pinned_msgs = sum(group_stats[i][0] for i in pinned_idx)
@@ -313,8 +313,10 @@ def trim_model_messages(
     Safely trim PydanticAI ``ModelMessage`` history to fit ``det_spine`` context limits.
 
     CONTRACT: pure and idempotent (``trim(trim(history)) == trim(history)``). Thin wrapper over
-    :func:`_trim_model_messages_with_budget` (see its docstring for the trimming algorithm and
-    :func:`prepare_model_history` for parameter descriptions) that first filters out discarded placeholder responses.
+    :func:`_trim_model_messages_with_budget` that filters out discarded placeholder responses first (see
+    :func:`_trim_model_messages_with_budget` for the trimming algorithm, :func:`prepare_model_history` for
+    parameters, and :meth:`~det_spine.runtime.instrumentation.InstrumentedModel._prepare_step_context` for the
+    ``system_hash`` invariance contract governing ``warning`` vs. ``tail_observation``).
 
     Returns:
         Trimmed list of original ``ModelMessage`` objects.
@@ -364,9 +366,12 @@ def prepare_model_history(
     Args:
         messages: Original PydanticAI message history.
         system_prompt: Task-level system prompt.
-        warning: Optional suffix appended to system instructions (e.g. ``FINALIZE_ANCHOR``).
-        tail_observation: Optional trailing observation attached to the active turn as a ``UserPromptPart``
-            without mutating ``system_prompt``.
+        warning: Optional suffix appended to system instructions (see
+            :meth:`~det_spine.runtime.instrumentation.InstrumentedModel._prepare_step_context` for why regular-step
+            budget warnings use ``tail_observation`` instead to keep ``system_hash`` invariant).
+        tail_observation: Optional trailing ``[observation]`` attached to the active turn as a ``UserPromptPart``
+            without mutating ``system_prompt`` or ``system_hash`` (see
+            :meth:`~det_spine.runtime.instrumentation.InstrumentedModel._prepare_step_context`).
         limits: Context window and trimming limits.
         tool_schema_chars: Non-negative character weight of visible tool JSON schemas sent on this call.
         binary_hash_cache: Optional per-run memoization dict for immutable ``BinaryContent`` SHA-256 digests

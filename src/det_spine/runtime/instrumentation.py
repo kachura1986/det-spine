@@ -13,7 +13,7 @@ from pydantic_ai.settings import ModelSettings as PydanticModelSettings
 from pydantic_ai.tools import ToolDefinition
 
 from .._context import get_current_run_id
-from .._utils import is_non_empty_str
+from .._utils import UNKNOWN_TOOL_PLACEHOLDER, is_non_empty_str
 from ..context import ContextLimits, ContextOverflow
 from ..context.context_window import AgentContextWindow, estimate_message_size
 from ..domain import (
@@ -50,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 _DISCARDED_RESPONSE_SENTINEL: Final[str] = '__det_spine_discarded__'
 _DET_SPINE_CONFIGURED_ATTR: Final[str] = '_det_spine_configured'
+_TOKENS_PER_MILLION: Final[float] = 1_000_000.0
 
 
 def _estimate_tool_definition_chars(tool_def: ToolDefinition) -> int:
@@ -98,19 +99,26 @@ def estimate_preflight_min_cost(
     if tariff.cache_write_cost_per_million is not None:
         min_input_rate = min(min_input_rate, tariff.cache_write_cost_per_million)
 
-    return (estimated_in_tokens * min_input_rate) / 1_000_000.0
+    return (estimated_in_tokens * min_input_rate) / _TOKENS_PER_MILLION
 
 
 def _discarded_model_response(response: ModelResponse) -> ModelResponse:
-    """Return a non-empty placeholder ModelResponse that reaches output_validator and is filtered from history."""
+    """
+    Return a flagged placeholder ``ModelResponse`` that routes to ``validate_output`` and is excluded from history.
+
+    CONTRACT: PydanticAI skips ``output_validator`` on empty ``TextPart`` responses and would otherwise execute
+    truncated tool calls or short-circuit with ``OutputTokenLimitExceeded`` before ``truncation_limit``. Replacing
+    ``parts`` with ``_DISCARDED_RESPONSE_SENTINEL`` and clearing ``finish_reason`` forces ``validate_output``
+    (``ModelRetry``), while setting ``_DISCARDED_RESPONSE_FLAG`` in ``provider_details`` marks the placeholder for
+    exclusion from canonical history and subsequent model requests (see ADR 0005,
+    ``docs/adr/0005-pydantic-ai-integration-contract.md``).
+    """
     details: dict[str, Any] = (
         dict(response.provider_details)
         if isinstance(response.provider_details, Mapping)
         else {}
     )
     details[_DISCARDED_RESPONSE_FLAG] = True
-    # PydanticAI ignores empty TextParts instead of running output_validator; a non-empty
-    # sentinel forces output_validator (ModelRetry) while metadata marks it for exclusion
     return replace(
         response,
         parts=[TextPart(content=_DISCARDED_RESPONSE_SENTINEL)],
@@ -309,7 +317,7 @@ class InstrumentedModel(WrapperModel):
             )
 
         outcome = await execute_with_retry(
-            lambda effective_settings, _timeout: self.wrapped.request(
+            lambda effective_settings: self.wrapped.request(
                 prepared_messages,
                 effective_settings,
                 model_request_parameters,
@@ -366,6 +374,18 @@ class InstrumentedModel(WrapperModel):
                 strict_usage=llm.strict_usage,
             )
             budget.record_llm(usage.in_tokens, usage.out_tokens, usage.cost)
+        except Exception as acc_exc:
+            log_internal_exception('Failed to record LLM usage.', acc_exc, step=budget.steps)
+            deps.trace.error(
+                step=budget.steps,
+                kind='llm_error',
+                message=type(acc_exc).__name__,
+                latency_ms=latency_ms,
+                budget=budget,
+            )
+            raise _TerminationAbort(TerminationReason.LLM_ERROR) from acc_exc
+
+        try:
             cleaned_response, cleaned_text, tool_calls, incomplete_reason = normalize_model_response(raw_response)
             reply = Reply(
                 text=cleaned_text,
@@ -379,16 +399,16 @@ class InstrumentedModel(WrapperModel):
                 cost=usage.cost,
                 incomplete_reason=incomplete_reason,
             )
-        except Exception as acc_exc:
-            log_internal_exception('Failed to record LLM usage.', acc_exc, step=budget.steps)
+        except Exception as norm_exc:
+            log_internal_exception('Failed to normalize LLM response.', norm_exc, step=budget.steps)
             deps.trace.error(
                 step=budget.steps,
                 kind='llm_error',
-                message=type(acc_exc).__name__,
+                message=type(norm_exc).__name__,
                 latency_ms=latency_ms,
                 budget=budget,
             )
-            raise _TerminationAbort(TerminationReason.LLM_ERROR) from acc_exc
+            raise _TerminationAbort(TerminationReason.LLM_ERROR) from norm_exc
 
         known_tools = {t.name for t in model_request_parameters.function_tools}
         try:
@@ -409,15 +429,14 @@ class InstrumentedModel(WrapperModel):
 
         exceeded = budget.exceeded_without_steps()
         if exceeded is not None:
-            candidate = (
-                None
-                if deps.policy.fail_closed_on_budget
-                else (
-                    cleaned_text
-                    if (incomplete_reason is None and not tool_calls and cleaned_text.strip())
-                    else None
-                )
-            )
+            candidate: str | None = None
+            if (
+                    not deps.policy.fail_closed_on_budget
+                    and incomplete_reason is None
+                    and not tool_calls
+                    and cleaned_text.strip()
+            ):
+                candidate = cleaned_text
             deps.progress.last_text_candidate = candidate
             raise _TerminationAbort(exceeded, answer=candidate)
 
@@ -477,8 +496,6 @@ class InstrumentedModel(WrapperModel):
                     'Provide a complete, concise final answer or choose a tool.'
                 )
             progress.pending_retry_observation = format_observation(obs)
-            # Force output validation path so truncated tool calls are never executed and
-            # PydanticAI does not short-circuit with OutputTokenLimitExceeded before truncation_limit
             return _discarded_model_response(cleaned_response)
 
         max_calls = deps.policy.max_tool_calls_per_step
@@ -601,7 +618,7 @@ class InstrumentedModel(WrapperModel):
             tools.has_tool_results = True
 
             if deps.event_sink is not None:
-                event_tool_name = call['name'] if is_registered else '<unknown>'
+                event_tool_name = call['name'] if is_registered else UNKNOWN_TOOL_PLACEHOLDER
                 await _emit_paired_tool_events(
                     deps,
                     step=budget.steps,

@@ -302,7 +302,7 @@ async def test_concurrent_stress_storm_preserves_invariants(
                             tasks.append(asyncio.create_task(_launch(idx)))
                             idx += 1
                         if wave < waves - 1:
-                            await asyncio.sleep(0.02)
+                            await asyncio.sleep(0.01)
 
                     outcomes = await asyncio.gather(*tasks, return_exceptions=True)
                     assert writer.flush(timeout=10.0)

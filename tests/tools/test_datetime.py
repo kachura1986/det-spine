@@ -2,33 +2,31 @@
 import calendar
 import json
 import locale
+import os
 import time
 from datetime import UTC, datetime, timedelta
 from datetime import timezone as dt_timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
+from _testing import EXPECTED_PAYLOAD_KEYS
 
 import det_spine.tools._datetime as dt_mod
 from det_spine.tools._datetime import _format_utc_offset, get_datetime
 
-EXPECTED_PAYLOAD_KEYS = frozenset({
-    'datetime',
-    'timezone',
-    'utc_offset',
-    'date',
-    'time',
-    'day_of_week',
-    'iso_weekday',
-    'unix_timestamp',
-})
-
 
 @pytest.fixture
 def non_english_lc_time():
-    """Temporarily switch LC_TIME to a non-English locale if available on the host."""
+    """Temporarily switch LC_TIME to a non-English locale (failing in CI if none is available)."""
     original = locale.setlocale(locale.LC_TIME)
-    candidates = ('ru_RU.UTF-8', 'Russian_Russia.1251', 'de_DE.UTF-8', 'German_Germany.1252')
+    candidates = (
+        'ru_RU.UTF-8',
+        'ru-RU',
+        'Russian_Russia.1251',
+        'de_DE.UTF-8',
+        'de-DE',
+        'German_Germany.1252',
+    )
 
     for candidate in candidates:
         try:
@@ -37,7 +35,10 @@ def non_english_lc_time():
         except locale.Error:
             continue
     else:
-        pytest.skip('No non-English LC_TIME locale installed on host')
+        msg = f'No non-English LC_TIME locale installed on host (tried: {candidates})'
+        if os.environ.get('CI', '').lower() == 'true':
+            pytest.fail(msg)
+        pytest.skip(msg)
 
     try:
         yield

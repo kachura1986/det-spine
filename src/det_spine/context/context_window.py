@@ -8,26 +8,15 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .._utils import validate_non_negative_int
 
-# --- Limits ---------------------------------------------------------------
 # Sizes are in *characters*, not tokens: a heuristic character-based estimate, not a hard guarantee that the
 # request fits the model's context. estimate_message_size counts 'content' and 'tool_calls' names/arguments,
 # while prepare_context subtracts visible tool JSON schemas via tool_schema_chars.
-# RESERVED_OUTPUT_CHARS absorbs model output and typical estimation error
 MAX_MESSAGES = 40
 MAX_ESTIMATED_CHARS = 60_000
 RESERVED_OUTPUT_CHARS = 8_000
-
-# Default per-tool-message character cap during history trimming: only tool outputs are trimmed in place,
-# while user/assistant text is never split (whole turns are dropped instead)
 PER_TOOL_MSG_LIMIT = 4_000
-
-# Approximate char cost of a non-text multimodal part (image, audio, ...)
 MULTIMODAL_PART_WEIGHT = 1_000
-
-# Default approximate characters per token for pre-flight cost heuristics (see ContextLimits.chars_per_token)
 CHARS_PER_TOKEN = 4.0
-
-# Default cumulative byte ceiling across all binary attachments in initial_messages for a single run
 DEFAULT_MAX_ATTACHMENT_BYTES: Final[int] = 20 * 1024 * 1024  # 20 MiB
 
 # Machine-readable codes of ContextOverflow are snake_case, lowercase, ASCII
@@ -157,7 +146,6 @@ class ContextOverflow(Exception):
         self.code = code
 
 
-# --- Helpers --------------------------------------------------------------
 def _estimate_tool_calls_size(tool_calls: Any) -> int:
     """Approximate character weight of tool call names and JSON arguments."""
     if not isinstance(tool_calls, Sequence) or isinstance(tool_calls, (str, bytes, bytearray)):
@@ -246,7 +234,7 @@ def prepare_context(
 
     Args:
         system_prompt: Task-level system prompt.
-        warning: Optional suffix appended to ``system_prompt`` after a blank line.
+        warning: Optional system suffix appended to ``system_prompt`` after a blank line when non-empty.
         limits: Context window limits controlling ``max_estimated_chars`` and ``reserved_output_chars``.
         tool_schema_chars: Non-negative character weight of visible tool JSON schemas sent on this call.
 

@@ -45,6 +45,8 @@ jobs:
             echo "Tag ($TAG_VERSION) does not match package version ($CODE_VERSION)"
             exit 1
           fi
+      - name: Generate ru_RU.UTF-8 locale for LC_TIME tests
+        run: sudo locale-gen ru_RU.UTF-8
       - run: uv run --frozen pytest
       - run: uv build
       - run: uvx twine check --strict dist/*

@@ -253,7 +253,7 @@ async def test_execute_with_retry_cancellation_during_backoff_sleep_propagates_w
         nonlocal on_retry_calls
         on_retry_calls += 1
 
-    async def _op(_settings: Any, _timeout: float) -> str:
+    async def _op(_settings: Any) -> str:
         raise transient_exc
 
     task = asyncio.create_task(

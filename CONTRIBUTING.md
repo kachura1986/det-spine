@@ -81,13 +81,22 @@ Changes to `src/det_spine/` must preserve the following contracts (enforced by
 1. **Layered import boundaries:** Respect `LAYER_ISOLATION_RULES`,
    `GLOBAL_DENYLIST` (no `fastapi`, `structlog`, `langgraph`, `langchain`, etc.),
    and `RUNTIME_ONLY_PACKAGES` (`pydantic_ai` is allowed only inside
-   `det_spine/runtime/`). Do not read `os.environ` / `os.getenv` anywhere in
-   `src/det_spine/`.
+   `det_spine/runtime/`). `test_layer_isolation_rules_cover_all_source_files`
+   enforces complete, duplicate-free coverage of every `.py` file under
+   `src/det_spine/`, so any new root module or subpackage must be explicitly
+   assigned to a layer in `LAYER_ISOLATION_RULES`. Do not read `os.environ` /
+   `os.getenv` anywhere in `src/det_spine/`.
 2. **Lazy runtime imports:** `import det_spine` must not eagerly load
    `pydantic_ai`, `openai`, `httpx`, or `httpx2` (verified in a clean
    subprocess by `test_core_imports_and_runs_without_env_vars`).
 3. **Private import hygiene:** Never import `_`-prefixed symbols or private
-   submodules across `det_spine` layers. Shared private helpers inside
+   submodules across `det_spine` layers. Each root module (`det_spine.service`,
+   `det_spine.runner`, `det_spine.builder`, `det_spine.config`,
+   `det_spine.__init__`) forms its own scope, so root-to-root private imports
+   are forbidden. Cross-layer internal helpers belong in
+   `_SHARED_INTERNAL_MODULES` (`det_spine._context`, `det_spine._utils`,
+   `det_spine._version`), from which other layers may import only public
+   (non-`_`-prefixed) symbols. Shared private helpers inside
    `det_spine/runtime/` belong in `det_spine/runtime/_internal.py` and must be
    used by at least two runtime modules.
 4. **Core ADRs:**
@@ -99,7 +108,7 @@ Changes to `src/det_spine/` must preserve the following contracts (enforced by
    - [ADR 0004: External Durable Orchestration](./docs/adr/0004-external-durable-orchestration.md)
    - [ADR 0005: PydanticAI Integration Contract](./docs/adr/0005-pydantic-ai-integration-contract.md)
      — when upgrading `pydantic-ai-slim`, verify all canary tests in
-     `tests/runtime/test_external_agent.py`.
+     `tests/runtime/test_external_agent.py` and `tests/runtime/test_errors.py`.
 
 ## Contract Evolution & Documentation
 

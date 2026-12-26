@@ -466,8 +466,15 @@ def calibrate_tokens_and_forecast(
         raise RuntimeError("No pure-text step records with in_tokens > 0 found for calibration.")
 
     weighted_cpt = total_chars / total_in_tokens
-    # Conservative floor: 90% of the lowest observed step density (clamped >= 1.0) protects pre-flight checks.
-    conservative_cpt = max(1.0, round(min(min(step_ratios), weighted_cpt) * 0.9, 2))
+    # Lower percentile (p20 of sorted observed step densities, clamped >= 1.0) balances strict
+    # pre-flight protection against single short-prompt outliers (see docs/manual.md).
+    sorted_ratios = sorted(step_ratios)
+    p20_pos = (len(sorted_ratios) - 1) * 0.20
+    lo_idx = int(p20_pos)
+    hi_idx = min(lo_idx + 1, len(sorted_ratios) - 1)
+    frac = p20_pos - lo_idx
+    p20_cpt = sorted_ratios[lo_idx] * (1.0 - frac) + sorted_ratios[hi_idx] * frac
+    conservative_cpt = max(1.0, round(p20_cpt, 2))
     # Validate the calibrated value directly against ContextLimits.
     calibrated_limits = ContextLimits(chars_per_token=conservative_cpt)
 

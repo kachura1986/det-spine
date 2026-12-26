@@ -9,6 +9,8 @@ from .reason import TerminationReason
 
 # Pre-flight threshold: do not start an LLM call when remaining tokens are strictly below this value
 MIN_EXPECTED_TOKENS: Final[int] = 500
+_BUDGET_WARNING_RATIO: Final[float] = 0.8
+_TOKENS_PER_MILLION: Final[float] = 1_000_000.0
 
 
 class TariffRates(BaseModel):
@@ -125,7 +127,7 @@ class TariffRates(BaseModel):
                 + eff_cache_write * r_cache_write
                 + billable_out * self.output_cost_per_million
                 + eff_reasoning * r_reasoning
-        ) / 1_000_000.0
+        ) / _TOKENS_PER_MILLION
 
 
 class _LLMUsage(BaseModel):
@@ -281,7 +283,9 @@ class Budget(BaseModel):
         """
         worst = max(self.ratios().values())
 
-        if worst >= 0.8 or math.isclose(worst, 0.8, rel_tol=1e-9, abs_tol=1e-12):
+        if worst >= _BUDGET_WARNING_RATIO or math.isclose(
+                worst, _BUDGET_WARNING_RATIO, rel_tol=1e-9, abs_tol=1e-12
+        ):
             return (
                 "WARNING: more than 80% of the run budget has been used. Finish the task: "
                 "provide the best available answer and explicitly list anything that remains unverified."

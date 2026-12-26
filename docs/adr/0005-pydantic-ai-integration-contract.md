@@ -96,7 +96,8 @@ private workarounds:
      and `package-smoke`) and continuously tested against the latest `2.x`
      release in the nightly `canary-upstream` workflow.
    - **Inventory of private and coupling-sensitive touchpoints** in
-     `det_spine/runtime/`:
+     `det_spine/runtime/` (plus one import-free runtime-type check in
+     `det_spine/domain/`):
      - `Agent`: `_output_validators`, `_function_toolset`, `_user_toolsets`,
        `_dynamic_toolsets`, `_cap_toolsets` (inspected in
        `det_spine/runtime/instrumentation.py`).
@@ -104,10 +105,18 @@ private workarounds:
        `det_spine/runtime/models.py` for cycle-safe unwrapping without
        triggering recursive `WrapperModel.settings` / `WrapperModel.model_name`
        delegation).
-     - `_DISCARDED_RESPONSE_SENTINEL` + `ModelResponse.provider_details`
-       (sentinel workaround in `det_spine/runtime/instrumentation.py` and
-       `det_spine/runtime/history/adaptation.py` to force `output_validator`
-       retry on empty/incomplete/fan-out responses).
+     - `_DISCARDED_RESPONSE_SENTINEL` (`TextPart` text payload in
+       `det_spine/runtime/instrumentation.py`) paired with
+       `_DISCARDED_RESPONSE_FLAG` (`ModelResponse.provider_details` metadata
+       key in `det_spine/runtime/_internal.py`, inspected in
+       `det_spine/runtime/history/adaptation.py` and
+       `det_spine/runtime/output.py` to force `output_validator` retry on
+       empty/incomplete/fan-out responses and block sentinel leaks).
+     - `RetryFeedbackPart` and `RetryInfo` (`pydantic_ai.messages`, used in
+       `det_spine/runtime/finalizer.py` to attach pending postcondition
+       observations to the trailing active turn and in
+       `det_spine/runtime/history/adaptation.py` to detect output-validation
+       retries).
      - `capture_run_messages` (context manager in `det_spine/runtime/runner.py`
        capturing in-flight `ModelMessage` history for `finalize_after_max_steps`
        and final `history_len` accounting).
@@ -115,16 +124,29 @@ private workarounds:
        `det_spine/runtime/toolset.py`).
      - `WrapperToolset`: subclassed by `_SpineDynamicToolset` (registered in
        `Agent._user_toolsets` with `_det_spine_toolset = True`).
-     - `pydantic_ai.exceptions`: optional forward/backward compatibility hooks
-       (`ModelConnectionError`, `ModelQuotaExceededError`,
-       `ModelRateLimitError`) looked up via `getattr(..., None)` in
-       `det_spine/runtime/errors.py`.
+     - `pydantic_ai.exceptions`: `ModelConnectionError`,
+       `ModelQuotaExceededError`, and `ModelRateLimitError` (imported directly
+       in `det_spine/runtime/errors.py`, relying on `ModelAPIError` inheritance,
+       constructor signatures, and `phase`, `in_stream`, `provider_error_code`,
+       and `provider_error_type` attributes).
+     - `ImageUrl` / `BinaryContent` module check and `vendor_metadata` cloning
+       in `det_spine/domain/_snapshot.py` (`cls.__module__.startswith('pydantic_ai.')`
+       without importing `pydantic_ai`); note that while `ImageUrlLike` and
+       `BinaryContentLike` in `det_spine/domain/types.py` are structural
+       `Protocol` types for static typing, the runtime accepts only native
+       `pydantic_ai.messages.ImageUrl` / `BinaryContent` instances and
+       OpenAI-style mappings.
    - **Two-layer canary defense:**
      - **Unit canary tests** in `tests/runtime/test_external_agent.py`
        (`test_private_agent_attrs_contract`,
        `test_private_wrapper_model_settings_contract`,
        `test_tool_definition_strict_canary_and_make_tool_prepare_contract`, and
-       `test_spine_dynamic_toolset_wrapper_contract_with_validate_external_agent`).
+       `test_spine_dynamic_toolset_wrapper_contract_with_validate_external_agent`)
+       and in `tests/runtime/test_errors.py`
+       (`test_pydantic_exception_contracts_canary`, verifying
+       `ModelConnectionError`, `ModelQuotaExceededError`, and
+       `ModelRateLimitError` inheritance, constructor parameters, and attributes
+       in `pydantic_ai.exceptions`).
      - **Nightly upstream CI job** (`canary-upstream` in
        `.github/workflows/ci.yml`) upgrading `pydantic-ai-slim`, `openai`, and
        `httpx2` within their declared semver bounds and running the full test
@@ -156,5 +178,5 @@ private workarounds:
 - **Explicit maintenance surface:** Any upgrade of `pydantic-ai-slim` that
   touches the listed private attributes requires updating the adapter in
   `det_spine/runtime/` and keeping all canary tests in
-  `tests/runtime/test_external_agent.py` green until the upstream-PR plan
-  retires those workarounds.
+  `tests/runtime/test_external_agent.py` and `tests/runtime/test_errors.py`
+  green until the upstream-PR plan retires those workarounds.

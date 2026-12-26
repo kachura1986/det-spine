@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import MappingProxyType
@@ -32,10 +32,11 @@ from ._internal import (
     _emit_paired_tool_events,
     _emit_tool_finished,
     _emit_tool_started,
+    _is_budget_time_expired,
     _merge_termination_reason,
     _TerminationAbort,
 )
-from .deps import PydanticRunDeps
+from .deps import FingerprintLock, PydanticRunDeps
 from .output import elapsed_ms, log_internal_exception
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,25 @@ def _extract_last_user_message(messages: Sequence[ModelMessage]) -> str:
     return ''
 
 
+def _validate_resolved_tool_names(raw: Any, *, toolset_name: str) -> list[str]:
+    """Validate that a dynamic toolset resolver returned an iterable of tool name strings."""
+    if isinstance(raw, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(raw, Iterable):
+        raise TypeError(
+            f"Toolset '{toolset_name}' resolver must return an iterable of tool name strings "
+            f"(not str, bytes-like, or Mapping); got {type(raw).__name__}."
+        )
+
+    resolved: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise TypeError(
+                f"Toolset '{toolset_name}' resolver items must be strings; got {type(item).__name__}."
+            )
+        resolved.append(item)
+
+    return resolved
+
+
 def _make_tool_prepare(
         parameters_schema: dict[str, Any],
         *,
@@ -149,10 +169,34 @@ def _make_tool_prepare(
     return _prepare
 
 
-async def _get_fingerprint_lock(deps: PydanticRunDeps, fp: str) -> asyncio.Lock:
-    """Return the per-fingerprint serialization lock for ``fp``, creating it under ``deps.tools.lock``."""
-    async with deps.tools.lock:
-        return deps.tools.fp_locks.setdefault(fp, asyncio.Lock())
+@asynccontextmanager
+async def _fingerprint_lock(deps: PydanticRunDeps, fp: str) -> AsyncIterator[None]:
+    """
+    Acquire and release the reference-counted per-fingerprint serialization lock for ``fp``.
+
+    CONTRACT: entry lookup/creation and ``ref_count`` increment execute synchronously before ``await``
+    (atomic within one event-loop tick). Cleanup in ``finally`` is strictly synchronous without ``await``
+    (never acquiring ``deps.tools.lock``) so external cancellation cannot interrupt ``ref_count``
+    decrement or leak stale keys in ``deps.tools.fp_locks``. Releases ``entry.lock`` only when
+    ``acquired`` is True and evicts ``fp`` once ``ref_count`` reaches zero.
+    """
+    fp_locks = deps.tools.fp_locks
+    entry = fp_locks.get(fp)
+    if entry is None:
+        entry = FingerprintLock()
+        fp_locks[fp] = entry
+    entry.ref_count += 1
+    acquired = False
+    try:
+        await entry.lock.acquire()
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            entry.lock.release()
+        entry.ref_count -= 1
+        if entry.ref_count == 0 and fp_locks.get(fp) is entry:
+            del fp_locks[fp]
 
 
 async def _preflight_tool_call(
@@ -273,7 +317,7 @@ async def _invoke_under_gate(
             async with asyncio.timeout(remaining) as budget_cm:
                 res = await registry.invoke(call, timeout=remaining, context=tool_ctx)
         except TimeoutError as exc:
-            if (budget_cm is not None and budget_cm.expired()) or deps.budget.remaining_seconds() <= 0:
+            if _is_budget_time_expired(budget_cm, deps.budget):
                 async with tools.lock:
                     progress.termination_reason = _merge_termination_reason(
                         progress.termination_reason,
@@ -330,9 +374,9 @@ async def _commit_tool_outcome(
                 tools.last_tool_ok = res.content
                 tools.last_tool_ok_order = order
             if res.activated_tools:
-                disallowed = [
+                disallowed = sorted({
                     name for name in res.activated_tools if name not in tools.activatable_tools
-                ]
+                })
                 if disallowed:
                     logger.warning(
                         'Tool requested activation of disallowed tools | step=%s | tool=%s | disallowed=%s',
@@ -392,8 +436,7 @@ def _make_tool_handler(spine_tool: Tool, registry: ToolRegistry) -> Callable[...
         }
         fp = registry.fingerprint(call)
 
-        fp_lock = await _get_fingerprint_lock(deps, fp)
-        async with fp_lock:
+        async with _fingerprint_lock(deps, fp):
             await _preflight_tool_call(
                 deps,
                 call=call,
@@ -496,6 +539,7 @@ class _SpineDynamicToolset(WrapperToolset[PydanticRunDeps]):
                     async with asyncio.timeout(remaining) as budget_cm:
                         async with asyncio.timeout(ts.resolve_timeout_seconds):
                             selected = await ts.resolver(select_ctx)
+                    selected = _validate_resolved_tool_names(selected, toolset_name=ts.name)
                 except Exception as exc:
                     latency_ms = elapsed_ms(t0)
                     log_internal_exception(
@@ -503,7 +547,7 @@ class _SpineDynamicToolset(WrapperToolset[PydanticRunDeps]):
                         exc,
                         step=deps.budget.steps,
                     )
-                    if (budget_cm is not None and budget_cm.expired()) or deps.budget.remaining_seconds() <= 0:
+                    if _is_budget_time_expired(budget_cm, deps.budget):
                         raise _TerminationAbort(TerminationReason.BUDGET_TIME) from exc
 
                     deps.trace.error(

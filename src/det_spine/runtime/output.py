@@ -24,9 +24,9 @@ from ..domain import (
     resolve_postcondition_name,
     unpack_postcondition,
 )
-from ._internal import _PostconditionAbort, _TerminationAbort
+from ._internal import _is_budget_time_expired, _PostconditionAbort, _TerminationAbort
 from .deps import PydanticRunDeps
-from .history import tool_call_from_part
+from .history import is_discarded_model_response, tool_call_from_part
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,7 @@ class ExtractedUsage:
 
 
 def format_observation(text: str) -> str:
-    """Format a harness observation with the ``[observation]`` semantic prefix."""
+    """Format a runtime observation with the ``[observation]`` semantic prefix."""
     return f'[observation] {text}'
 
 
@@ -154,7 +154,14 @@ def extract_response_usage(
             try:
                 price_calc = cost_fn()
                 total_price = getattr(price_calc, 'total_price', None)
-            except Exception:  # noqa: BLE001
+            except LookupError:
+                total_price = None
+            except Exception:
+                logger.debug(
+                    'Failed to compute fallback model cost via response.cost().',
+                    exc_info=True,
+                    extra={'run_id': get_current_run_id()},
+                )
                 total_price = None
             if total_price is not None:
                 cost = _validate_cost(total_price)
@@ -303,6 +310,26 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
         progress.pending_retry_observation = None
         raise ModelRetry(observation)
 
+    messages = getattr(ctx, 'messages', None)
+    if messages and is_discarded_model_response(messages[-1]):
+        logger.error(
+            'Discarded placeholder response reached validate_output without pending retry observation | step=%s',
+            deps.budget.steps,
+            extra={
+                'run_id': get_current_run_id() or deps.trace.run_id,
+                'step': deps.budget.steps,
+                'error_code': 'discarded_response_leak',
+            },
+        )
+        deps.trace.error(
+            step=deps.budget.steps,
+            kind='llm_error',
+            message='discarded_response_leak',
+            latency_ms=0,
+            budget=deps.budget,
+        )
+        raise _TerminationAbort(TerminationReason.LLM_ERROR)
+
     cleaned_answer = strip_reasoning_tags(answer)
 
     postcondition = deps.task.postcondition
@@ -352,7 +379,7 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
                     ok, note = await evaluate_postcondition_async(verifier_fn, cleaned_answer)
         except TimeoutError as exc:
             latency_ms = elapsed_ms(t0)
-            if (budget_cm is not None and budget_cm.expired()) or budget.remaining_seconds() <= 0:
+            if _is_budget_time_expired(budget_cm, budget):
                 deps.trace.error(
                     step=budget.steps,
                     kind='budget_time',

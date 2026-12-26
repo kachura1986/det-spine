@@ -72,6 +72,11 @@ _SHARED_INTERNAL_MODULES = frozenset({
 
 LAYER_ISOLATION_RULES: tuple[tuple[str, tuple[str, ...], frozenset[str]], ...] = (
     (
+        'shared_internal',
+        ('det_spine/_context.py', 'det_spine/_utils.py', 'det_spine/_version.py'),
+        _CORE_NON_PROVIDER_FORBIDDEN | frozenset({'det_spine'}),
+    ),
+    (
         'domain',
         ('det_spine/domain',),
         _CORE_NON_PROVIDER_FORBIDDEN | frozenset({
@@ -108,6 +113,26 @@ LAYER_ISOLATION_RULES: tuple[tuple[str, tuple[str, ...], frozenset[str]], ...] =
         frozenset({
             'det_spine.runtime',
             'pydantic_ai',
+        }),
+    ),
+    (
+        'runtime',
+        ('det_spine/runtime',),
+        frozenset({
+            'det_spine.service',
+            'det_spine.builder',
+            'httpx',
+            'httpx2',
+        }),
+    ),
+    (
+        'composition_root',
+        ('det_spine/builder.py', 'det_spine/__init__.py'),
+        frozenset({
+            'pydantic_ai',
+            'openai',
+            'httpx',
+            'httpx2',
         }),
     ),
 )
@@ -494,6 +519,35 @@ def test_core_import_isolation_ast_guard() -> None:
             violations.append(f"{rel_path}:{lineno} {detail}")
 
     assert not violations, "Import isolation violations:\n" + "\n".join(violations)
+
+
+def test_layer_isolation_rules_cover_all_source_files() -> None:
+    """Every Python source file under src/det_spine/ must belong to exactly one LAYER_ISOLATION_RULES entry."""
+    covered_files: set[Path] = set()
+    duplicates: list[str] = []
+
+    for layer_name, targets, _ in LAYER_ISOLATION_RULES:
+        layer_files: list[Path] = []
+        for rel_target in targets:
+            path = SOURCE_ROOT / rel_target
+            if path.is_dir():
+                layer_files.extend(sorted(path.rglob('*.py')))
+            else:
+                assert path.is_file(), f"Expected module not found: {path}"
+                layer_files.append(path)
+
+        for py_file in layer_files:
+            if py_file in covered_files:
+                duplicates.append(f"{py_file.relative_to(SOURCE_ROOT)} (duplicate in layer '{layer_name}')")
+            covered_files.add(py_file)
+
+    all_source_files = set((SOURCE_ROOT / 'det_spine').rglob('*.py'))
+    assert not duplicates, "Duplicate LAYER_ISOLATION_RULES entries:\n" + "\n".join(sorted(duplicates))
+    assert covered_files == all_source_files, (
+        "LAYER_ISOLATION_RULES must cover every .py file under src/det_spine/.\n"
+        f"Uncovered: {sorted(str(p.relative_to(SOURCE_ROOT)) for p in all_source_files - covered_files)}\n"
+        f"Unexpected: {sorted(str(p.relative_to(SOURCE_ROOT)) for p in covered_files - all_source_files)}"
+    )
 
 
 @pytest.mark.parametrize(

@@ -146,9 +146,8 @@ def create_openai_responses_model(settings: ModelSettings, *, client: AsyncOpenA
     """
     Build a PydanticAI ``OpenAIResponsesModel`` from ``det_spine`` :class:`ModelSettings`.
 
-    CONTRACT: when ``client`` is an ``AsyncOpenAI`` instance, validates it via
-    :func:`~det_spine.providers.validate_openai_client` so per-step deadlines and retry budgets remain controlled by
-    ``det_spine``; enforces ``openai_store=False`` so conversation payloads are not persisted upstream.
+    CONTRACT: validates ``AsyncOpenAI`` clients via :func:`~det_spine.providers.validate_openai_client` and enforces
+    ``openai_store=False`` so conversation payloads are not persisted upstream.
 
     Args:
         settings: Per-agent model configuration.
@@ -179,12 +178,11 @@ def create_openai_chat_model(
     """
     Build a PydanticAI ``OpenAIChatModel`` (``/v1/chat/completions``) from ``det_spine`` :class:`ModelSettings`.
 
-    CONTRACT: when ``client`` is an ``AsyncOpenAI`` instance, validates it via
-    :func:`~det_spine.providers.validate_openai_client` so per-step deadlines and retry budgets remain controlled by
-    ``det_spine``. Unlike :func:`create_openai_responses_model`, does NOT inject ``openai_store=False`` because
-    Chat Completions storage defaults to disabled on OpenAI and strict third-party OpenAI-compatible gateways (vLLM,
-    Ollama, TGI, Mistral) reject an unknown ``store`` field with HTTP 400.
-    Pass ``profile=OpenAIModelProfile(openai_chat_supports_max_completion_tokens=False)`` for gateways that require
+    CONTRACT: validates ``AsyncOpenAI`` clients via :func:`~det_spine.providers.validate_openai_client`. Unlike
+    :func:`create_openai_responses_model`, does NOT inject ``openai_store=False`` because Chat Completions storage
+    defaults to disabled on OpenAI and strict third-party OpenAI-compatible gateways (vLLM, Ollama, TGI, Mistral)
+    reject an unknown ``store`` field with HTTP 400. Pass
+    ``profile=OpenAIModelProfile(openai_chat_supports_max_completion_tokens=False)`` for gateways that require
     legacy ``max_tokens`` instead of ``max_completion_tokens``.
 
     Args:

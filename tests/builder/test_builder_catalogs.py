@@ -99,7 +99,7 @@ def test_select_postcondition_none_and_resolution() -> None:
     ) is spec
 
 
-@pytest.mark.parametrize('source', [Path('/cfg/05_agents.yaml'), None], ids=['with_source', 'without_source'])
+@pytest.mark.parametrize('source', [Path('/cfg/agents.yaml'), None], ids=['with_source', 'without_source'])
 @pytest.mark.parametrize(
     ('kind', 'agent_name', 'expected_unknown', 'expected_available'),
     [
@@ -200,7 +200,7 @@ def test_build_agent_services_unknown_catalog_reference_fails_fast_before_model_
         expected_yaml_avail: str,
 ) -> None:
     """Unknown tools, toolsets, and postconditions fail fast in both entrypoints with config_source before model_factory."""
-    source_path = Path('/cfg/05_agents.yaml')
+    source_path = Path('/cfg/agents.yaml')
     factory_calls = 0
 
     def _forbidden_factory(_m: Any) -> Any:
@@ -265,7 +265,7 @@ def test_build_agent_services_rejects_duplicate_names_in_tools_and_toolsets_cata
 
 def test_build_agent_services_rejects_tool_name_collisions_across_native_and_toolsets() -> None:
     """Duplicate tool names across native tools and toolsets (or across two selected toolsets) fail fast with config_source."""
-    source_path = Path('/cfg/05_agents.yaml')
+    source_path = Path('/cfg/agents.yaml')
     factory_calls = 0
 
     def _counting_factory(_m: Any) -> Any:

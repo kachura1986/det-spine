@@ -6,11 +6,8 @@ tools/toolsets, tracing, and lazy re-exports from ``det_spine.runtime`` via ``__
 (``PydanticAgentRunner``, ``build_pydantic_runner``, ``create_openai_chat_model``,
 ``create_openai_responses_model``).
 
-Facade boundary with :mod:`det_spine.domain`:
-- Lower-level domain and integration helpers are exported only from :mod:`det_spine.domain` rather than the
-  root facade; see :mod:`det_spine.domain` for the authoritative list.
-- Conversely, ``UNSET``, ``Unset``, ``MessageContent``, and ``MultimodalContentItem`` are re-exported here
-  directly from ``det_spine.domain.types`` and are not part of ``det_spine.domain.__all__``.
+See :mod:`det_spine.domain` for the authoritative facade boundary between root exports and lower-level
+domain/integration helpers.
 """
 
 import logging

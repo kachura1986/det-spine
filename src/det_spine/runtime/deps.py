@@ -66,6 +66,14 @@ class StepProgressState:
 
 
 @dataclass(slots=True)
+class FingerprintLock:
+    """Reference-counted per-fingerprint serialization lock for active and waiting tool coroutines."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    ref_count: int = 0
+
+
+@dataclass(slots=True)
 class ToolRunState:
     """Mutable per-run tool execution, deduplication, activation, and concurrency gate state."""
 
@@ -82,7 +90,7 @@ class ToolRunState:
     active_tool_calls: dict[int, tuple[int, str, str, float]] = field(default_factory=dict)
     active_tool_call_seq: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    fp_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    fp_locks: dict[str, FingerprintLock] = field(default_factory=dict)
 
     @classmethod
     def from_policy(
@@ -92,7 +100,10 @@ class ToolRunState:
             activatable_tools: frozenset[str] = frozenset(),
             **overrides: Any,
     ) -> Self:
-        """Construct a :class:`ToolRunState` with a :class:`ToolConcurrencyGate` sized from ``policy``."""
+        """
+        Construct a :class:`ToolRunState` with a :class:`~det_spine.runtime.toolset.ToolConcurrencyGate`
+        sized from ``policy``.
+        """
         from .toolset import ToolConcurrencyGate
 
         return cls(

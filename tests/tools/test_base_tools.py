@@ -4,8 +4,8 @@ import json
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
+from _testing import EXPECTED_PAYLOAD_KEYS
 from pydantic import ValidationError
-from tools.test_datetime import EXPECTED_PAYLOAD_KEYS
 
 import det_spine.tools.base_tools as base_tools_mod
 from det_spine.tools import ToolRegistry, ToolStatus, create_base_tools

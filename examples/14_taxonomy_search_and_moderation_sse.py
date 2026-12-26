@@ -364,53 +364,60 @@ async def main() -> None:
 
                 print("-" * 76)
                 print("Interactive portal field regeneration stream (EVENT_SCHEMA_VERSION = 1):")
-                async with services["moderator_portal"].stream(
-                        [
-                            SimpleNamespace(
-                                role="user",
-                                content=(
-                                        "Regenerate the 'power connector' field for raw value 'gx16' "
-                                        "and verify the dictionary for 'linear mounting method' with value 'suspended'."
-                                ),
-                            )
-                        ],
-                        metadata={"moderator_id": "mod-42", "portal": "moderator_web"},
-                ) as events:
-                    async for event in events:
-                        assert event.schema_version == EVENT_SCHEMA_VERSION
-                        portal_events.append(event)
+                try:
+                    async with services["moderator_portal"].stream(
+                            [
+                                SimpleNamespace(
+                                    role="user",
+                                    content=(
+                                            "Regenerate the 'power connector' field for raw value 'gx16' "
+                                            "and verify the dictionary for 'linear mounting method' with value 'suspended'."
+                                    ),
+                                )
+                            ],
+                            metadata={"moderator_id": "mod-42", "portal": "moderator_web"},
+                    ) as events:
+                        async for event in events:
+                            assert event.schema_version == EVENT_SCHEMA_VERSION
+                            portal_events.append(event)
 
-                        if isinstance(event, RunStartedEvent):
-                            print(f"  [event v{event.schema_version}] run_started | run_id={event.run_id}")
-                        elif isinstance(event, StepStartedEvent):
-                            print(f"  [event v{event.schema_version}] step_started | step={event.step}")
-                        elif isinstance(event, ToolStartedEvent):
-                            started_tool_ids.add(event.tool_call_id)
-                            print(
-                                f"  [event v{event.schema_version}] tool_started | "
-                                f"step={event.step} | tool={event.tool_name}"
-                            )
-                        elif isinstance(event, ToolFinishedEvent):
-                            finished_tool_ids.add(event.tool_call_id)
-                            print(
-                                f"  [event v{event.schema_version}] tool_finished | "
-                                f"step={event.step} | tool={event.tool_name} | "
-                                f"status={event.status} | ms={event.duration_ms}"
-                            )
-                        elif isinstance(event, PostconditionCheckedEvent):
-                            print(
-                                f"  [event v{event.schema_version}] postcondition_checked | "
-                                f"rule={event.rule} | status={event.status}"
-                            )
-                        elif isinstance(event, FinishedEvent):
-                            print(
-                                f"  [event v{event.schema_version}] finished | "
-                                f"status={event.status} | verified={event.result.verified if event.result else False}"
-                            )
+                            if isinstance(event, RunStartedEvent):
+                                print(f"  [event v{event.schema_version}] run_started | run_id={event.run_id}")
+                            elif isinstance(event, StepStartedEvent):
+                                print(f"  [event v{event.schema_version}] step_started | step={event.step}")
+                            elif isinstance(event, ToolStartedEvent):
+                                started_tool_ids.add(event.tool_call_id)
+                                print(
+                                    f"  [event v{event.schema_version}] tool_started | "
+                                    f"step={event.step} | tool={event.tool_name}"
+                                )
+                            elif isinstance(event, ToolFinishedEvent):
+                                finished_tool_ids.add(event.tool_call_id)
+                                print(
+                                    f"  [event v{event.schema_version}] tool_finished | "
+                                    f"step={event.step} | tool={event.tool_name} | "
+                                    f"status={event.status} | ms={event.duration_ms}"
+                                )
+                            elif isinstance(event, PostconditionCheckedEvent):
+                                print(
+                                    f"  [event v{event.schema_version}] postcondition_checked | "
+                                    f"rule={event.rule} | status={event.status}"
+                                )
+                            elif isinstance(event, FinishedEvent):
+                                print(
+                                    f"  [event v{event.schema_version}] finished | "
+                                    f"status={event.status} | verified={event.result.verified if event.result else False}"
+                                )
 
-                    portal_result = events.result
+                        portal_result = events.result
 
-                batch_results = await asyncio.gather(*batch_tasks)
+                    batch_results = await asyncio.gather(*batch_tasks)
+                finally:
+                    # Cancel and drain background tasks before closing AsyncOpenAI if streaming fails early.
+                    for task in batch_tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*batch_tasks, return_exceptions=True)
 
             assert trace_writer.flush()
 

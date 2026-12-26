@@ -6,7 +6,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Literal, Protocol
+from typing import Any, Final, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -34,6 +34,7 @@ _EXACT_WEIGHT = 1.0
 _STEM_WEIGHT = 0.25
 
 _PRESELECT_CACHE_MAX_SIZE = 256
+_DEFAULT_SEARCH_LIMIT: Final[int] = 5
 _EMPTY_TF: Mapping[str, int] = MappingProxyType({})
 
 
@@ -317,9 +318,7 @@ class InMemoryBM25SearchBackend:
 
         scored: list[tuple[float, int, str]] = []
         for doc in self._docs:
-            score = (
-                    _PRIMARY_WEIGHT
-                    * self._field_bm25(
+            primary_score = self._field_bm25(
                 query_exact,
                 query_stems,
                 doc.primary_tf,
@@ -327,8 +326,7 @@ class InMemoryBM25SearchBackend:
                 doc.primary_len,
                 self._avg_primary_len,
             )
-                    + _TAGS_WEIGHT
-                    * self._field_bm25(
+            tags_score = self._field_bm25(
                 query_exact,
                 query_stems,
                 doc.tags_tf,
@@ -336,8 +334,7 @@ class InMemoryBM25SearchBackend:
                 doc.tags_len,
                 self._avg_tags_len,
             )
-                    + _DESCRIPTION_WEIGHT
-                    * self._field_bm25(
+            desc_score = self._field_bm25(
                 query_exact,
                 query_stems,
                 doc.desc_tf,
@@ -345,6 +342,10 @@ class InMemoryBM25SearchBackend:
                 doc.desc_len,
                 self._avg_desc_len,
             )
+            score = (
+                    _PRIMARY_WEIGHT * primary_score
+                    + _TAGS_WEIGHT * tags_score
+                    + _DESCRIPTION_WEIGHT * desc_score
             )
             if score > 0.0:
                 scored.append((score, doc.catalog_index, doc.name))
@@ -397,7 +398,7 @@ def create_tool_search_toolset(
         *,
         backend: ToolSearchBackend | None = None,
         search_tool_name: str = 'search_tools',
-        max_results: int = 5,
+        max_results: int = _DEFAULT_SEARCH_LIMIT,
         timeout_seconds: float | None = None,
         preselect_top_k: int = 3,
         resolve_timeout_seconds: float = 1.0,
@@ -464,7 +465,7 @@ def create_tool_search_toolset(
             raise TypeError(f"backend.search must be an async callable; got {type(search_fn).__name__}.")
         resolved_backend = backend
 
-    default_limit = min(5, max_results)
+    default_limit = min(_DEFAULT_SEARCH_LIMIT, max_results)
 
     class _SearchToolsArgs(BaseModel):
         model_config = ConfigDict(extra='forbid')

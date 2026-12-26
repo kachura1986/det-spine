@@ -241,7 +241,7 @@ async def finalize_after_max_steps(
         )
 
     outcome = await execute_with_retry(
-        lambda effective_settings, _timeout: base_model.request(
+        lambda effective_settings: base_model.request(
             finalize_messages,
             effective_settings,
             request_params,
@@ -274,6 +274,16 @@ async def finalize_after_max_steps(
             strict_usage=llm.strict_usage,
         )
         budget.record_llm(usage.in_tokens, usage.out_tokens, usage.cost)
+    except Exception as acc_exc:  # noqa: BLE001
+        log_internal_exception('Failed to record finalization LLM usage.', acc_exc, step=budget.steps)
+        return fallback_only(
+            deps=deps,
+            captured=captured,
+            message='accounting_failed',
+            latency_ms=latency_ms,
+        )
+
+    try:
         _, cleaned_text, tool_calls, incomplete_reason = normalize_model_response(raw_response)
 
         if incomplete_reason is not None:
@@ -310,8 +320,8 @@ async def finalize_after_max_steps(
             cost=usage.cost,
             incomplete_reason=None,
         )
-    except Exception as acc_exc:  # noqa: BLE001
-        log_internal_exception('Failed to record finalization LLM usage.', acc_exc, step=budget.steps)
+    except Exception as norm_exc:  # noqa: BLE001
+        log_internal_exception('Failed to normalize finalization LLM response.', norm_exc, step=budget.steps)
         return fallback_only(
             deps=deps,
             captured=captured,

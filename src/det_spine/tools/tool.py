@@ -69,9 +69,10 @@ class ToolError:
     CONTRACT: validates field types and bounds in ``__post_init__`` (normalizing ``retry_after`` to ``float``),
     truncates ``message`` to 2,000 characters and ``hint`` to 200 characters, and automatically sets
     ``is_user_message=True`` for ``ToolErrorCode.DOMAIN_REFUSED``. Returning a ``ToolError`` directly from a tool
-    is handled by :meth:`ToolRegistry.invoke` via :func:`~det_spine.tools.errors.domain_refusal_result` (which
-    defines the logging matrix and forces ``is_user_message=True``); returning ``ToolErrorCode.UNKNOWN_TOOL``
-    from a tool is forbidden and converted to an internal ``EXECUTION_FAILED`` error.
+    is handled by :meth:`~det_spine.tools.registry.ToolRegistry.invoke` via
+    :func:`~det_spine.tools.errors.domain_refusal_result` (which defines the logging matrix and forces
+    ``is_user_message=True``); returning ``ToolErrorCode.UNKNOWN_TOOL`` from a tool is forbidden and converted
+    to an internal ``EXECUTION_FAILED`` error.
     """
 
     error_code: ToolErrorCode
@@ -130,9 +131,9 @@ class ToolDomainError(Exception):
 
     CONTRACT: validates fields at construction and forbids ``ToolErrorCode.UNKNOWN_TOOL`` (which is reserved for
     unregistered tool redaction). Converted to a user-sourced :class:`ToolError` via :meth:`to_tool_error` and
-    handled by :meth:`ToolRegistry.invoke` through :func:`~det_spine.tools.errors.domain_refusal_result` (see
-    its docstring for the logging matrix, and :func:`~det_spine.runtime.toolset.build_registry_toolset` for
-    retry/caching routing).
+    handled by :meth:`~det_spine.tools.registry.ToolRegistry.invoke` through
+    :func:`~det_spine.tools.errors.domain_refusal_result` (see its docstring for the logging matrix, and
+    :func:`~det_spine.runtime.toolset.build_registry_toolset` for retry/caching routing).
     """
 
     def __init__(
@@ -248,7 +249,6 @@ class ToolResult:
             # Adding another text suffix here would corrupt JSON payloads
             return self.content
 
-        # __post_init__ enforces that an ERROR result always carries a ToolError
         assert self.error is not None
         return self.error.to_model()
 
@@ -356,16 +356,16 @@ class Tool:
     (``str``; empty string allowed), ``args_model`` (``BaseModel`` subclass), ``truncate`` / ``concurrency_safe`` /
     ``takes_context`` (``bool``), ``strict`` (``bool | None``), optional positive ``max_output_chars`` /
     ``timeout_seconds``, and strict JSON Schema when ``strict=True`` (async-callability of ``fn`` is enforced lazily
-    by :class:`ToolRegistry` upon registration).
+    by :class:`~det_spine.tools.registry.ToolRegistry` upon registration).
 
     Practical integration risks:
 
     - If ``fn`` returns ``str`` (including manually serialized JSON), exceeding the output limit applies text truncation
       via ``truncate_text`` with a ``…[truncated N chars]…`` marker, which breaks JSON validity; for structured JSON
-      truncation (``truncate_for_model``) in :meth:`ToolRegistry.invoke`, ``fn`` should return a non-string structured
-      object (``dict``, ``list``, Pydantic model, dataclass, etc., after unpacking :class:`ToolOutput`). During
-      subsequent history re-trimming to ``per_tool_msg_limit``, both raw ``dict`` / ``list`` payloads and serialized
-      JSON object/array strings are truncated structurally via ``truncate_for_model``.
+      truncation (``truncate_for_model``) in :meth:`~det_spine.tools.registry.ToolRegistry.invoke`, ``fn`` should
+      return a non-string structured object (``dict``, ``list``, Pydantic model, dataclass, etc., after unpacking
+      :class:`ToolOutput`). During subsequent history re-trimming to ``per_tool_msg_limit``, both raw ``dict`` /
+      ``list`` payloads and serialized JSON object/array strings are truncated structurally via ``truncate_for_model``.
     - ``args_model`` should use ``ConfigDict(extra='forbid')``: with the default ``extra='ignore'``
       extra fields are silently dropped, while ``extra='allow'`` forwards them into ``fn(**args)`` and
       causes an unrecoverable ``EXECUTION_FAILED`` unless ``fn`` accepts ``**kwargs``.

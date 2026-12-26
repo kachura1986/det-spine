@@ -16,6 +16,7 @@ _WEEKDAYS_EN: Final[Mapping[int, str]] = MappingProxyType({
 })
 
 _EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
+_SECONDS_PER_DAY: Final[int] = 86_400
 
 
 def _format_utc_offset(now: datetime) -> str:
@@ -74,7 +75,7 @@ def get_datetime(timezone: str | None = None, *, _now: datetime | None = None) -
     # Integer arithmetic: ``datetime.timestamp()`` returns a float, which is
     # exact for dates near the epoch but can lose a second far from it
     delta = now - _EPOCH
-    unix_timestamp = delta.days * 86400 + delta.seconds
+    unix_timestamp = delta.days * _SECONDS_PER_DAY + delta.seconds
     payload = {
         "datetime": now.isoformat(),
         "timezone": str(now.tzinfo),

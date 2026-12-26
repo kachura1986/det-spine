@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
 from _testing import (
     EchoArgs,
@@ -22,6 +23,7 @@ from _testing import (
     user_msg,
 )
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
@@ -534,6 +536,28 @@ async def test_adversarial_eval_comparison_vs_raw_pydantic_ai_benchmark(tmp_path
     ))
 
     # 5. Quota HTTP 429 / ReadTimeout (no double-billing)
+    raw_quota_agent: Agent[None, str] = Agent(
+        make_rate_limit_storm_model(['429_quota', 'ok']),
+        output_type=str,
+    )
+    try:
+        await raw_quota_agent.run('go')
+        raw_quota_outcome = 'completed'
+    except ModelHTTPError as exc:
+        raw_quota_outcome = type(exc).__name__
+    assert raw_quota_outcome == 'ModelHTTPError'
+
+    raw_rt_agent: Agent[None, str] = Agent(
+        make_rate_limit_storm_model(['read_timeout', 'ok']),
+        output_type=str,
+    )
+    try:
+        await raw_rt_agent.run('go')
+        raw_rt_outcome = 'completed'
+    except httpx2.ReadTimeout as exc:
+        raw_rt_outcome = type(exc).__name__
+    assert raw_rt_outcome == 'ReadTimeout'
+
     quota_calls: list[int] = []
     svc_quota = build_agent_services(
         {'ag': rl_cfg},
@@ -559,7 +583,7 @@ async def test_adversarial_eval_comparison_vs_raw_pydantic_ai_benchmark(tmp_path
     assert res_rt.reason is TerminationReason.LLM_TIMEOUT and len(rt_calls) == 1
     rows.append((
         'Quota 429 / ReadTimeout',
-        'unhandled exception (SDK retries if enabled)',
+        f'unhandled ({raw_quota_outcome} / {raw_rt_outcome})',
         f'fail-fast 0 retries ({res_quota.reason.value} / {res_rt.reason.value})',
     ))
 

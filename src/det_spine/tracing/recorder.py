@@ -1,4 +1,5 @@
 import json
+import logging
 import secrets
 import time
 import warnings
@@ -8,6 +9,7 @@ from pathlib import Path
 from typing import Any, Final, Literal, Self
 
 from .._utils import (
+    UNKNOWN_TOOL_PLACEHOLDER,
     is_non_empty_str,
     stable_hash,
     validate_non_negative_finite_number,
@@ -20,7 +22,13 @@ from .._version import __version__
 from ..domain import Budget, BudgetLimits, Finalization, Reply, TerminationReason
 from ..tools import ToolErrorCode, ToolResult
 from .retention import MAX_FILE_BYTES as MAX_FILE_BYTES
-from .writer import TraceWriter
+from .writer import (
+    _DEFAULT_TRACE_FLUSH_TIMEOUT_SECONDS,
+    TraceWriter,
+    _format_system_marker,
+)
+
+logger = logging.getLogger(__name__)
 
 _INHERIT_MAX_FILE_BYTES: Final[Any] = object()
 
@@ -35,17 +43,17 @@ class Trace:
 
     CONTRACT:
         - PII-minimized, pseudonymized tracing (no raw PII) applies to JSONL trace files only; full exception
-          details (``exc_info``) go to standard ``logging``, whose PII redaction, ACLs, and retention are the
-          host application's responsibility.
+          details (``exc_info``) go to standard ``logging`` (see ADR 0002,
+          ``docs/adr/0002-zero-pii-trace-boundary.md``, for the JSONL vs. ``logging`` boundary).
         - Recording methods and :meth:`close` perform no synchronous filesystem I/O: records are serialized in memory
-          and written asynchronously via :class:`TraceWriter` over a bounded queue (entering ``with trace:`` emits an
-          initial ``t='start'`` record with worker-side ``fh.flush()`` so runs killed mid-flight still leave a trace
-          header, while unflushed tail records may be lost on ``SIGKILL``/OOM); the post-mortem helper :meth:`records`
-          is synchronous and blocking.
+          and delivered asynchronously via :class:`TraceWriter` (see its docstring for bounded-queue, overflow-marker,
+          and buffering mechanics); entering ``with trace:`` emits an initial ``t='start'`` record with worker-side
+          ``fh.flush()`` so runs killed mid-flight still leave a trace header, while the post-mortem helper
+          :meth:`records` is synchronous and blocking.
         - Per-file size is bounded by ``max_file_bytes`` (inherits ``writer.max_file_bytes`` when omitted,
           or ``MAX_FILE_BYTES`` when ``writer`` is ``None``); once exceeded, further records are dropped
           after a single ``truncated_at_bytes`` marker. Directory retention is managed by
-          :class:`TraceWriter` (or out-of-band via :func:`prune_old_runs` when disabled).
+          :class:`TraceWriter` (or out-of-band via :func:`~det_spine.tracing.retention.prune_old_runs` when disabled).
 
     Lifecycle: ``run_id`` is generated internally; close via :meth:`close` (idempotent) or as a context manager.
     An unclosed trace emits a diagnostic ``ResourceWarning`` via :mod:`weakref.finalize` (no cleanup guarantee).
@@ -74,7 +82,7 @@ class Trace:
         Args:
             writer: Background trace writer owning the target directory. ``None`` disables tracing.
             agent_name: Name of the agent producing this trace; written to ``agent`` on every
-                regular record (``None`` for ad-hoc traces created outside :class:`AgentService`).
+                regular record (``None`` for ad-hoc traces created outside :class:`~det_spine.service.AgentService`).
             max_file_bytes: Maximum accepted payload size in bytes for this trace file before
                 emitting ``truncated_at_bytes`` and dropping further records. Defaults to
                 ``writer.max_file_bytes`` when ``writer`` is provided, or ``MAX_FILE_BYTES`` otherwise.
@@ -164,8 +172,12 @@ class Trace:
         if self._writer is not None:
             try:
                 self._writer._close(self._run_id)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:
+                logger.debug(
+                    'Failed to schedule trace close on TraceWriter',
+                    exc_info=True,
+                    extra={'run_id': self._run_id},
+                )
 
     @property
     def closed(self) -> bool:
@@ -174,7 +186,13 @@ class Trace:
 
     @property
     def finished(self) -> bool:
-        """True once :meth:`finish` has recorded the terminal ``t='finish'`` event."""
+        """
+        True once :meth:`finish` has been called on an active trace.
+
+        CONTRACT: latched immediately after the ``_is_active`` check in :meth:`finish` — before
+        ``_max_file_bytes`` enforcement and ``TraceWriter`` queue enqueueing — so post-finish exit
+        handlers know termination was already initiated even if the record is capped or dropped.
+        """
         return self._finished
 
     @property
@@ -196,7 +214,7 @@ class Trace:
         """
         return self._agent_name
 
-    def records(self, *, flush_timeout: float = 5.0) -> list[dict[str, Any]]:
+    def records(self, *, flush_timeout: float = _DEFAULT_TRACE_FLUSH_TIMEOUT_SECONDS) -> list[dict[str, Any]]:
         """
         Flush pending background writes and read back all JSONL records in file order (post-mortem and test helper).
 
@@ -215,6 +233,8 @@ class Trace:
         Raises:
             ValueError: If ``flush_timeout`` is not a positive finite number.
             TimeoutError: If the active :class:`TraceWriter` fails to flush within ``flush_timeout``.
+            OSError: If reading the trace file fails with an I/O error other than ``FileNotFoundError``.
+            json.JSONDecodeError: If the trace file contains malformed or truncated JSONL lines.
         """
         validate_positive_finite_number(flush_timeout, label='flush_timeout')
 
@@ -265,7 +285,7 @@ class Trace:
         :func:`~det_spine._utils.stable_hash`) and ``message_chars``; correlate with structured application logs
         via ``run_id`` for full diagnostics.
         """
-        if exc_type is not None and self._is_active:
+        if exc_type is not None and self._is_active and not self._finished:
             try:
                 msg = str(exc)
                 self._write({
@@ -315,14 +335,15 @@ class Trace:
         # accounting for it in self._bytes_written below
         if self._bytes_written + line_bytes > self._max_file_bytes:
             self._capped = True
-            marker = {
-                'schema_version': TRACE_SCHEMA_VERSION,
-                'run_id': self._run_id,
-                'ts': ts,
-                't': 'truncated_at_bytes',
-                'limit_bytes': self._max_file_bytes,
-            }
-            self._writer._truncate(self._run_id, json.dumps(marker, ensure_ascii=False) + '\n')
+            self._writer._truncate(
+                self._run_id,
+                _format_system_marker(
+                    self._run_id,
+                    'truncated_at_bytes',
+                    ts=ts,
+                    limit_bytes=self._max_file_bytes,
+                ),
+            )
             return
 
         if self._writer._write(self._run_id, line, flush=flush):
@@ -525,7 +546,7 @@ class Trace:
         rec: dict[str, Any] = {
             't': 'tool',
             'step': n,
-            'tool': '<unknown>' if is_unknown_tool else tool_name,
+            'tool': UNKNOWN_TOOL_PLACEHOLDER if is_unknown_tool else tool_name,
             'args_hash': stable_hash(args),
             'args_keys': list(res.args_keys),
             'status': res.status.value,

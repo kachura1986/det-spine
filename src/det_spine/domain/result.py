@@ -9,10 +9,15 @@ class AgentResult(BaseModel):
     """
     Stable result of a completed agent run.
 
-    CONTRACT: cross-field invariants enforced at construction:
+    CONTRACT: cross-field invariants enforced at construction (see ADR 0003,
+    ``docs/adr/0003-verify-before-delivery.md``):
     - ``verified`` is ``True`` if and only if ``reason is TerminationReason.DONE``.
     - ``finalization is Finalization.LLM`` requires ``answer`` to be a non-empty, non-whitespace string
       (``Finalization.NONE`` and ``Finalization.FALLBACK`` do not constrain ``answer``).
+    - A non-empty ``answer`` with ``verified is False`` holds an unverified or rejected candidate: this occurs on
+      ``DONE_UNVERIFIED``, ``POSTCONDITION_FAILED``, ``POSTCONDITION_ERROR``, ``BUDGET_STEPS`` finalization/fallback,
+      or final-step ``BUDGET_*`` overruns (unless ``AgentPolicy.fail_closed_on_budget=True``, which forces
+      ``answer=None`` and ``Finalization.NONE`` on all ``BUDGET_*`` terminations).
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -34,11 +39,8 @@ class AgentResult(BaseModel):
     answer: str | None = Field(
         default=None,
         description=(
-            "Final answer; ``None`` when no answer was produced. A budget limit does not necessarily leave this "
-            "``None`` — it may still be populated via finalization/fallback on ``BUDGET_STEPS`` or when the last "
-            "completed answer itself breached a budget (unless ``AgentPolicy.fail_closed_on_budget=True``). "
-            "WARNING: with a postcondition configured, a non-empty answer is verified only when ``verified is True``; "
-            "for ``BUDGET_*``, ``POSTCONDITION_FAILED``, and ``POSTCONDITION_ERROR`` the answer is unverified or rejected."
+            "Final answer, or None when no answer was produced. A non-empty value is verified only when "
+            "verified is True; otherwise it may hold an unverified candidate or fallback."
         ),
     )
 

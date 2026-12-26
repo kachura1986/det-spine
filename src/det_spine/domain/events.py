@@ -6,7 +6,12 @@ from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol, cast, overload
 
 from .._context import get_current_run_id
-from .._utils import is_async_callable, is_non_empty_str, validate_positive_finite_number
+from .._utils import (
+    CONSUMER_TIMED_OUT_ATTR,
+    is_async_callable,
+    is_non_empty_str,
+    validate_positive_finite_number,
+)
 from .result import AgentResult
 
 logger = logging.getLogger(__name__)
@@ -243,8 +248,15 @@ class _GuardedEventSink:
 
     @property
     def consumer_timed_out(self) -> bool:
-        """Return True if the wrapped sink aborted due to a stalled stream consumer timeout."""
-        return bool(getattr(self._inner, 'consumer_timed_out', False))
+        """Return True if the wrapped internal stream sink aborted due to a stalled consumer timeout."""
+        # Inspect the private-prefixed marker so user EventSinks defining their own
+        # ``consumer_timed_out`` attribute never collide with internal stream timeout detection
+        return getattr(self._inner, CONSUMER_TIMED_OUT_ATTR, False) is True
+
+    @property
+    def _det_spine_consumer_timed_out(self) -> bool:
+        """Return True if the wrapped internal stream sink aborted due to a stalled consumer timeout (internal marker)."""
+        return self.consumer_timed_out
 
     async def on_event(self, event: AgentEvent) -> None:
         try:

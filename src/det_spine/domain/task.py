@@ -40,21 +40,21 @@ class Task(BaseModel):
     """
     A single agent task.
 
-    CONTRACT: ``initial_messages`` is the non-empty, immutable starting conversation snapshot — validated and
-    deep-snapshotted per :func:`validate_initial_messages` at construction and never mutated by the runtime.
-    Direct ``Task(...)`` construction (including ``Task.model_validate(...)``) invokes
-    ``validate_initial_messages(value)`` synchronously with ``max_attachment_bytes=None`` and without
-    ``asyncio.to_thread()`` offloading; do not pass large mutable binary attachments (``bytearray`` / ``memoryview``)
-    directly to ``Task(...)`` bypassing :meth:`Task.create_async`, :class:`~det_spine.service.AgentService` /
-    :func:`snapshot_initial_messages_async` (or :meth:`~det_spine.service.AgentService.stream` /
-    :func:`stage_initial_messages`), as a later runner-level ``max_attachment_bytes`` check runs only after direct
-    construction has already materialized the buffers synchronously. ``postcondition``, when set, must be a synchronous
-    or async callable or a :class:`~det_spine.domain.PostconditionSpec` returning ``(ok, note)``
-    (validated fail-fast at construction while preserving object identity). ``postcondition_name`` may only be set
-    alongside ``postcondition`` and must not conflict with ``PostconditionSpec.name``. ``metadata`` follows a
-    shallow-immutability contract: the top-level mapping is copied at construction and exposed to tools/resolvers via
-    ``MappingProxyType``; host applications must not mutate nested mutable objects during a run. ``metadata`` is
-    never serialized to JSONL ``Trace`` files.
+    CONTRACT:
+    - ``initial_messages`` is the non-empty, immutable starting conversation snapshot validated and deep-snapshotted
+      per :func:`validate_initial_messages` and never mutated by the runtime. Direct ``Task(...)`` /
+      ``Task.model_validate(...)`` runs ``validate_initial_messages(value)`` synchronously with
+      ``max_attachment_bytes=None`` and without ``asyncio.to_thread()`` offloading; for large mutable binary
+      attachments (``bytearray`` / ``memoryview``) use :meth:`Task.create_async`,
+      :class:`~det_spine.service.AgentService` / :func:`snapshot_initial_messages_async`, or
+      :meth:`~det_spine.service.AgentService.stream` / :func:`stage_initial_messages`, as a later runner-level
+      ``max_attachment_bytes`` check runs only after direct construction has already materialized buffers synchronously.
+    - ``postcondition`` and ``postcondition_name`` are validated fail-fast per :func:`validate_postcondition_input`
+      (preserving object identity); ``postcondition_name`` may only be set when ``postcondition`` is set.
+    - ``metadata`` (single source of truth for run metadata): follows a shallow-immutability contract — the top-level
+      mapping is copied at construction and exposed read-only to tools and resolvers via ``MappingProxyType``; host
+      applications must not mutate nested mutable objects during a run. ``metadata`` is never exposed to the LLM
+      tool schema or serialized to JSONL ``Trace`` files.
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -80,8 +80,9 @@ class Task(BaseModel):
     metadata: dict[str, Any] = Field(
         default_factory=dict,
         description=(
-            "Optional host-supplied run metadata passed read-only to context-aware tools and toolset resolvers; "
-            "never exposed to the LLM schema or serialized to JSONL traces."
+            "Optional host-supplied run metadata (shallow-copied at construction; exposed read-only via "
+            "MappingProxyType to context-aware tools and toolset resolvers; never exposed to the LLM schema or "
+            "serialized to JSONL traces)."
         ),
     )
 
@@ -105,28 +106,24 @@ class Task(BaseModel):
         CONTRACT:
         - Runs synchronous pre-flight validation of ``system_prompt``, ``budget_limits``, ``metadata`` (immediately
           shallow-copying ``dict(metadata)`` before awaiting so concurrent caller mutations cannot race with worker
-          offloading), and ``postcondition`` / ``postcondition_name`` BEFORE awaiting
-          :func:`snapshot_initial_messages_async`, so invalid arguments fail fast without scheduling
+          offloading), and ``postcondition`` / ``postcondition_name`` (per :func:`validate_postcondition_input`)
+          BEFORE awaiting :func:`snapshot_initial_messages_async`, so invalid arguments fail fast without scheduling
           ``asyncio.to_thread()``.
-        - Validates and deep-snapshots ``initial_messages`` via :func:`snapshot_initial_messages_async` (enforcing
-          ``max_attachment_bytes`` and offloading mutable buffer copies at ``>= to_thread_threshold_bytes``; see its
-          docstring for GIL, cancellation, and buffer-ownership invariants), then builds the frozen instance via
+        - Delegates message validation, ``max_attachment_bytes``, worker-thread offloading, GIL/cancellation, and
+          buffer-ownership semantics to :func:`snapshot_initial_messages_async`, then builds the frozen instance via
           :meth:`_from_validated` without a redundant snapshot pass.
 
         Args:
             system_prompt: System prompt used to build the context window.
             initial_messages: Non-empty starting conversation history.
-            postcondition: Optional final-answer verifier (sync/async callable or
-                :class:`~det_spine.domain.PostconditionSpec`).
-            postcondition_name: Optional rule identifier for trace diagnostics; must be ``None`` when
-                ``postcondition`` is ``None`` and must not conflict with ``PostconditionSpec.name``.
+            postcondition: Optional final-answer verifier validated per :func:`validate_postcondition_input`.
+            postcondition_name: Optional rule identifier; requires ``postcondition`` and must match
+                :func:`validate_postcondition_input`.
             budget_limits: Resource limits used to build the run budget.
-            metadata: Optional host-supplied run metadata mapping (shallow-copied immediately; never serialized
-                to JSONL traces).
-            max_attachment_bytes: Optional cumulative byte ceiling across binary attachments and decoded inline
-                ``data:`` URIs in ``initial_messages`` (``None`` disables the cap).
-            to_thread_threshold_bytes: Cumulative mutable ``bytearray`` / ``memoryview`` byte threshold at which
-                buffer freezing is offloaded to ``asyncio.to_thread()``. Defaults to
+            metadata: Optional host-supplied run metadata mapping (shallow-copied before awaiting; see
+                :attr:`Task.metadata`).
+            max_attachment_bytes: Forwarded to :func:`snapshot_initial_messages_async` (``None`` disables the cap).
+            to_thread_threshold_bytes: Forwarded to :func:`snapshot_initial_messages_async`. Defaults to
                 :data:`LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES`.
 
         Returns:
@@ -134,11 +131,11 @@ class Task(BaseModel):
 
         Raises:
             TypeError: If ``system_prompt`` is not a ``str``, ``budget_limits`` is not a :class:`BudgetLimits`
-                instance, ``metadata`` is provided and is not a ``Mapping``, or ``postcondition`` is provided
-                and is neither callable nor a :class:`~det_spine.domain.PostconditionSpec`.
-            ValueError: If ``postcondition_name`` is blank, provided without ``postcondition``, or conflicts with
-                ``PostconditionSpec.name``, or if ``max_attachment_bytes``, ``to_thread_threshold_bytes``, or
-                ``initial_messages`` fails validation per :func:`snapshot_initial_messages_async`.
+                instance, ``metadata`` is provided and is not a ``Mapping``, or ``postcondition`` fails
+                :func:`validate_postcondition_input`.
+            ValueError: If ``postcondition_name`` is blank, set without ``postcondition``, or fails
+                :func:`validate_postcondition_input`, or if ``max_attachment_bytes``, ``to_thread_threshold_bytes``,
+                or ``initial_messages`` fails :func:`snapshot_initial_messages_async`.
         """
         if not isinstance(system_prompt, str):
             raise TypeError(f'system_prompt must be a str; got {type(system_prompt).__name__}.')

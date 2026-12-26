@@ -271,6 +271,23 @@ def test_adapt_user_content_item_rejects_invalid_items() -> None:
         _adapt_user_content_item(object())
 
 
+@pytest.mark.parametrize(
+    'bad_content',
+    [123, b'raw-bytes', bytearray(b'raw-ba'), memoryview(b'raw-mv'), {'type': 'text', 'text': 'hi'}],
+    ids=['int', 'bytes', 'bytearray', 'memoryview', 'bare_dict'],
+)
+def test_adapt_initial_messages_rejects_invalid_user_content_when_validate_false(bad_content: Any) -> None:
+    """adapt_initial_messages(..., validate=False) fails fast with ValueError on unsupported user content types instead of coercing via str()."""
+    with pytest.raises(ValueError, match="User message 'content' must be a str, None, or sequence"):
+        adapt_initial_messages([{'role': 'user', 'content': bad_content}], validate=False)
+
+    with pytest.raises(ValueError, match="User message 'content' must be a str, None, or sequence"):
+        adapt_initial_messages(
+            [{'role': 'user', 'content': bad_content}, {'role': 'assistant', 'content': 'ok'}],
+            validate=False,
+        )
+
+
 def test_adapt_initial_messages_validate_flag_controls_revalidation(
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:

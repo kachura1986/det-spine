@@ -10,7 +10,7 @@ from pydantic_ai.settings import ModelSettings as PydanticModelSettings
 
 from ..domain import DEFAULT_RETRY_SETTINGS, MIN_EXPECTED_TOKENS, Budget, RetrySettings
 from ..providers import is_timeout_error
-from ._internal import _RunnerAbort
+from ._internal import _is_budget_time_expired, _RunnerAbort
 from .errors import classify_pydantic_llm_error
 from .models import build_effective_model_settings
 from .output import elapsed_ms, log_internal_exception
@@ -63,7 +63,7 @@ def has_retry_budget(budget: Budget, settings: RetrySettings = DEFAULT_RETRY_SET
 
 
 async def execute_with_retry[T](
-        operation: Callable[[PydanticModelSettings, float], Awaitable[T]],
+        operation: Callable[[PydanticModelSettings], Awaitable[T]],
         *,
         model: Model,
         base_settings: PydanticModelSettings | None,
@@ -121,7 +121,7 @@ async def execute_with_retry[T](
         try:
             async with asyncio.timeout(remaining) as budget_cm:
                 async with asyncio.timeout(request_timeout_seconds):
-                    value = await operation(effective_settings, timeout)
+                    value = await operation(effective_settings)
             return RetrySuccess(value=value, latency_ms=elapsed_ms(t0))
         except _RunnerAbort:
             raise
@@ -133,7 +133,7 @@ async def execute_with_retry[T](
                 step=budget.steps,
             )
 
-            if (budget_cm is not None and budget_cm.expired()) or budget.remaining_seconds() <= 0:
+            if _is_budget_time_expired(budget_cm, budget):
                 return RetryFailure(kind='budget_time', exc=exc, latency_ms=latency_ms)
 
             if classify_pydantic_llm_error(exc, provider=provider):
@@ -159,4 +159,5 @@ async def execute_with_retry[T](
             if backoff > 0:
                 await asyncio.sleep(backoff)
 
+    # Defensive type-narrowing guard for mypy (loop always returns or raises)
     raise AssertionError('unreachable: retry loop exhausted without outcome')

@@ -1,18 +1,20 @@
+import logging
 import os
 import time
 from collections.abc import Container
 from pathlib import Path
+from typing import Final
 
 from .._utils import validate_non_negative_finite_number, validate_non_negative_int
 
+logger = logging.getLogger(__name__)
+
 # Per-run disk bound: once exceeded, further records are dropped after one `truncated_at_bytes` marker
 MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
-
-# Count cap: maximum number of trace files to keep in runs_dir
 MAX_TRACE_FILES = 500
-
-# Time retention bound: trace files older than this are removed by retention pruning
 TRACE_TTL_DAYS = 7
+
+_SECONDS_PER_DAY: Final[int] = 86_400
 
 
 def validate_retention_limits(*, max_files: int | None, ttl_days: float | None) -> None:
@@ -52,6 +54,18 @@ class RetentionIndex:
         self._ttl_days = ttl_days
         self._known_files: dict[str, tuple[Path, float]] = {}
         self._seeded = False
+        self._error_warned = False
+
+    def _warn_retention_error_once(self) -> None:
+        """Log a single WARNING with traceback on the first retention OSError while staying fail-open."""
+        if self._error_warned:
+            return
+        self._error_warned = True
+        logger.warning(
+            'Trace retention operation failed; continuing without pruning',
+            exc_info=True,
+            extra={'error_code': 'trace_retention_failed'},
+        )
 
     @property
     def enabled(self) -> bool:
@@ -75,12 +89,16 @@ class RetentionIndex:
                         if not entry.is_file():
                             continue
                         mtime = entry.stat().st_mtime
-                    except OSError:
+                    except FileNotFoundError:
                         continue
-                    entries.append((entry.name[:-6], Path(entry.path), mtime))
+                    except OSError:
+                        self._warn_retention_error_once()
+                        continue
+                    entries.append((entry.name.removesuffix('.jsonl'), Path(entry.path), mtime))
         except FileNotFoundError:
             return True
         except OSError:
+            self._warn_retention_error_once()
             return False
 
         merged: dict[str, tuple[Path, float]] = {
@@ -97,7 +115,7 @@ class RetentionIndex:
         if not self.enabled:
             return
 
-        cutoff = (time.time() - self._ttl_days * 86400) if self._ttl_days is not None else None
+        cutoff = (time.time() - self._ttl_days * _SECONDS_PER_DAY) if self._ttl_days is not None else None
         remaining = len(self._known_files)
         to_remove: list[tuple[str, Path]] = []
 
@@ -118,7 +136,7 @@ class RetentionIndex:
             except FileNotFoundError:
                 self._known_files.pop(stem, None)
             except OSError:
-                pass
+                self._warn_retention_error_once()
             else:
                 self._known_files.pop(stem, None)
 
@@ -155,8 +173,8 @@ def prune_old_runs(runs_dir: Path | None, *, max_files: int | None = None, ttl_d
     CONTRACT: standalone maintenance utility for offline cleanup and multi-process deployments; best-effort (swallows
     ``OSError`` on directory scan, concurrent file removal, or Windows ``PermissionError`` on open files); TTL uses
     ``st_mtime`` rather than ``run_id`` and is unsynchronized across processes. On POSIX, ``unlink()`` can remove
-    directory entries for files still open in :class:`TraceWriter`, so keep ``max_files`` well above peak concurrency
-    when running out-of-band.
+    directory entries for files still open in :class:`~det_spine.tracing.writer.TraceWriter`, so keep ``max_files``
+    well above peak concurrency when running out-of-band.
 
     Args:
         runs_dir: Directory containing ``*.jsonl`` trace files. ``None`` is a no-op.
@@ -188,7 +206,7 @@ def prune_old_runs(runs_dir: Path | None, *, max_files: int | None = None, ttl_d
 
     entries.sort(key=lambda item: item[1], reverse=True)
 
-    cutoff = time.time() - effective_ttl_days * 86400
+    cutoff = time.time() - effective_ttl_days * _SECONDS_PER_DAY
 
     for i, (stale, mtime) in enumerate(entries):
         if i >= effective_max_files or mtime < cutoff:

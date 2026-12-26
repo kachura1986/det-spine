@@ -47,7 +47,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings as PydanticModelSettings
@@ -71,6 +71,7 @@ from det_spine import (
     Tool,
     ToolContext,
     ToolDomainError,
+    ToolErrorCode,
     ToolSettings,
     TraceWriter,
     build_agent_services,
@@ -81,6 +82,7 @@ from det_spine import (
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
 TASK_QUEUE = "det-spine-catalog-queue"
+MIN_MUTATION_HEADROOM_SECONDS = 0.25
 
 
 @dataclass
@@ -169,10 +171,7 @@ class TimeoutOnceAfterToolCommitModel(WrapperModel):
         if not self._tripped and has_tool_return and any(self._marker in str(msg) for msg in messages):
             self._tripped = True
             raise TimeoutError(f"Simulated LLM_TIMEOUT after tool commit for {self._marker}")
-        response = await self.wrapped.request(messages, model_settings, model_request_parameters)
-        # Ensure tool calls pass through normally on step 1.
-        _ = any(isinstance(part, ToolCallPart) for part in response.parts)
-        return response
+        return await self.wrapped.request(messages, model_settings, model_request_parameters)
 
 
 class ApplyUpdateArgs(BaseModel):
@@ -199,6 +198,15 @@ def build_catalog_update_tool(store: IdempotentCatalogStore) -> Tool:
                 "Missing tenant_id or workflow_id in ToolContext.metadata.",
                 hint="Report this worker orchestration error.",
                 retryable=False,
+            )
+
+        # Avoid firing an external mutation when the run wall-clock budget is nearly exhausted.
+        if ctx.remaining_seconds < MIN_MUTATION_HEADROOM_SECONDS:
+            raise ToolDomainError(
+                "Remaining run budget is too low to initiate an external catalog update safely.",
+                hint="Stop retrying and inform the caller to retry in a fresh activity attempt.",
+                error_code=ToolErrorCode.TEMPORARY_FAILURE,
+                retryable=True,
             )
 
         idempotency_key = f"{workflow_id}:{sku_id}"

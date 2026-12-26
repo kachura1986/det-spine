@@ -569,7 +569,7 @@ async def test_model_settings_provider_overrides_global_provider_per_agent(
 async def test_yaml_retry_max_retries_zero_disables_429_retry_in_step_and_finalizer(
         tmp_path: Path,
 ) -> None:
-    """retry: {max_retries: 0} in 05_agents.yaml disables HTTP 429 retries both on regular steps and in finalization."""
+    """retry: {max_retries: 0} in agents.yaml disables HTTP 429 retries both on regular steps and in finalization."""
     yaml_path = write_agents_yaml(
         tmp_path,
         agents={
@@ -637,7 +637,7 @@ def test_build_agent_services_warns_once_on_unrecognized_provider(
         trace_writer: TraceWriter,
 ) -> None:
     """Unrecognized explicit providers log a single WARNING per distinct provider; 'openai' and None stay silent."""
-    source_path = Path('/cfg/05_agents.yaml')
+    source_path = Path('/cfg/agents.yaml')
 
     with caplog.at_level(logging.WARNING, logger='det_spine.builder'):
         build_agent_services(

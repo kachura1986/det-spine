@@ -18,7 +18,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
-from ..._utils import stable_hash
+from ..._utils import STABLE_HASH_CHARS, stable_hash
 from ...domain import ToolCall, parse_user_content_mapping, validate_initial_messages
 from .._internal import _DISCARDED_RESPONSE_FLAG
 
@@ -97,7 +97,10 @@ def _adapt_user_content(raw_content: Any) -> str | Sequence[UserContent]:
     if isinstance(raw_content, Sequence) and not isinstance(raw_content, (bytes, bytearray, memoryview)):
         return [_adapt_user_content_item(item) for item in raw_content]
 
-    return str(raw_content)
+    raise ValueError(
+        f"User message 'content' must be a str, None, or sequence of multimodal items; "
+        f"got {type(raw_content).__name__}."
+    )
 
 
 def adapt_initial_messages(
@@ -111,12 +114,13 @@ def adapt_initial_messages(
     CONTRACT: when ``validate=True`` (default), validates message structure fail-fast via
     :func:`~det_spine.domain.validate_initial_messages` with ``snapshot=False`` (non-empty history,
     ``'user'`` / ``'assistant'`` roles, valid multimodal user content) without deep-snapshotting, because this
-    function allocates new PydanticAI message objects and never mutates input containers. Callers that have
-    already validated ``initial_messages`` may pass ``validate=False`` to avoid a redundant O(n) pass.
-    Multimodal list payloads in user messages are converted into valid PydanticAI ``UserContent`` items. When
-    the final message has ``role == 'user'``, it is detached as ``user_prompt`` so ``Agent.run`` appends it
-    once without duplicating the trailing turn; when the history ends with ``'assistant'``, ``user_prompt`` is
-    ``None`` and the entire sequence is passed via ``message_history``.
+    function allocates new PydanticAI message objects and never mutates input containers. Passing ``validate=False``
+    is an internal optimization whose precondition is an already-validated non-empty history; violating that
+    precondition can still raise ``IndexError`` on an empty sequence or ``ValueError`` while adapting malformed user
+    ``content``. Multimodal list payloads in user messages are converted into valid PydanticAI ``UserContent`` items.
+    When the final message has ``role == 'user'``, it is detached as ``user_prompt`` so ``Agent.run`` appends it once
+    without duplicating the trailing turn; when the history ends with ``'assistant'``, ``user_prompt`` is ``None``
+    and the entire sequence is passed via ``message_history``.
 
     Args:
         initial_messages: Starting conversation history from ``Task.initial_messages``.
@@ -128,7 +132,9 @@ def adapt_initial_messages(
 
     Raises:
         ValueError: If ``validate=True`` and ``initial_messages`` fails structural validation per
-            ``validate_initial_messages``.
+            ``validate_initial_messages``, or (even when ``validate=False``) if user ``content`` contains an
+            invalid/unsupported value or multimodal item.
+        IndexError: If ``validate=False`` is called with an empty ``initial_messages`` sequence.
     """
     if validate:
         validate_initial_messages(initial_messages, snapshot=False)
@@ -215,10 +221,10 @@ def _normalize_user_content(
                     if cached is not None and cached[0] is raw_bytes:
                         data_hash = cached[1]
                     else:
-                        data_hash = hashlib.sha256(raw_bytes).hexdigest()[:12]
+                        data_hash = hashlib.sha256(raw_bytes).hexdigest()[:STABLE_HASH_CHARS]
                         binary_hash_cache[buf_id] = (raw_bytes, data_hash)
                 else:
-                    data_hash = hashlib.sha256(raw_bytes).hexdigest()[:12]
+                    data_hash = hashlib.sha256(raw_bytes).hexdigest()[:STABLE_HASH_CHARS]
                 normalized.append({
                     'type': 'BinaryContent',
                     'media_type': item.media_type,

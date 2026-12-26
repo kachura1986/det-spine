@@ -189,7 +189,7 @@ async def test_execute_with_retry_max_retries_zero_disables_retry(transient_exc:
     attempts = 0
     on_retry_calls: list[Exception] = []
 
-    async def _op(_settings: Any, _timeout: float) -> str:
+    async def _op(_settings: Any) -> str:
         nonlocal attempts
         attempts += 1
         raise transient_exc
@@ -221,7 +221,7 @@ async def test_execute_with_retry_max_retries_two_recovers_on_third_and_stops_af
     attempts_ok = 0
     retries_ok = 0
 
-    async def _op_recover(_settings: Any, _timeout: float) -> str:
+    async def _op_recover(_settings: Any) -> str:
         nonlocal attempts_ok
         attempts_ok += 1
         if attempts_ok <= 2:
@@ -253,7 +253,7 @@ async def test_execute_with_retry_max_retries_two_recovers_on_third_and_stops_af
     attempts_fail = 0
     retries_fail = 0
 
-    async def _op_always_429(_settings: Any, _timeout: float) -> str:
+    async def _op_always_429(_settings: Any) -> str:
         nonlocal attempts_fail
         attempts_fail += 1
         raise ModelHTTPError(status_code=429, model_name='dummy', body='rate limited')
@@ -293,7 +293,7 @@ async def test_execute_with_retry_budget_exhausted_before_attempt_and_during_bac
         nonlocal before_calls
         before_calls += 1
 
-    async def _never_called(_settings: Any, _timeout: float) -> str:
+    async def _never_called(_settings: Any) -> str:
         raise AssertionError('operation must not be called')
 
     outcome_zero = await execute_with_retry(
@@ -325,7 +325,7 @@ async def test_execute_with_retry_budget_exhausted_before_attempt_and_during_bac
     attempts = 0
     before_calls = 0
 
-    async def _fail_once(_settings: Any, _timeout: float) -> str:
+    async def _fail_once(_settings: Any) -> str:
         nonlocal attempts
         attempts += 1
         raise ModelHTTPError(status_code=429, model_name='dummy', body='rate limited')
@@ -353,7 +353,7 @@ async def test_execute_with_retry_returns_budget_time_when_budget_expires_during
     remaining_state = {'seconds': 5.0}
     monkeypatch.setattr(Budget, 'remaining_seconds', lambda self: remaining_state['seconds'])
 
-    async def _expire_and_raise(_settings: Any, _timeout: float) -> str:
+    async def _expire_and_raise(_settings: Any) -> str:
         remaining_state['seconds'] = 0.0
         raise TimeoutError('deadline reached')
 
@@ -378,7 +378,7 @@ async def test_execute_with_retry_uses_budget_cm_expired_when_clock_has_not_tick
 ) -> None:
     """Expiring the remaining-budget timeout returns budget_time even if remaining_seconds() still reports > 0, while per-request timeout returns llm_timeout."""
 
-    async def _slow_op(_settings: Any, _timeout: float) -> str:
+    async def _slow_op(_settings: Any) -> str:
         await asyncio.sleep(1.0)
         return 'unreachable'
 
@@ -433,7 +433,7 @@ async def test_execute_with_retry_returns_llm_timeout_without_retry_when_budget_
     attempts = 0
     on_retry_calls: list[Exception] = []
 
-    async def _op(_settings: Any, _timeout: float) -> str:
+    async def _op(_settings: Any) -> str:
         nonlocal attempts
         attempts += 1
         raise timeout_exc
@@ -462,7 +462,7 @@ async def test_execute_with_retry_can_retry_extra_false_blocks_retry() -> None:
     attempts = 0
     on_retry_called = False
 
-    async def _op(_settings: Any, _timeout: float) -> str:
+    async def _op(_settings: Any) -> str:
         nonlocal attempts
         attempts += 1
         raise ModelHTTPError(status_code=429, model_name='dummy', body='rate limited')
@@ -494,7 +494,7 @@ async def test_execute_with_retry_propagates_runner_abort_without_retrying() -> 
     """_RunnerAbort subclasses propagate immediately without being swallowed or retried."""
     attempts = 0
 
-    async def _abort_op(_settings: Any, _timeout: float) -> str:
+    async def _abort_op(_settings: Any) -> str:
         nonlocal attempts
         attempts += 1
         raise _TerminationAbort(TerminationReason.BUDGET_COST)
@@ -636,7 +636,7 @@ def test_property_execute_with_retry_attempt_bounds_and_error_classification(
             if delay > 0 and expire_on_backoff:
                 clock['elapsed'] = max_seconds + 1.0
 
-        async def _op(_settings: Any, _timeout: float) -> str:
+        async def _op(_settings: Any) -> str:
             step_kind = outcomes[attempts - 1]
             if step_kind == 'ok':
                 return 'ok'

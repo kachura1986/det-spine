@@ -3,7 +3,6 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections import Counter
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -16,6 +15,7 @@ from _testing import (
     SyncReturningCoroEventSink,
     assert_free_slots,
     assert_no_resource_warnings,
+    assert_tool_events_paired,
     echo_tool,
     make_agent_config,
     read_jsonl,
@@ -60,25 +60,6 @@ from det_spine import (
 )
 
 _FAST_RETRY = RetrySettings(backoff_seconds=0.01, min_timeout_seconds=0.01)
-
-
-def _assert_tool_pairing(events: list[AgentEvent]) -> None:
-    """Assert that every ToolStartedEvent has a matching ToolFinishedEvent by tool_call_id in causal order."""
-    started_ids: list[str] = []
-    finished_ids: list[str] = []
-    open_counts: Counter[str] = Counter()
-
-    for ev in events:
-        if isinstance(ev, ToolStartedEvent):
-            started_ids.append(ev.tool_call_id)
-            open_counts[ev.tool_call_id] += 1
-        elif isinstance(ev, ToolFinishedEvent):
-            assert open_counts[ev.tool_call_id] > 0, f'Unmatched ToolFinishedEvent: {ev}'
-            open_counts[ev.tool_call_id] -= 1
-            finished_ids.append(ev.tool_call_id)
-
-    assert Counter(started_ids) == Counter(finished_ids)
-    assert all(cnt == 0 for cnt in open_counts.values())
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +349,7 @@ async def test_streaming_tool_pairing_across_parallel_failed_actions_and_unmanag
 
     assert res.reason is TerminationReason.DONE_UNVERIFIED
     assert res.answer == 'all paired'
-    _assert_tool_pairing(sink.events)
+    assert_tool_events_paired(sink.events)
 
     finished_by_id = {
         ev.tool_call_id: ev for ev in sink.events if isinstance(ev, ToolFinishedEvent)
@@ -431,7 +412,7 @@ async def test_streaming_tool_pairing_on_mid_tool_budget_time() -> None:
     res = await services['agent'].run([user_msg('go')], event_sink=sink)
 
     assert res.reason is TerminationReason.BUDGET_TIME
-    _assert_tool_pairing(sink.events)
+    assert_tool_events_paired(sink.events)
     tool_finished = [ev for ev in sink.events if isinstance(ev, ToolFinishedEvent)]
     assert len(tool_finished) == 1
     assert tool_finished[0].tool_call_id == 'slow_1'
@@ -497,7 +478,7 @@ async def test_streaming_tool_pairing_on_parallel_batch_repeated_action_abort() 
     assert res.answer is None
     assert both_sleeping.is_set() is True
     assert cancelled_siblings == {'sleep_1', 'sleep_2'}
-    _assert_tool_pairing(sink.events)
+    assert_tool_events_paired(sink.events)
 
     finished_by_id = {
         ev.tool_call_id: ev for ev in sink.events if isinstance(ev, ToolFinishedEvent)

@@ -2,11 +2,32 @@ import functools
 import hashlib
 import inspect
 import json
+import logging
 import math
 import re
-from typing import Any, TypeGuard
+from typing import Any, Final, TypeGuard
+
+logger = logging.getLogger(__name__)
 
 RE_REASONING_TAGS = re.compile(r'<(reasoning|think)>.*?(?:</\1>|$)', flags=re.DOTALL)
+STABLE_HASH_CHARS: Final[int] = 12
+UNKNOWN_TOOL_PLACEHOLDER: Final[str] = '<unknown>'
+CONSUMER_TIMED_OUT_ATTR: Final[str] = '_det_spine_consumer_timed_out'
+
+
+def extract_http_status_code(exc: BaseException, *, include_status_attr: bool = False) -> int | None:
+    """Extract an integer HTTP status code from ``exc`` or ``exc.response``, or ``None`` if absent."""
+    status = getattr(exc, 'status_code', None)
+    if status is None and include_status_attr:
+        status = getattr(exc, 'status', None)
+    if status is None:
+        response = getattr(exc, 'response', None)
+        status = getattr(response, 'status_code', None)
+
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status
+
+    return None
 
 
 def get_header_ci(headers: Any, name: str) -> Any:
@@ -29,20 +50,27 @@ def get_header_ci(headers: Any, name: str) -> Any:
                 val = getter(candidate)
                 if val is not None:
                     return val
+    except Exception:
+        logger.debug('Header .get() lookup failed for %r; falling back to .items()', name, exc_info=True)
 
+    try:
         items_fn = getattr(headers, 'items', None)
         if callable(items_fn):
             for key, item in items_fn():
                 if isinstance(key, str) and key.lower() == target:
                     return item
-    except Exception:  # noqa: BLE001
+    except Exception:
+        logger.debug('Header .items() lookup failed for %r', name, exc_info=True)
         return None
 
     return None
 
 
 def is_async_callable(fn: Any) -> bool:
-    """Return True only for async def callables (rejects sync functions returning awaitables)."""
+    """
+    Return True for ``async def`` functions/methods, callable instances with ``async def __call__``,
+    and ``functools.partial`` chains wrapping them; rejects classes (``type``) and sync functions returning awaitables.
+    """
     # Sync prologues would run before asyncio.wait_for, breaking timeout/budget guarantees
     while isinstance(fn, functools.partial):
         fn = fn.func
@@ -123,12 +151,12 @@ def stable_hash(obj: Any) -> str:
     """
     Return a 12-char unsalted SHA-256 hex digest for PII scrubbing and call fingerprinting.
 
-    CONTRACT: deterministic, unsalted SHA-256 truncated to 12 hex chars — anti-PII measure for free-text user data,
-    NOT a cryptographic commitment (low-entropy values like ``top_k``/``min_price`` are recoverable by enumeration for
-    post-mortem diffing; high-entropy secrets are not reversible). Non-JSON-serializable values are converted via
-    ``default=str``; falls back to ``repr`` only when ``json.dumps(..., sort_keys=True)`` raises ``TypeError``
-    (incomparable dict keys in malformed calls; deterministic within a process, though not across processes for objects
-    with address-based ``repr``). Circular references are not caught and raise ``ValueError``.
+    CONTRACT: deterministic, unsalted SHA-256 truncated to 12 hex chars — anti-PII pseudonymization for free-text
+    user data, NOT a cryptographic commitment (see ADR 0002, ``docs/adr/0002-zero-pii-trace-boundary.md``).
+    Serializes with ``json.dumps(..., sort_keys=True, ensure_ascii=False, default=str)``; falls back to ``repr``
+    only when ``sort_keys=True`` raises ``TypeError`` (incomparable dict keys in malformed calls; deterministic
+    within a process, though not across processes for objects with address-based ``repr``). Circular references are
+    not caught and raise ``ValueError``.
     """
     try:
         blob = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
@@ -136,7 +164,7 @@ def stable_hash(obj: Any) -> str:
         # Fallback to repr is deterministic within a single process
         blob = repr(obj)
 
-    return hashlib.sha256(blob.encode()).hexdigest()[:12]
+    return hashlib.sha256(blob.encode()).hexdigest()[:STABLE_HASH_CHARS]
 
 
 def strip_reasoning_tags(text: str) -> str:

@@ -6,6 +6,7 @@ import logging
 import threading
 import warnings
 from typing import Any, Literal
+from unittest.mock import MagicMock
 
 import pytest
 from _testing import (
@@ -24,7 +25,7 @@ from _testing import (
     read_jsonl,
     user_msg,
 )
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
@@ -807,7 +808,7 @@ async def test_stream_consumer_timeout_vs_external_aclose_in_jsonl_trace(
     assert not any(getattr(r, "error_code", None) == "stream_consumer_timeout" for r in caplog.records)
 
     # (C) Single-step PydanticAgentRunner that already wrote t='finish' and times out delivering FinishedEvent
-    #     must NOT append stream_consumer_timeout after t='finish'.
+    #     must NOT append stream_consumer_timeout or unexpected_error after t='finish'.
     single_step_runner = build_pydantic_runner(
         model=make_text_model("done-fast"),
         tools=[],
@@ -832,7 +833,7 @@ async def test_stream_consumer_timeout_vs_external_aclose_in_jsonl_trace(
     post_finish_run_id = q_post_finish.get_nowait().run_id
     assert trace_writer.flush()
     post_finish_records = read_jsonl(trace_writer.runs_dir / f"{post_finish_run_id}.jsonl")
-    assert any(r["t"] == "finish" for r in post_finish_records)
+    assert post_finish_records[-1]["t"] == "finish"
     assert not any(r.get("kind") == "stream_consumer_timeout" for r in post_finish_records)
 
     # (D) Plain AgentRunner (FakeRunner) with max_queue_size=1 timing out on FinishedEvent before t='finish'
@@ -858,6 +859,177 @@ async def test_stream_consumer_timeout_vs_external_aclose_in_jsonl_trace(
     ]
     assert plain_records[1]["step"] == 0
     assert plain_records[1]["message"] == "TimeoutError"
+
+
+async def test_stream_consumer_timeout_on_failed_finished_event_records_trace_for_pydantic_and_plain_runners(
+        service_kwargs,
+        trace_writer,
+):
+    """Timing out while delivering FinishedEvent(status='failed') on a full queue records stream_consumer_timeout for both PydanticAgentRunner and FakeRunner."""
+    # (A) PydanticAgentRunner via AgentService.stream(): StepStartedEvent fills max_queue_size=1,
+    #     then unhandled RuntimeError before trace.finish() triggers FinishedEvent(status='failed') timeout.
+    limits = make_budget_limits(max_steps=2, max_seconds=10.0, max_tokens=2000, max_cost=0.0)
+    pydantic_runner = build_pydantic_runner(
+        model=make_text_model("before-crash"),
+        tools=[],
+        registry=ToolRegistry([]),
+        policy=AgentPolicy(empty_limit=1, repeat_limit=1),
+        max_steps=limits.max_steps,
+    )
+
+    def _crash_finish(**_kwargs: Any) -> AgentResult:
+        raise RuntimeError("unhandled-pydantic-crash")
+
+    setattr(pydantic_runner, "_finish", _crash_finish)
+
+    pydantic_sem = asyncio.Semaphore(1)
+    pydantic_service = AgentService(
+        runner=pydantic_runner,
+        system_prompt="sys",
+        trace_writer=trace_writer,
+        budget_limits=limits,
+        semaphore=pydantic_sem,
+        agent_name="failing_pydantic_timeout_agent",
+    )
+
+    producer_done = asyncio.Event()
+    with assert_no_resource_warnings():
+        async with pydantic_service.stream(
+                [user_msg("crash-after-step")],
+                max_queue_size=1,
+                queue_put_timeout_seconds=0.05,
+        ) as stream:
+            first = await stream.__anext__()
+            assert isinstance(first, RunStartedEvent)
+            pydantic_run_id = first.run_id
+            assert stream._task is not None
+            stream._task.add_done_callback(lambda _t: producer_done.set())
+
+            await asyncio.wait_for(producer_done.wait(), timeout=2.0)
+            with pytest.raises(TimeoutError, match="consumer stopped reading"):
+                await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+            assert stream.result is None
+
+    assert trace_writer.flush()
+    assert not trace_writer._active_runs
+    await assert_free_slots(pydantic_sem, 1)
+
+    pydantic_records = read_jsonl(trace_writer.runs_dir / f"{pydantic_run_id}.jsonl")
+    assert not any(r["t"] == "finish" for r in pydantic_records)
+    assert [(r["t"], r.get("kind")) for r in pydantic_records[-2:]] == [
+        ("error", "stream_consumer_timeout"),
+        ("unexpected_error", "CancelledError"),
+    ]
+    assert pydantic_records[-2]["step"] == 1
+    assert pydantic_records[-2]["message"] == "TimeoutError"
+    assert pydantic_records[-2]["budget"]["steps"] == "1/2"
+    assert pydantic_records[-2]["budget"]["tokens"] == "15/2000"
+
+    # (B) Plain AgentRunner (FakeRunner) with full queue(1) holding RunStartedEvent:
+    #     unhandled RuntimeError triggers FinishedEvent(status='failed') timeout -> stream_consumer_timeout at step=0.
+    async def _crash_plain(*, task: Task, trace: Trace) -> AgentResult:
+        del task, trace
+        raise RuntimeError("unhandled-plain-crash")
+
+    plain_sem = asyncio.Semaphore(1)
+    plain_service = AgentService(
+        **{**service_kwargs, "runner": FakeRunner(_crash_plain)},
+        semaphore=plain_sem,
+        agent_name="failing_plain_timeout_agent",
+    )
+    q_plain: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
+    sink_plain = _QueueEventSink(q_plain, put_timeout_seconds=0.05)
+
+    with assert_no_resource_warnings():
+        with pytest.raises(asyncio.CancelledError):
+            await plain_service.run([user_msg("crash-plain")], event_sink=sink_plain)
+
+    assert sink_plain.consumer_timed_out is True
+    plain_run_id = q_plain.get_nowait().run_id
+    assert trace_writer.flush()
+    assert not trace_writer._active_runs
+    await assert_free_slots(plain_sem, 1)
+
+    plain_records = read_jsonl(trace_writer.runs_dir / f"{plain_run_id}.jsonl")
+    assert [(r["t"], r.get("kind")) for r in plain_records] == [
+        ("start", None),
+        ("error", "stream_consumer_timeout"),
+        ("unexpected_error", "CancelledError"),
+    ]
+    assert plain_records[1]["step"] == 0
+    assert plain_records[1]["message"] == "TimeoutError"
+
+
+@pytest.mark.parametrize("runner_kind", ["pydantic", "plain"])
+@pytest.mark.parametrize("sink_kind", ["public_consumer_timed_out", "truthy_mock_marker"])
+async def test_external_cancel_with_user_sink_consumer_timed_out_attr_does_not_trace_stream_timeout(
+        service_kwargs,
+        trace_writer,
+        runner_kind: Literal["pydantic", "plain"],
+        sink_kind: Literal["public_consumer_timed_out", "truthy_mock_marker"],
+):
+    """External task cancellation with a user EventSink exposing consumer_timed_out=True or truthy mock attributes must not record stream_consumer_timeout."""
+    started = asyncio.Event()
+
+    if runner_kind == "pydantic":
+        async def _blocking_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            del messages, info
+            started.set()
+            await asyncio.Event().wait()
+            return ModelResponse(parts=[TextPart(content="unreachable")])
+
+        runner: Any = build_pydantic_runner(
+            model=FunctionModel(_blocking_model, model_name="blocking-cancel"),
+            tools=[],
+            registry=ToolRegistry([]),
+            policy=AgentPolicy(empty_limit=1, repeat_limit=1),
+            max_steps=1,
+        )
+    else:
+        async def _blocking_plain(*, task: Task, trace: Trace) -> AgentResult:
+            del task, trace
+            started.set()
+            await asyncio.Event().wait()
+            return fake_result()
+
+        runner = FakeRunner(_blocking_plain)
+
+    class _UserSink:
+        consumer_timed_out = True
+
+        def __init__(self, *, with_mock_marker: bool) -> None:
+            self.events: list[AgentEvent] = []
+            if with_mock_marker:
+                self._det_spine_consumer_timed_out = MagicMock()
+
+        async def on_event(self, event: AgentEvent) -> None:
+            self.events.append(event)
+
+    user_sink = _UserSink(with_mock_marker=(sink_kind == "truthy_mock_marker"))
+    semaphore = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=semaphore,
+        agent_name=f"cancel_user_sink_{runner_kind}",
+    )
+
+    with assert_no_resource_warnings():
+        run_task = asyncio.create_task(service.run([user_msg("cancel-me")], event_sink=user_sink))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        run_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+
+    assert user_sink.events
+    run_id = user_sink.events[0].run_id
+    assert trace_writer.flush()
+    assert not trace_writer._active_runs
+    await assert_free_slots(semaphore, 1)
+
+    records = read_jsonl(trace_writer.runs_dir / f"{run_id}.jsonl")
+    assert not any(r.get("kind") == "stream_consumer_timeout" for r in records)
+    assert records[-1]["t"] == "unexpected_error"
+    assert records[-1]["kind"] == "CancelledError"
 
 
 @pytest.mark.parametrize(
@@ -894,12 +1066,19 @@ async def test_stream_queue_put_timeout_race_wakes_consumer_without_deadlock(
             super().__init__(*args, **kwargs)
             self.armed = False
             self.fired = False
+            self.blocked_putters = 0
             race_queues.append(self)
 
         async def put(self, item: Any) -> None:
-            if self.full():
+            blocking = self.full()
+            if blocking:
+                self.blocked_putters += 1
                 put_blocked.set()
-            await super().put(item)
+            try:
+                await super().put(item)
+            finally:
+                if blocking:
+                    self.blocked_putters -= 1
 
         def get_nowait(self) -> Any:
             if self.armed and not self.fired:
@@ -947,12 +1126,13 @@ async def test_stream_queue_put_timeout_race_wakes_consumer_without_deadlock(
             first = await stream.__anext__()
             assert isinstance(first, RunStartedEvent)
 
-            # Wait deterministically until the producer is suspended inside queue.put() on a full queue
+            # Wait deterministically until the producer enters blocked super().put() on a full queue,
+            # then yield once so it suspends inside the underlying queue wait before arming the race.
             await asyncio.wait_for(put_blocked.wait(), timeout=2.0)
-            while not stream._queue._putters:  # type: ignore[attr-defined]
-                await asyncio.sleep(0)
+            await asyncio.sleep(0)
 
             assert len(race_queues) == 1
+            assert race_queues[0].blocked_putters == 1
             assert captured_timeouts
             race_queues[0].armed = True
 
@@ -1077,6 +1257,59 @@ async def test_stream_unhandled_runner_exception_emits_failed_event_and_reraises
     records = read_jsonl(trace.path)
     assert [r["t"] for r in records] == ["start", "unexpected_error"]
     assert all(r["schema_version"] == TRACE_SCHEMA_VERSION for r in records)
+    await assert_free_slots(semaphore, 1)
+
+
+async def test_stream_break_after_failed_finished_event_still_logs_unhandled_exception(
+        service_kwargs,
+        trace_writer,
+        caplog: pytest.LogCaptureFixture,
+):
+    """Breaking out of async for right after FinishedEvent(status='failed') still records ERROR with exc_info and run_id."""
+    secret_msg = "SECRET-STREAM-BREAK-ON-FAILED"
+
+    async def _boom(*, task: Task, trace: Trace) -> AgentResult:
+        del task, trace
+        raise RuntimeError(secret_msg)
+
+    runner = FakeRunner(_boom)
+    semaphore = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=semaphore,
+        agent_name="break_on_failed_agent",
+    )
+
+    received: list[AgentEvent] = []
+    with assert_no_resource_warnings():
+        with caplog.at_level(logging.ERROR, logger="det_spine.service"):
+            async with service.stream([user_msg("crash")]) as stream:
+                async for ev in stream:
+                    received.append(ev)
+                    if isinstance(ev, FinishedEvent) and ev.status == "failed":
+                        break
+
+    assert stream.closed is True
+    assert stream.result is None
+    assert [ev.kind for ev in received] == ["run_started", "finished"]
+    assert isinstance(received[-1], FinishedEvent)
+    assert received[-1].status == "failed"
+    assert received[-1].error_code == "RuntimeError"
+
+    run_id = received[0].run_id
+    error_records = [
+        r for r in caplog.records
+        if r.levelno == logging.ERROR and getattr(r, "error_code", None) == "unexpected_error"
+    ]
+    assert len(error_records) == 1
+    assert error_records[0].run_id == run_id
+    assert error_records[0].agent == "break_on_failed_agent"
+    assert error_records[0].exc_info is not None
+    assert error_records[0].exc_info[0] is RuntimeError
+    assert str(error_records[0].exc_info[1]) == secret_msg
+
+    assert trace_writer.flush()
+    assert not trace_writer._active_runs
     await assert_free_slots(semaphore, 1)
 
 

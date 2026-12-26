@@ -3,7 +3,6 @@ import asyncio
 import gc
 import tempfile
 import warnings
-from collections import Counter
 from pathlib import Path
 from typing import Any, Literal
 
@@ -12,6 +11,7 @@ from _testing import (
     EchoArgs,
     FakeRunner,
     assert_free_slots,
+    assert_tool_events_paired,
     make_budget_limits,
     read_jsonl,
     user_msg,
@@ -40,15 +40,19 @@ from det_spine import (
     FinishedEvent,
     TariffRates,
     Tool,
-    ToolFinishedEvent,
-    ToolStartedEvent,
     TraceWriter,
     build_pydantic_runner,
     get_current_run_id,
 )
 from det_spine.tools import ToolRegistry
 
-type _RunnerKind = Literal['pydantic_single', 'pydantic_parallel_tools', 'plain_fake', 'raising_plain']
+type _RunnerKind = Literal[
+    'pydantic_single',
+    'pydantic_parallel_tools',
+    'plain_fake',
+    'raising_plain',
+    'raising_pydantic',
+]
 
 
 def _build_single_step_model(gate: asyncio.Event) -> FunctionModel:
@@ -90,16 +94,23 @@ def _build_parallel_tools_model(gate: asyncio.Event) -> FunctionModel:
     return FunctionModel(_handler, model_name='stateful-parallel')
 
 
-def _assert_tool_events_paired(events: list[AgentEvent]) -> None:
-    """Assert 1-to-1 causal pairing of ToolStartedEvent and ToolFinishedEvent by tool_call_id."""
-    open_counts: Counter[str] = Counter()
-    for ev in events:
-        if isinstance(ev, ToolStartedEvent):
-            open_counts[ev.tool_call_id] += 1
-        elif isinstance(ev, ToolFinishedEvent):
-            assert open_counts[ev.tool_call_id] > 0, f'Unmatched ToolFinishedEvent: {ev}'
-            open_counts[ev.tool_call_id] -= 1
-    assert all(count == 0 for count in open_counts.values()), f'Unclosed tool events: {open_counts}'
+def _build_raising_streaming_model(gate: asyncio.Event, *, steps_before_crash: int) -> FunctionModel:
+    """Emit ``steps_before_crash`` steps (filling a ``max_queue_size`` queue with ``StepStartedEvent``) before crashing."""
+    step = 0
+
+    async def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        del messages, info
+        step += 1
+        if step == 1:
+            await gate.wait()
+        content = 'trigger-crash' if step >= steps_before_crash else ''
+        return ModelResponse(
+            parts=[TextPart(content=content)],
+            usage=RequestUsage(input_tokens=10, output_tokens=5),
+        )
+
+    return FunctionModel(_handler, model_name='stateful-raising')
 
 
 class AgentEventStreamStateMachine(RuleBasedStateMachine):
@@ -133,7 +144,13 @@ class AgentEventStreamStateMachine(RuleBasedStateMachine):
         self._run_id: str | None = None
 
     @initialize(
-        runner_kind=st.sampled_from(['pydantic_single', 'pydantic_parallel_tools', 'plain_fake', 'raising_plain']),
+        runner_kind=st.sampled_from([
+            'pydantic_single',
+            'pydantic_parallel_tools',
+            'plain_fake',
+            'raising_plain',
+            'raising_pydantic',
+        ]),
         max_queue_size=st.integers(min_value=1, max_value=4),
         use_put_timeout=st.booleans(),
     )
@@ -171,6 +188,20 @@ class AgentEventStreamStateMachine(RuleBasedStateMachine):
                     raise RuntimeError('stateful-runner-boom')
 
                 runner = FakeRunner(_gated_boom)
+            elif runner_kind == 'raising_pydantic':
+                runner = build_pydantic_runner(
+                    model=_build_raising_streaming_model(gate, steps_before_crash=max_queue_size),
+                    tools=[],
+                    registry=ToolRegistry([]),
+                    policy=AgentPolicy(empty_limit=5, repeat_limit=3),
+                    max_steps=limits.max_steps,
+                    tariff=TariffRates(input_cost_per_million=10.0, output_cost_per_million=20.0),
+                )
+
+                def _crash_finish(**_kwargs: Any) -> Any:
+                    raise RuntimeError('stateful-runner-boom')
+
+                setattr(runner, '_finish', _crash_finish)
             elif runner_kind == 'pydantic_single':
                 runner = build_pydantic_runner(
                     model=_build_single_step_model(gate),
@@ -210,7 +241,7 @@ class AgentEventStreamStateMachine(RuleBasedStateMachine):
                 agent_semaphore=agent_sem,
                 agent_name=f'sm_{runner_kind}',
             )
-            put_timeout = 0.015 if use_put_timeout else None
+            put_timeout = 0.045 if use_put_timeout else None
             stream = service.stream(
                 [user_msg('go')],
                 max_queue_size=max_queue_size,
@@ -274,7 +305,7 @@ class AgentEventStreamStateMachine(RuleBasedStateMachine):
                     self._saw_finished_completed = True
                     assert self._stream.result == ev.result
                 elif ev.status == 'failed':
-                    assert self._runner_kind == 'raising_plain'
+                    assert self._runner_kind in ('raising_plain', 'raising_pydantic')
                     assert ev.result is None
                     assert ev.error_code == 'RuntimeError'
         elif kind == 'stop':
@@ -287,7 +318,7 @@ class AgentEventStreamStateMachine(RuleBasedStateMachine):
             if self._saw_finished_completed:
                 assert self._stream.result is not None
         elif kind == 'runtime_error':
-            assert self._runner_kind == 'raising_plain'
+            assert self._runner_kind in ('raising_plain', 'raising_pydantic')
             assert 'stateful-runner-boom' in str(payload)
             self._saw_runtime_error = True
             assert self._stream.closed is True
@@ -395,7 +426,7 @@ class AgentEventStreamStateMachine(RuleBasedStateMachine):
             assert not self._writer._active_runs
 
             if self._exhausted_normally:
-                _assert_tool_events_paired(self._received_events)
+                assert_tool_events_paired(self._received_events)
                 assert self._received_events
                 assert isinstance(self._received_events[-1], FinishedEvent)
                 assert self._received_events[-1].status == 'completed'
@@ -415,6 +446,9 @@ class AgentEventStreamStateMachine(RuleBasedStateMachine):
                         for r in records
                     )
 
+                    if has_finish:
+                        assert records[-1]['t'] == 'finish'
+
                     if self._stream._sink.consumer_timed_out:
                         if has_finish:
                             assert not has_consumer_timeout
@@ -429,7 +463,7 @@ class AgentEventStreamStateMachine(RuleBasedStateMachine):
                     if (
                             self._saw_timeout_error
                             and not self._stream._sink.consumer_timed_out
-                            and self._runner_kind != 'raising_plain'
+                            and self._runner_kind not in ('raising_plain', 'raising_pydantic')
                     ):
                         # Timed out on _STREAM_END after with trace: exited; result remains populated
                         assert self._stream.result is not None

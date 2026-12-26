@@ -2,14 +2,28 @@ import asyncio
 import gc
 import json
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
+
+from det_spine import AgentEvent, ToolFinishedEvent, ToolStartedEvent
 
 if TYPE_CHECKING:
     import httpx2
     import openai
+
+EXPECTED_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset({
+    'datetime',
+    'timezone',
+    'utc_offset',
+    'date',
+    'time',
+    'day_of_week',
+    'iso_weekday',
+    'unix_timestamp',
+})
 
 
 def read_jsonl(path: Path | str) -> list[dict[str, Any]]:
@@ -62,6 +76,25 @@ async def assert_free_slots(semaphore: asyncio.Semaphore, expected: int) -> None
     finally:
         for _ in range(acquired):
             semaphore.release()
+
+
+def assert_tool_events_paired(events: Sequence[AgentEvent]) -> None:
+    """Assert 1-to-1 causal pairing of ``ToolStartedEvent`` and ``ToolFinishedEvent`` by ``tool_call_id``."""
+    started_ids: list[str] = []
+    finished_ids: list[str] = []
+    open_counts: Counter[str] = Counter()
+
+    for ev in events:
+        if isinstance(ev, ToolStartedEvent):
+            started_ids.append(ev.tool_call_id)
+            open_counts[ev.tool_call_id] += 1
+        elif isinstance(ev, ToolFinishedEvent):
+            assert open_counts[ev.tool_call_id] > 0, f'Unmatched ToolFinishedEvent: {ev}'
+            open_counts[ev.tool_call_id] -= 1
+            finished_ids.append(ev.tool_call_id)
+
+    assert Counter(started_ids) == Counter(finished_ids)
+    assert all(count == 0 for count in open_counts.values()), f'Unclosed tool events: {open_counts}'
 
 
 @contextmanager

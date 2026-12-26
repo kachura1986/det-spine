@@ -39,7 +39,7 @@ from .truncation import truncate_for_model
 _HARD_MAX_OUTPUT_CHARS: Final[int] = 500_000
 
 
-def _with_keys(res: ToolResult, keys: tuple[str, ...]) -> ToolResult:
+def _attach_args_keys(res: ToolResult, keys: tuple[str, ...]) -> ToolResult:
     """
     Attach redacted schema field names to post-validation error results for tracing.
 
@@ -169,7 +169,8 @@ class ToolRegistry:
           ``activate_tools`` forwarded to ``ToolResult.activated_tools``.
 
         Args:
-            call: Dictionary containing the tool name and arguments.
+            call: Mapping containing the tool ``'name'`` and ``'arguments'`` (``dict``); non-mapping or
+                malformed inputs are converted into structured ``ToolErrorCode.VALIDATION`` results.
             timeout: Optional timeout in seconds for the tool execution.
             truncate: Optional flag to truncate the output to ``max_output_chars``; ``_HARD_MAX_OUTPUT_CHARS``
                 still applies as an upper bound when ``False``.
@@ -183,6 +184,8 @@ class ToolRegistry:
             ValueError: If ``tool.takes_context`` is ``True`` and ``context`` is ``None``.
             TypeError: If ``truncate`` is neither a ``bool`` nor ``None``, or ``tool.fn`` returns a
                 non-awaitable object.
+            RuntimeError: If neither the tool nor the registry configures a fallback timeout
+                (``default_timeout_seconds``) or output cap (``max_output_chars``).
         """
         if truncate is not None and not isinstance(truncate, bool):
             raise TypeError(f'truncate must be a bool or None; got {type(truncate).__name__}.')
@@ -241,7 +244,7 @@ class ToolRegistry:
         try:
             out = tool.fn(context, **args) if tool.takes_context else tool.fn(**args)
         except Exception as exc:  # noqa: BLE001
-            return _with_keys(
+            return _attach_args_keys(
                 handle_execution_exception(
                     name,
                     exc,
@@ -265,7 +268,7 @@ class ToolRegistry:
         try:
             out = await asyncio.wait_for(out, timeout=effective)
         except Exception as exc:  # noqa: BLE001
-            return _with_keys(
+            return _attach_args_keys(
                 handle_execution_exception(
                     name,
                     exc,
@@ -275,7 +278,7 @@ class ToolRegistry:
             )
 
         if isinstance(out, ToolDomainError):
-            return _with_keys(
+            return _attach_args_keys(
                 domain_refusal_result(
                     name,
                     out,
@@ -286,7 +289,7 @@ class ToolRegistry:
 
         if isinstance(out, ToolError):
             if out.error_code is ToolErrorCode.UNKNOWN_TOOL:
-                return _with_keys(
+                return _attach_args_keys(
                     handle_execution_exception(
                         name,
                         ValueError('Tool cannot return ToolErrorCode.UNKNOWN_TOOL.'),
@@ -294,7 +297,7 @@ class ToolRegistry:
                     ),
                     safe_keys,
                 )
-            return _with_keys(
+            return _attach_args_keys(
                 domain_refusal_result(
                     name,
                     out,

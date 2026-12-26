@@ -119,7 +119,7 @@ def write_agents_yaml(
         tmp_path: Path,
         agents: Mapping[str, Any] | None = None,
         *,
-        filename: str = '05_agents.yaml',
+        filename: str = 'agents.yaml',
         agent_name: str = 'default_agent',
         **single_agent_overrides: Any,
 ) -> Path:

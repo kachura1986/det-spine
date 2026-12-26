@@ -165,13 +165,6 @@ def _deep_snapshot(
     if value is None or isinstance(value, (str, bytes, int, float, bool)):
         return value
 
-    if isinstance(value, (bytearray, memoryview)):
-        if _defer_buffers is not None and id(value) in _defer_buffers:
-            return value
-        if _frozen_buffers is not None and id(value) in _frozen_buffers:
-            return _frozen_buffers[id(value)]
-        return value.tobytes() if isinstance(value, memoryview) else bytes(value)
-
     memo: dict[int, Any] = {}
     active: set[int] = set()
 
@@ -306,7 +299,7 @@ def _validate_and_measure_user_content_item(item: Any) -> int:
         if cls_name == 'ImageUrl':
             url = getattr(item, 'url', None)
             return _estimate_data_uri_bytes(url) if isinstance(url, str) else 0
-        return 0
+        raise AssertionError(f'Unexpected native multimodal item: {cls_name!r}')
 
     if isinstance(item, Mapping):
         kind, value = parse_user_content_mapping(item)
@@ -632,11 +625,11 @@ class StagedMessagesSnapshot:
     """
     Two-phase initial-message snapshot produced by :func:`stage_initial_messages`.
 
-    CONTRACT: ``messages`` already has all non-binary containers and ``vendor_metadata`` deep-snapshotted
-    synchronously. ``deferred_buffers`` is empty when mutable buffers were frozen synchronously below the
-    offload threshold, or holds all mutable ``bytearray`` / ``memoryview`` buffers awaiting worker-thread
-    materialization in :meth:`finalize_async` (see :func:`stage_initial_messages` and
-    :func:`snapshot_initial_messages_async` for threshold and buffer-ownership semantics).
+    CONTRACT: ``messages`` has all non-binary containers and ``vendor_metadata`` deep-snapshotted synchronously.
+    ``deferred_buffers`` is empty when mutable buffers were frozen synchronously, or holds all mutable
+    ``bytearray`` / ``memoryview`` buffers awaiting worker-thread materialization in :meth:`finalize_async`
+    (see :func:`snapshot_initial_messages_async` for offload-threshold, GIL, cancellation-drain, and
+    buffer-ownership invariants).
     """
 
     messages: list[dict[str, Any]]
@@ -664,13 +657,12 @@ def stage_initial_messages(
         to_thread_threshold_bytes: int = LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES,
 ) -> StagedMessagesSnapshot:
     """
-    Synchronously validate and deep-snapshot non-binary message structures, deferring mutable buffers when cumulative
-    size reaches ``to_thread_threshold_bytes``.
+    Synchronously validate and deep-snapshot non-binary message structures for two-phase buffer freezing.
 
-    CONTRACT: used by synchronous entrypoints such as :meth:`~det_spine.service.AgentService.stream` to fix all
-    non-binary containers (message dicts, multimodal mappings/lists, ``vendor_metadata``) immediately. Uses the same
-    cumulative ``to_thread_threshold_bytes`` rule, ``asyncio.to_thread()`` / CPython GIL semantics, cancellation
-    draining, and buffer-ownership invariant documented in :func:`snapshot_initial_messages_async`, except that
+    CONTRACT: used by synchronous entrypoints such as :meth:`~det_spine.service.AgentService.stream` to validate
+    inputs per :func:`validate_initial_messages` and fix all non-binary containers (message dicts, multimodal
+    mappings/lists, ``vendor_metadata``) immediately. Follows the offload-threshold, worker-thread/GIL,
+    cancellation-drain, and buffer-ownership invariants of :func:`snapshot_initial_messages_async`, except that
     offloaded mutable buffers (including smaller ones in the same payload) are deferred to
     :meth:`StagedMessagesSnapshot.finalize_async` — callers MUST NOT mutate those source buffers until
     :meth:`StagedMessagesSnapshot.finalize_async` completes.
@@ -730,19 +722,22 @@ def validate_initial_messages(
     """
     Validate (and optionally deep-snapshot) starting conversation history fail-fast.
 
-    CONTRACT: requires a non-empty sequence of mappings with ``role`` in ``('user', 'assistant')``, ``content`` of
-    type ``str | None`` for assistant messages, and ``str | None`` or a valid multimodal sequence (rejecting raw
-    ``bytes``/``bytearray``/``memoryview``, scalars, and bare mappings) for user messages. Inline ``data:`` URIs in
-    ``image_url`` / ``ImageUrl`` must include a ``','`` payload separator (malformed ``data:`` URIs raise
-    ``ValueError``). When ``max_attachment_bytes`` is not ``None``, enforces a cumulative byte ceiling across all
-    ``BinaryContent`` buffers (``data.nbytes`` for ``memoryview``; ``len(data)`` for ``bytes``/``bytearray``) and
+    CONTRACT: single source of truth for starting-message structure, multimodal item acceptance, pre-copy attachment
+    byte accounting, and synchronous snapshotting. Requires a non-empty sequence of mappings with ``role`` in
+    ``('user', 'assistant')``, ``content`` of type ``str | None`` for assistant messages, and ``str | None`` or a
+    valid multimodal sequence (``str``, OpenAI-style ``'text'`` / ``'image_url'`` mappings per
+    :func:`parse_user_content_mapping`, or native ``pydantic_ai.messages.ImageUrl`` / ``BinaryContent`` instances;
+    rejecting raw ``bytes``/``bytearray``/``memoryview``, scalars, and bare mappings) for user messages. Inline
+    ``data:`` URIs in ``image_url`` / ``ImageUrl`` must include a ``','`` payload separator (malformed ``data:`` URIs
+    raise ``ValueError``). When ``max_attachment_bytes`` is not ``None``, enforces a cumulative byte ceiling across
+    all ``BinaryContent`` buffers (``data.nbytes`` for ``memoryview``; ``len(data)`` for ``bytes``/``bytearray``) and
     decoded inline ``data:`` URIs (computed in O(n) time and O(1) extra memory without allocating a decoded buffer
     for ``;base64,`` payloads; external ``http(s)://`` URLs are not counted) BEFORE any copying occurs. When
     ``snapshot=True`` (default), returns a deep-snapshotted copy of nested multimodal lists, mappings,
-    ``vendor_metadata``, and mutable binary buffers (``bytearray`` / ``memoryview`` frozen to ``bytes``; immutable
-    ``bytes`` on ``BinaryContent`` without ``vendor_metadata`` skips ``copy.deepcopy``), rejecting cyclic structures
-    fail-fast. When ``snapshot=False``, validates message structure and attachment byte limits in place without
-    copying and returns ``None``.
+    ``vendor_metadata``, and mutable binary buffers (``bytearray`` / ``memoryview`` frozen to ``bytes``; zero-copy
+    fast path for immutable ``bytes`` on ``BinaryContent`` without ``vendor_metadata`` skips ``copy.deepcopy``),
+    rejecting cyclic structures fail-fast. When ``snapshot=False``, validates message structure and attachment byte
+    limits in place without copying and returns ``None``.
 
     Raises:
         ValueError: If ``max_attachment_bytes`` is invalid, ``messages`` is empty, contains a non-mapping entry, an
@@ -771,20 +766,21 @@ async def snapshot_initial_messages_async(
     Validate and deep-snapshot starting conversation history, offloading mutable buffer copies when cumulative size
     reaches ``to_thread_threshold_bytes``.
 
-    CONTRACT: validates ``max_attachment_bytes`` (when not ``None``), ``to_thread_threshold_bytes``, message structure,
-    and cumulative attachment byte limits synchronously BEFORE copying or offloading. When the cumulative size of
-    all mutable ``bytearray`` / ``memoryview`` buffers is below ``to_thread_threshold_bytes``, all mutable buffers are
-    frozen synchronously; once the cumulative size reaches ``to_thread_threshold_bytes`` (default
+    CONTRACT: single source of truth for async mutable-buffer offloading and buffer-ownership invariants. Validates
+    ``to_thread_threshold_bytes``, message structure, and ``max_attachment_bytes`` synchronously per
+    :func:`validate_initial_messages` BEFORE copying or offloading. When the cumulative size of all mutable
+    ``bytearray`` / ``memoryview`` buffers is below ``to_thread_threshold_bytes``, all mutable buffers are frozen
+    synchronously; once the cumulative size reaches ``to_thread_threshold_bytes`` (default
     ``LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``, 1 MiB), all of them are materialized to immutable ``bytes`` via
     ``asyncio.to_thread(...)`` so Python wrapper overhead runs off the current event-loop step (note: in standard
     CPython with the GIL, ``bytes(bytearray)`` / ``memoryview.tobytes()`` still holds the GIL during the C memory copy;
     under the default ``<= 20 MiB`` cap this takes only a few milliseconds, whereas with ``max_attachment_bytes=None``
     and multi-hundred-MiB payloads under high concurrency, pass immutable ``bytes`` to use the zero-copy fast path).
-    If the calling coroutine is cancelled while the worker thread is copying buffers, cancellation shields and waits
-    for the worker thread to finish reading source buffers before re-raising ``asyncio.CancelledError``.
-    Buffer ownership invariant: callers MUST NOT concurrently mutate source ``bytearray`` / ``memoryview`` buffers
-    until ``snapshot_initial_messages_async`` returns — neither from other OS threads nor from concurrent coroutines
-    running on the same event loop.
+    If the calling coroutine is cancelled while the worker thread is copying buffers, ``asyncio.shield`` waits for the
+    worker thread to finish reading source buffers before re-raising ``asyncio.CancelledError``. Buffer ownership
+    invariant: callers MUST NOT concurrently mutate source ``bytearray`` / ``memoryview`` buffers until
+    ``snapshot_initial_messages_async`` returns — neither from other OS threads nor from concurrent coroutines running
+    on the same event loop.
 
     Raises:
         ValueError: If ``max_attachment_bytes`` or ``to_thread_threshold_bytes`` is not a positive ``int``, or if

@@ -29,7 +29,11 @@ from det_spine import (
 from det_spine.domain import PostconditionSpec
 from det_spine.runtime._internal import _PostconditionAbort, _TerminationAbort
 from det_spine.runtime.history import is_discarded_model_response, messages_to_canonical_history
-from det_spine.runtime.instrumentation import InstrumentedModel
+from det_spine.runtime.instrumentation import (
+    _DISCARDED_RESPONSE_SENTINEL,
+    InstrumentedModel,
+    _discarded_model_response,
+)
 from det_spine.runtime.output import (
     ExtractedUsage,
     extract_response_usage,
@@ -473,6 +477,50 @@ async def test_handle_no_progress_handoff_via_pending_retry_observation_to_valid
         assert deps.progress.consecutive_no_progress_steps == 0
         assert deps.progress.truncation_steps_since_progress == 0
         assert deps.progress.pending_retry_observation is None
+
+
+async def test_validate_output_blocks_leaked_discarded_placeholder_but_allows_literal_sentinel_text(
+        trace_writer: TraceWriter,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """validate_output fails closed on a discarded placeholder without pending_retry_observation, while accepting literal sentinel text from a normal response."""
+    # (A) Synthetic discarded placeholder without pending_retry_observation -> LLM_ERROR + trace + ERROR log
+    discarded_msg = _discarded_model_response(ModelResponse(parts=[TextPart(content='raw')]))
+    with caplog.at_level(logging.ERROR, logger='det_spine.runtime.output'):
+        with Trace(trace_writer) as trace_leak:
+            deps_leak, _ = make_run_deps(trace=trace_leak, steps=1)
+            assert deps_leak.progress.pending_retry_observation is None
+            with pytest.raises(_TerminationAbort) as exc_info:
+                await validate_output(
+                    SimpleNamespace(deps=deps_leak, messages=[discarded_msg]),  # type: ignore[arg-type]
+                    _DISCARDED_RESPONSE_SENTINEL,
+                )
+
+    assert exc_info.value.reason is TerminationReason.LLM_ERROR
+    assert exc_info.value.answer is None
+    assert any(
+        getattr(r, 'error_code', None) == 'discarded_response_leak' and r.levelno == logging.ERROR
+        for r in caplog.records
+    )
+    assert any(
+        r.get('t') == 'error' and r.get('kind') == 'llm_error' and r.get('message') == 'discarded_response_leak'
+        for r in trace_leak.records()
+    )
+
+    # (B) Legitimate / adversarial model response containing literal '__det_spine_discarded__' without discarded metadata passes through
+    caplog.clear()
+    normal_msg = ModelResponse(parts=[TextPart(content=_DISCARDED_RESPONSE_SENTINEL)])
+    with caplog.at_level(logging.ERROR, logger='det_spine.runtime.output'):
+        with Trace(trace_writer) as trace_ok:
+            deps_ok, _ = make_run_deps(trace=trace_ok, steps=1)
+            result = await validate_output(
+                SimpleNamespace(deps=deps_ok, messages=[normal_msg]),  # type: ignore[arg-type]
+                _DISCARDED_RESPONSE_SENTINEL,
+            )
+
+    assert result == _DISCARDED_RESPONSE_SENTINEL
+    assert [r for r in caplog.records if getattr(r, 'error_code', None) == 'discarded_response_leak'] == []
+    assert not any(r.get('message') == 'discarded_response_leak' for r in trace_ok.records())
 
 
 @pytest.mark.parametrize('empty_limit', [1, 2], ids=['empty_1', 'empty_2'])

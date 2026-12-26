@@ -26,8 +26,10 @@ def validate_openai_client(client: AsyncOpenAI) -> None:
     )
 
     if not timeout_valid:
+        timeout_type = f'{type(timeout).__module__}.{type(timeout).__qualname__}'
         raise ValueError(
-            f"client.timeout must be None or httpx2.Timeout(None, connect=<positive finite float>), got {timeout!r}; "
-            "read/write/pool timeouts must be disabled so asyncio.wait_for on the model request remains the sole "
+            f"client.timeout must be None or httpx2.Timeout(None, connect=<positive finite float>), "
+            f"got {timeout!r} (type {timeout_type}); "
+            "read/write/pool timeouts must be disabled so asyncio.timeout on the model request remains the sole "
             "request timeout enforcer."
         )

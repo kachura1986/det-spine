@@ -38,7 +38,7 @@ class TerminationReason(StrEnum):
     """A single LLM request timed out (``request_timeout_seconds`` or transport read/write/pool timeout) while overall run wall-clock time remained; not retried to prevent double-billing."""
 
     LLM_ERROR = 'llm_error'
-    """The LLM request failed while execution time remained, usage accounting failed (``budget.record_llm``), the model returned a malformed ``tool_calls`` envelope (missing ``id`` or ``name``), or a dynamic toolset resolver failed with ``on_resolve_error='fail'``."""
+    """The LLM request failed while execution time remained, usage extraction/accounting failed (``extract_response_usage`` including ``strict_usage=True``, or ``budget.record_llm``), response normalization or ``Reply`` construction failed (``normalize_model_response``), a discarded placeholder leaked to output validation (``discarded_response_leak``), the model returned a malformed ``tool_calls`` envelope (missing ``id`` or ``name``), or a dynamic toolset resolver failed with ``on_resolve_error='fail'``."""
 
     POSTCONDITION_FAILED = 'postcondition_failed'
     """Postcondition verification failed past ``policy.postcondition_limit``; the last cleaned candidate answer (after ``strip_reasoning_tags``) is preserved."""
@@ -47,7 +47,7 @@ class TerminationReason(StrEnum):
     """Postcondition verification raised an exception, returned an invalid shape, or hit ``PostconditionSpec.timeout_seconds``; the cleaned candidate answer (after ``strip_reasoning_tags``) is preserved."""
 
     CONTEXT_OVERFLOW = 'context_overflow'
-    """The context (system prompt + pinned turns) exceeded the configured budget; the request must be retried with a shorter dialog."""
+    """The context (system prompt, visible tool JSON schemas via ``tool_schema_chars`` / ``tool_schemas_too_large``, or pinned turns) exceeded the configured budget; shorten the dialog, narrow visible tools, or raise ``ContextLimits``."""
 
 
 class Finalization(StrEnum):

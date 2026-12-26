@@ -39,8 +39,10 @@ from .factories import (
     user_req,
 )
 from .helpers import (
+    EXPECTED_PAYLOAD_KEYS,
     assert_free_slots,
     assert_no_resource_warnings,
+    assert_tool_events_paired,
     mock_openai_client,
     read_jsonl,
     with_cause,
@@ -91,8 +93,10 @@ __all__ = [
     'sample_search_entries',
     'user_msg',
     'user_req',
+    'EXPECTED_PAYLOAD_KEYS',
     'assert_free_slots',
     'assert_no_resource_warnings',
+    'assert_tool_events_paired',
     'mock_openai_client',
     'read_jsonl',
     'with_cause',

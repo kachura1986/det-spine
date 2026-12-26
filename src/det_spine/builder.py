@@ -270,7 +270,8 @@ def _build_agent_services(
                 raise ValueError("postconditions keys must be non-empty strings.")
             available_postconditions[rule_name] = validate_postcondition_input(verifier, name=rule_name)
 
-    # Phase 1: validate all agents and build their ToolRegistry instances fail-fast before any side effects
+    # Phase 1 (fail-fast invariant): validate all agents, catalogs, and ToolRegistry instances before emitting
+    # startup WARNING logs, importing det_spine.runtime, or invoking model_factory()
     prepared_agents: list[_PreparedAgentSpec] = []
     for name, cfg in configs.items():
         if not is_non_empty_str(name):
@@ -334,7 +335,7 @@ def _build_agent_services(
             )
         )
 
-    # Phase 2: log startup warnings, construct models via model_factory, and assemble AgentService instances
+    # Phase 2: all agent specs are valid; now safe to emit warnings, load det_spine.runtime, and call model_factory()
     if trace_writer is None:
         logger.warning(
             "%sTracing is disabled (trace_writer=None); JSONL audit traces will not be written.",
@@ -467,10 +468,10 @@ def build_agent_services(
       per agent; distinct from the global ``semaphore``).
     - Logs a one-shot startup ``WARNING`` per distinct unrecognized explicit ``provider`` (where HTTP 429 retries
       are disabled; see :class:`~det_spine.config.ModelSettings` and :func:`~det_spine.runtime.models.infer_provider`).
-    - Checks catalog ``name`` uniqueness across all supplied ``tools`` and ``toolsets`` up front (intra-toolset
-      tool name uniqueness is enforced by :class:`Toolset`), while ``isinstance(..., Tool)`` and
-      ``is_async_callable(tool.fn)`` are enforced in :class:`ToolRegistry` only for tools and toolsets actually
-      selected by at least one configured agent.
+    - Indexes all supplied ``tools`` and ``toolsets`` by ``item.name`` up front (accessing ``.name`` on every
+      catalog entry, even if unselected, to enforce catalog-wide uniqueness; intra-toolset uniqueness is enforced by
+      :class:`Toolset`), while ``isinstance(..., Tool)`` and ``is_async_callable(tool.fn)`` are enforced in
+      :class:`ToolRegistry` only for tools and toolsets actually selected by at least one configured agent.
 
     Args:
         configs: Mapping of agent names to their configurations.
@@ -500,7 +501,8 @@ def build_agent_services(
         ValueError: If concurrency, timeout, ``trace_writer`` (closed), ``agent_semaphores`` (unknown agent, same
             instance as global ``semaphore``, or conflicting with ``AgentConfig.max_concurrent_runs``), or factory
             arguments are invalid, an agent name in ``configs`` is not a non-empty string, tool or toolset names are
-            duplicated, an agent's native tools collide with toolset tools, ``postconditions`` contains a blank key or
+            duplicated, an agent's tool names collide between native tools and a toolset or across different toolsets
+            configured for the same agent, ``postconditions`` contains a blank key or
             a :class:`~det_spine.domain.PostconditionSpec` whose ``name`` conflicts with its catalog key, or an agent
             references an unknown tool, toolset, or postcondition.
         TypeError: If ``trace_writer`` is not a :class:`TraceWriter` or ``None``, ``agent_semaphores`` is not a
@@ -575,14 +577,14 @@ def build_agent_services_from_yaml(
     """
     Load agent configurations from a YAML file and build AgentService instances.
 
-    Convenience wrapper over :func:`load_agent_configs` and :func:`build_agent_services`
-    (passes ``config_source=config_path`` automatically).
+    Convenience wrapper over :func:`load_agent_configs` and :func:`build_agent_services` (passes
+    ``config_source=config_path`` automatically). All keyword arguments (``model_factory``, ``provider``,
+    ``trace_writer``, ``tools``, ``toolsets``, ``postconditions``, ``max_concurrent_runs``, ``semaphore``,
+    ``agent_semaphores``, ``queue_timeout_seconds``) are forwarded verbatim to :func:`build_agent_services`;
+    see its docstring for parameter semantics and contracts.
 
     Args:
         config_path: Path to the agents YAML file.
-        model_factory, provider, trace_writer, tools, toolsets, postconditions,
-        max_concurrent_runs, semaphore, agent_semaphores, queue_timeout_seconds: Forwarded verbatim to
-            :func:`build_agent_services`; see its docstring for parameter semantics and contracts.
 
     Returns:
         Built agent services, keyed by agent name.

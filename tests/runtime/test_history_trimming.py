@@ -23,6 +23,7 @@ from pydantic_ai.usage import RequestUsage
 
 import det_spine.context.context_window as cw_mod
 import det_spine.runtime.history.adaptation as adaptation_mod
+import det_spine.runtime.history.trimming as trimming_mod
 from det_spine import (
     AgentPolicy,
     ContextLimits,
@@ -775,8 +776,10 @@ def test_tool_return_part_truncates_oversized_string_without_mutating_input() ->
     assert trim_model_messages(trimmed, system_prompt=SYSTEM) == trimmed
 
 
-async def test_tool_return_part_preserves_valid_json_when_truncating_serialized_json_strings() -> None:
-    """Serialized JSON object/array strings (including ToolRegistry output and leading whitespace) truncate structurally while invalid bracketed text falls back to truncate_text."""
+async def test_tool_return_part_preserves_valid_json_when_truncating_serialized_json_strings(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Serialized JSON object/array strings (including ToolRegistry output and leading whitespace) truncate structurally while invalid or RecursionError-raising bracketed text falls back to truncate_text."""
     limit = 300
     limits = ContextLimits(per_tool_msg_limit=limit)
 
@@ -802,12 +805,14 @@ async def test_tool_return_part_preserves_valid_json_when_truncating_serialized_
     ws_json_array = '  \n\t' + json.dumps([{'id': i, 'text': 'v' * 40} for i in range(20)])
     invalid_brace_text = '{not valid json: ' + ('a' * (limit + 200)) + ' tail}'
     invalid_bracket_text = '[INFO] log entry: ' + ('b' * (limit + 200)) + ' end'
+    deeply_nested_json = '[' * 2000 + ']' * 2000
 
     orig_req = ModelRequest(parts=[
         ToolReturnPart(tool_name='catalog', content=registry_res.content, tool_call_id='c_dict_str'),
         ToolReturnPart(tool_name='catalog', content=ws_json_array, tool_call_id='c_list_ws'),
         ToolReturnPart(tool_name='catalog', content=invalid_brace_text, tool_call_id='c_bad_brace'),
         ToolReturnPart(tool_name='catalog', content=invalid_bracket_text, tool_call_id='c_bad_bracket'),
+        ToolReturnPart(tool_name='catalog', content=deeply_nested_json, tool_call_id='c_deep_json'),
     ])
     history: list[ModelMessage] = [
         user_req('inspect catalog'),
@@ -816,6 +821,7 @@ async def test_tool_return_part_preserves_valid_json_when_truncating_serialized_
             ToolCallPart(tool_name='catalog', args={}, tool_call_id='c_list_ws'),
             ToolCallPart(tool_name='catalog', args={}, tool_call_id='c_bad_brace'),
             ToolCallPart(tool_name='catalog', args={}, tool_call_id='c_bad_bracket'),
+            ToolCallPart(tool_name='catalog', args={}, tool_call_id='c_deep_json'),
         ]),
         orig_req,
     ]
@@ -825,10 +831,11 @@ async def test_tool_return_part_preserves_valid_json_when_truncating_serialized_
     # Original ModelRequest must stay untouched
     assert orig_req.parts[0].content == registry_res.content
     assert orig_req.parts[1].content == ws_json_array
+    assert orig_req.parts[4].content == deeply_nested_json
 
     trimmed_req = trimmed[-1]
     assert isinstance(trimmed_req, ModelRequest)
-    part_dict, part_list, part_bad_brace, part_bad_bracket = trimmed_req.parts
+    part_dict, part_list, part_bad_brace, part_bad_bracket, part_deep_json = trimmed_req.parts
 
     # Serialized JSON dict from ToolRegistry stays valid JSON with preserved outer dict type
     assert isinstance(part_dict, ToolReturnPart) and isinstance(part_dict.content, str)
@@ -855,6 +862,11 @@ async def test_tool_return_part_preserves_valid_json_when_truncating_serialized_
     assert len(part_bad_bracket.content) <= limit
     assert '…[truncated ' in part_bad_bracket.content
 
+    # Deeply nested JSON is bounded safely regardless of Python/OS C-stack recursion limits
+    assert isinstance(part_deep_json, ToolReturnPart) and isinstance(part_deep_json.content, str)
+    assert len(part_deep_json.content) <= limit
+    assert '"<max-depth>"' in part_deep_json.content or '…[truncated ' in part_deep_json.content
+
     # Context window mirrors trimmed payloads and re-trimming is strictly idempotent
     tool_msgs = [m for m in window.messages if m.get('role') == 'tool']
     assert [m['content'] for m in tool_msgs] == [
@@ -862,8 +874,39 @@ async def test_tool_return_part_preserves_valid_json_when_truncating_serialized_
         part_list.content,
         part_bad_brace.content,
         part_bad_bracket.content,
+        part_deep_json.content,
     ]
     assert trim_model_messages(trimmed, system_prompt=SYSTEM, limits=limits) == trimmed
+
+    # Deterministic RecursionError from json.loads falls back safely to truncate_text
+    real_json_loads = trimming_mod.json.loads
+    recursion_calls = 0
+
+    def _raise_recursion_on_deep(raw: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal recursion_calls
+        if raw == deeply_nested_json:
+            recursion_calls += 1
+            raise RecursionError('maximum recursion depth exceeded')
+        return real_json_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(trimming_mod.json, 'loads', _raise_recursion_on_deep)
+    recursion_history: list[ModelMessage] = [
+        user_req('inspect deeply nested json'),
+        ModelResponse(parts=[ToolCallPart(tool_name='catalog', args={}, tool_call_id='c_recursion')]),
+        ModelRequest(
+            parts=[ToolReturnPart(tool_name='catalog', content=deeply_nested_json, tool_call_id='c_recursion')]),
+    ]
+    trimmed_rec, window_rec = prepare_model_history(recursion_history, system_prompt=SYSTEM, limits=limits)
+    assert recursion_calls == 1
+    rec_req = trimmed_rec[-1]
+    assert isinstance(rec_req, ModelRequest)
+    part_rec = rec_req.parts[0]
+    assert isinstance(part_rec, ToolReturnPart) and isinstance(part_rec.content, str)
+    assert len(part_rec.content) <= limit
+    assert '…[truncated ' in part_rec.content
+    rec_tool_msgs = [m for m in window_rec.messages if m.get('role') == 'tool']
+    assert [m['content'] for m in rec_tool_msgs] == [part_rec.content]
+    assert trim_model_messages(trimmed_rec, system_prompt=SYSTEM, limits=limits) == trimmed_rec
 
 
 def test_tool_return_truncation_is_idempotent_and_matches_context_window() -> None:

@@ -41,14 +41,14 @@ class ImageUrlContentPart(TypedDict):
 
 
 class ImageUrlLike(Protocol):
-    """Structural contract for URL-based image attachments (e.g. ``pydantic_ai.messages.ImageUrl``)."""
+    """Structural static-typing contract for URL-based image attachments (see ``MultimodalContentItem``)."""
 
     @property
     def url(self) -> str: ...
 
 
 class BinaryContentLike(Protocol):
-    """Structural contract for binary media attachments (e.g. ``pydantic_ai.messages.BinaryContent``)."""
+    """Structural static-typing contract for binary media attachments (see ``MultimodalContentItem``)."""
 
     @property
     def data(self) -> bytes | bytearray | memoryview: ...
@@ -57,6 +57,10 @@ class BinaryContentLike(Protocol):
     def media_type(self) -> str: ...
 
 
+# CONTRACT: ImageUrlLike and BinaryContentLike are structural Protocols for static type checking;
+# the runtime accepts native ``pydantic_ai.messages.ImageUrl`` / ``BinaryContent`` instances and
+# OpenAI-style ``'text'`` / ``'image_url'`` mappings, not arbitrary custom classes
+# (enforced by :func:`~det_spine.domain.validate_initial_messages`).
 type MultimodalContentItem = (
         str
         | TextContentPart

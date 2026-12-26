@@ -121,13 +121,13 @@ async def test_activated_tools_scoping_and_hidden_tool_unknown_redaction(
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Only deferred toolset members can be activated; disallowed activations log WARNING; hidden tools fail as UNKNOWN_TOOL."""
+    """Only deferred toolset members can be activated; disallowed activations log a deterministically sorted WARNING; hidden tools fail as UNKNOWN_TOOL."""
 
     async def _discover_fn(value: str = 'ok') -> ToolOutput:
         del value
         return ToolOutput(
             content='activated',
-            activate_tools=('deferred_entity', 'nonexistent_tool', 'native_echo'),
+            activate_tools={'deferred_entity', 'nonexistent_tool', 'native_echo'},  # type: ignore[arg-type]
         )
 
     native_echo = make_tool('native_echo')
@@ -194,11 +194,10 @@ async def test_activated_tools_scoping_and_hidden_tool_unknown_redaction(
         ['native_echo', 'discover', 'deferred_entity'],
     ]
 
-    # Disallowed activation attempts ('nonexistent_tool', 'native_echo') must log WARNING.
+    # Disallowed activation attempts ('native_echo', 'nonexistent_tool') must log WARNING in deterministic sorted order.
     warnings_logged = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings_logged) == 1
-    assert 'nonexistent_tool' in warnings_logged[0].message
-    assert 'native_echo' in warnings_logged[0].message
+    assert "disallowed=['native_echo', 'nonexistent_tool']" in warnings_logged[0].message
 
     # Step 1 premature call to hidden deferred_entity is redacted in Trace.step() and Trace.tool().
     assert res.trace_path is not None

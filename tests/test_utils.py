@@ -1,5 +1,6 @@
 """Unit tests for shared internal helpers in det_spine._utils."""
 import functools
+import logging
 import re
 from collections.abc import Iterator, Mapping
 
@@ -340,3 +341,23 @@ def test_get_header_ci_non_mapping_objects_and_errors():
     assert get_header_ci(_RaisingItemsMapping(), 'Retry-After') is None
     assert get_header_ci(_NonCallableGet(), 'Retry-After') is None
     assert get_header_ci(object(), 'Retry-After') is None
+
+
+def test_get_header_ci_falls_back_to_items_when_get_raises(caplog: pytest.LogCaptureFixture) -> None:
+    """get_header_ci falls back to .items() and logs at DEBUG when .get() raises."""
+
+    class _BrokenGetHeaders:
+        def get(self, key: str) -> str | None:
+            raise RuntimeError(f'broken get for {key}')
+
+        def items(self) -> list[tuple[str, str]]:
+            return [('x-should-retry', 'false')]
+
+    with caplog.at_level(logging.DEBUG, logger='det_spine._utils'):
+        value = get_header_ci(_BrokenGetHeaders(), 'x-should-retry')
+
+    assert value == 'false'
+    assert any(
+        record.levelno == logging.DEBUG and '.get() lookup failed' in record.getMessage()
+        for record in caplog.records
+    )

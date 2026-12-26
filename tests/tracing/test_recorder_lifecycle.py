@@ -17,12 +17,12 @@ import det_spine
 import det_spine.tracing as tracing_mod
 import det_spine.tracing.recorder as recorder_mod
 import det_spine.tracing.retention as retention_mod
-from det_spine import TRACE_SCHEMA_VERSION, AgentService, Trace, TraceWriter
+from det_spine import TRACE_SCHEMA_VERSION, AgentService, Budget, TerminationReason, Trace, TraceWriter
 from det_spine._utils import stable_hash
 from det_spine.tracing import MAX_FILE_BYTES
 
 # ---------------------------------------------------------------------------
-# Lifecycle: close / context manager / t='start'
+# Lifecycle: close / finished / context manager / t='start'
 # ---------------------------------------------------------------------------
 
 def test_close_is_idempotent(trace_writer):
@@ -33,6 +33,59 @@ def test_close_is_idempotent(trace_writer):
 
     t.close()  # must not raise
     assert t.closed is True
+
+
+def test_trace_finished_state_transitions(trace_writer):
+    """Trace.finished latches True on active finish() (including cap-on-finish) and stays False on inactive traces."""
+    budget = Budget(limits=make_budget_limits(max_seconds=60.0, max_tokens=1000, max_cost=1.0))
+
+    # (A) Active trace: False before finish(), True after finish() and after close()
+    t_active = Trace(trace_writer)
+    try:
+        assert t_active.finished is False
+        t_active.finish(TerminationReason.DONE, budget, 'ok')
+        assert t_active.finished is True
+        t_active.close()
+        assert t_active.finished is True
+    finally:
+        t_active.close()
+
+    # (B) Active trace where the finish() record itself exceeds max_file_bytes: finished still latches True
+    t_cap_on_finish = Trace(trace_writer, max_file_bytes=50)
+    try:
+        assert t_cap_on_finish.finished is False
+        t_cap_on_finish.finish(TerminationReason.DONE, budget, 'ok')
+        assert t_cap_on_finish.finished is True
+        assert t_cap_on_finish._capped is True
+        assert [r['t'] for r in t_cap_on_finish.records()] == ['truncated_at_bytes']
+    finally:
+        t_cap_on_finish.close()
+
+    # (C) No-op Trace(None): finish() leaves finished=False
+    t_noop = Trace(None)
+    try:
+        assert t_noop.finished is False
+        t_noop.finish(TerminationReason.DONE, budget, 'ok')
+        assert t_noop.finished is False
+    finally:
+        t_noop.close()
+
+    # (D) Closed trace: finish() after close() leaves finished=False
+    t_closed = Trace(trace_writer)
+    t_closed.close()
+    t_closed.finish(TerminationReason.DONE, budget, 'ok')
+    assert t_closed.finished is False
+
+    # (E) Previously capped trace (_capped=True before finish()): finish() leaves finished=False
+    t_prev_capped = Trace(trace_writer, max_file_bytes=50)
+    try:
+        t_prev_capped._write({'t': 'evt', 'pad': 'x' * 100})
+        assert t_prev_capped._capped is True
+        assert t_prev_capped.finished is False
+        t_prev_capped.finish(TerminationReason.DONE, budget, 'ok')
+        assert t_prev_capped.finished is False
+    finally:
+        t_prev_capped.close()
 
 
 def test_write_after_close_is_noop(trace_writer):
@@ -456,6 +509,34 @@ def test_exit_with_exception_writes_hashed_unexpected_error_without_raw_text(
     assert unexpected[0]['message_chars'] == len(raw_msg)
 
 
+@pytest.mark.parametrize(
+    'exc_factory',
+    [
+        lambda: RuntimeError('post-finish boom'),
+        lambda: asyncio.CancelledError(),
+    ],
+    ids=['runtime_error', 'cancelled_error'],
+)
+def test_exit_with_exception_after_finish_does_not_append_unexpected_error(
+        trace_writer, exc_factory,
+):
+    """Exiting ``with trace:`` with an exception or CancelledError after finish() leaves t='finish' as the last record."""
+    budget = Budget(limits=make_budget_limits(max_seconds=60.0, max_tokens=1000, max_cost=1.0))
+    exc = exc_factory()
+
+    with pytest.raises(type(exc)):
+        with Trace(trace_writer) as t:
+            t.finish(TerminationReason.DONE, budget, 'ok')
+            assert t.finished is True
+            raise exc
+
+    assert t.closed is True
+    assert t.finished is True
+    records = t.records()
+    assert [r['t'] for r in records] == ['start', 'finish']
+    assert records[-1]['t'] == 'finish'
+
+
 @pytest.mark.parametrize('use_disk', [True, False], ids=['disk', 'noop'])
 def test_exit_does_not_mask_original_exception(trace_writer, use_disk):
     """__exit__ returns None for both disk and no-op traces: the original exception propagates unchanged."""
@@ -529,7 +610,7 @@ def test_ts_is_iso8601_utc(trace_writer):
 
 
 def test_unicode_preserved_and_non_json_objects_coerced_to_str(tmp_path, trace_writer):
-    """ensure_ascii=False preserves Unicode verbatim and default=str serializes non-JSON types."""
+    """ensure_ascii_False preserves Unicode verbatim and default=str serializes non-JSON types."""
     t = Trace(trace_writer)
     try:
         sample_path = tmp_path / 'nested' / 'artifact.txt'
@@ -545,6 +626,21 @@ def test_unicode_preserved_and_non_json_objects_coerced_to_str(tmp_path, trace_w
         assert record['path'] == str(sample_path)
     finally:
         t.close()
+
+
+def test_records_raises_json_decode_error_on_truncated_last_line(trace_writer):
+    """Trace.records() enforces strict JSONL parsing and raises json.JSONDecodeError on a truncated tail line."""
+    with Trace(trace_writer) as t:
+        t._write({'t': 'ok'})
+
+    assert trace_writer.flush()
+    assert t.path is not None
+
+    with t.path.open('a', encoding='utf-8') as fh:
+        fh.write('{"t": "step"')
+
+    with pytest.raises(json.JSONDecodeError):
+        t.records()
 
 
 # ---------------------------------------------------------------------------
