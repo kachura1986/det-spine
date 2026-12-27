@@ -1,4 +1,5 @@
 """Contract tests for LLM error classification, transient retries, accounting failures, and malformed tool call envelopes."""
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -181,13 +182,15 @@ async def test_transient_retry_suppressed_on_max_steps_1_and_low_retry_budget(
 
 
 # ---------------------------------------------------------------------------
-# Accounting failure & malformed tool call envelopes
+# Accounting & normalization failures, plus malformed tool call envelopes
 # ---------------------------------------------------------------------------
 
 async def test_record_llm_failure_hard_fails_without_retry_and_drops_answer(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Budget.record_llm failure terminates with LLM_ERROR without retrying and never emits an unbilled answer."""
+    """Budget.record_llm failure terminates with LLM_ERROR, logs 'Failed to record LLM usage.', and never emits an unbilled answer."""
 
     def _fail_record(self: Budget, in_tokens: int, out_tokens: int, cost: float) -> None:
         raise httpx2.ConnectError('usage store unavailable')
@@ -198,12 +201,13 @@ async def test_record_llm_failure_hard_fails_without_retry_and_drops_answer(
         tools=[],
     )
 
-    res, records, _, spy = await run_contract_scenario(
-        tmp_path=tmp_path,
-        steps=[ScriptStep(text='must be dropped', in_tokens=50, out_tokens=20)],
-        config=cfg,
-        tools=[],
-    )
+    with caplog.at_level(logging.ERROR, logger='det_spine.runtime.output'):
+        res, records, _, spy = await run_contract_scenario(
+            tmp_path=tmp_path,
+            steps=[ScriptStep(text='must be dropped', in_tokens=50, out_tokens=20)],
+            config=cfg,
+            tools=[],
+        )
 
     assert res.reason is TerminationReason.LLM_ERROR
     assert res.answer is None
@@ -212,6 +216,57 @@ async def test_record_llm_failure_hard_fails_without_retry_and_drops_answer(
     assert spy.call_count == 1
     assert not any(r.get('kind') == 'llm_retry' for r in records)
     assert any(r.get('kind') == 'llm_error' and r.get('message') == 'ConnectError' for r in records)
+
+    error_logs = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(error_logs) == 1
+    assert 'Failed to record LLM usage.' in error_logs[0].message
+    assert 'Failed to normalize LLM response.' not in error_logs[0].message
+    assert error_logs[0].step == 1
+    assert error_logs[0].run_id == res.run_id
+    assert error_logs[0].exc_info is not None
+    assert error_logs[0].exc_info[0] is httpx2.ConnectError
+
+
+async def test_normalize_model_response_failure_hard_fails_without_retry_and_logs_distinct_error(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """normalize_model_response failure terminates with LLM_ERROR and logs 'Failed to normalize LLM response.' after recording usage."""
+
+    def _fail_normalize(_response: Any) -> Any:
+        raise RuntimeError('normalization exploded')
+
+    monkeypatch.setattr('det_spine.runtime.instrumentation.normalize_model_response', _fail_normalize)
+    cfg = make_agent_config(
+        budget={'max_steps': 4, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
+        tools=[],
+    )
+
+    with caplog.at_level(logging.ERROR, logger='det_spine.runtime.output'):
+        res, records, _, spy = await run_contract_scenario(
+            tmp_path=tmp_path,
+            steps=[ScriptStep(text='unnormalized answer', in_tokens=50, out_tokens=20)],
+            config=cfg,
+            tools=[],
+        )
+
+    assert res.reason is TerminationReason.LLM_ERROR
+    assert res.answer is None
+    assert res.tokens == 70
+    assert res.steps == 1
+    assert spy.call_count == 1
+    assert not any(r.get('kind') == 'llm_retry' for r in records)
+    assert any(r.get('kind') == 'llm_error' and r.get('message') == 'RuntimeError' for r in records)
+
+    error_logs = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(error_logs) == 1
+    assert 'Failed to normalize LLM response.' in error_logs[0].message
+    assert 'Failed to record LLM usage.' not in error_logs[0].message
+    assert error_logs[0].step == 1
+    assert error_logs[0].run_id == res.run_id
+    assert error_logs[0].exc_info is not None
+    assert error_logs[0].exc_info[0] is RuntimeError
 
 
 @pytest.mark.parametrize(

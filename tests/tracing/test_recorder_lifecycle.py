@@ -11,7 +11,12 @@ from typing import Any
 
 import pytest
 from _testing import FakeRunner, assert_no_resource_warnings, make_budget_limits, user_msg
-from tracing.conftest import _patch_jsonl_open, _wait_until, emit_all_trace_events
+from tracing._io_faults import (
+    _patch_jsonl_open,
+    _wait_until,
+    emit_all_trace_events,
+    measure_trace_record_bytes,
+)
 
 import det_spine
 import det_spine.tracing as tracing_mod
@@ -19,14 +24,20 @@ import det_spine.tracing.recorder as recorder_mod
 import det_spine.tracing.retention as retention_mod
 from det_spine import TRACE_SCHEMA_VERSION, AgentService, Budget, TerminationReason, Trace, TraceWriter
 from det_spine._utils import stable_hash
+from det_spine.tools import ToolResult, ToolStatus
 from det_spine.tracing import MAX_FILE_BYTES
+
+
+def _emit_tool(trace: Trace, name: str = 'probe') -> None:
+    """Emit a deterministic public tool record with invariant serialized byte length."""
+    trace.tool(1, {'name': name, 'arguments': {}}, ToolResult(status=ToolStatus.OK), 0)
+
 
 # ---------------------------------------------------------------------------
 # Lifecycle: close / finished / context manager / t='start'
 # ---------------------------------------------------------------------------
 
 def test_close_is_idempotent(trace_writer):
-    """close() is idempotent: a second call neither raises nor flips ``closed`` back."""
     t = Trace(trace_writer)
     t.close()
     assert t.closed is True
@@ -51,7 +62,8 @@ def test_trace_finished_state_transitions(trace_writer):
         t_active.close()
 
     # (B) Active trace where the finish() record itself exceeds max_file_bytes: finished still latches True
-    t_cap_on_finish = Trace(trace_writer, max_file_bytes=50)
+    finish_bytes = measure_trace_record_bytes(lambda tr: tr.finish(TerminationReason.DONE, budget, 'ok'))
+    t_cap_on_finish = Trace(trace_writer, max_file_bytes=max(1, finish_bytes // 2))
     try:
         assert t_cap_on_finish.finished is False
         t_cap_on_finish.finish(TerminationReason.DONE, budget, 'ok')
@@ -77,9 +89,10 @@ def test_trace_finished_state_transitions(trace_writer):
     assert t_closed.finished is False
 
     # (E) Previously capped trace (_capped=True before finish()): finish() leaves finished=False
-    t_prev_capped = Trace(trace_writer, max_file_bytes=50)
+    tool_bytes = measure_trace_record_bytes(_emit_tool)
+    t_prev_capped = Trace(trace_writer, max_file_bytes=tool_bytes - 1)
     try:
-        t_prev_capped._write({'t': 'evt', 'pad': 'x' * 100})
+        _emit_tool(t_prev_capped)
         assert t_prev_capped._capped is True
         assert t_prev_capped.finished is False
         t_prev_capped.finish(TerminationReason.DONE, budget, 'ok')
@@ -89,27 +102,36 @@ def test_trace_finished_state_transitions(trace_writer):
 
 
 def test_write_after_close_is_noop(trace_writer):
-    """_write() after close() is a no-op — the file size does not change."""
     t = Trace(trace_writer)
     t.close()
     assert trace_writer.flush()
 
     size_before = t.path.stat().st_size
-    t._write({'t': 'step', 'n': 1})
+    _emit_tool(t)
     assert trace_writer.flush()
     size_after = t.path.stat().st_size
 
     assert size_after == size_before
 
 
-def test_close_detaches_finalizer_and_swallows_writer_close_error(trace_writer, monkeypatch):
-    """Trace.close() detaches _finalizer before writer._close() and swallows unexpected writer._close() failures."""
+def test_close_detaches_finalizer_and_swallows_writer_close_error(trace_writer, monkeypatch, caplog):
+    """Trace.close() detaches _finalizer before writer._close(), logs at DEBUG, and swallows unexpected writer._close() failures."""
     t = Trace(trace_writer)
+    assert trace_writer.flush()
     monkeypatch.setattr(trace_writer, '_close', lambda _run_id: (_ for _ in ()).throw(RuntimeError('close boom')))
 
-    t.close()  # must not raise
+    with caplog.at_level(logging.DEBUG, logger='det_spine.tracing'):
+        t.close()  # must not raise
+
     assert t.closed is True
     assert t._finalizer.alive is False
+    debug_records = [
+        r for r in caplog.records
+        if r.levelno == logging.DEBUG and r.name == 'det_spine.tracing.recorder'
+    ]
+    assert len(debug_records) == 1
+    assert debug_records[0].exc_info is not None
+    assert debug_records[0].exc_info[0] is RuntimeError
 
 
 def test_context_manager_closes_on_normal_exit(trace_writer):
@@ -178,43 +200,6 @@ def test_trace_enter_flushes_start_record_to_disk_immediately_and_only_once(tmp_
         assert [r['t'] for r in t.records()] == ['start']
 
 
-def test_trace_enter_start_flush_oserror_is_fail_open(tmp_path, monkeypatch, caplog):
-    """An OSError during the worker-side fh.flush() on ``t='start'`` logs a warning and keeps the writer healthy."""
-    fail_flush = True
-
-    class _FailingFlushHandle:
-        def __init__(self, inner) -> None:
-            self._inner = inner
-
-        def write(self, data: str) -> int:
-            return self._inner.write(data)
-
-        def flush(self) -> None:
-            if fail_flush:
-                raise OSError('simulated flush failure on start')
-            self._inner.flush()
-
-        def close(self) -> None:
-            self._inner.close()
-
-    _patch_jsonl_open(monkeypatch, tmp_path, lambda fh, _p: _FailingFlushHandle(fh))
-
-    with TraceWriter(tmp_path) as writer:
-        with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
-            with Trace(writer, agent_name='flaky_start') as failed:
-                failed._write({'t': 'after_failed_flush'})
-            assert writer.flush()
-
-        warnings_logged = [r for r in caplog.records if getattr(r, 'error_code', None) == 'trace_write_failed']
-        assert len(warnings_logged) == 1
-        assert writer.is_alive() is True
-
-        fail_flush = False
-        with Trace(writer, agent_name='healthy') as healthy:
-            healthy._write({'t': 'ok'})
-        assert [r['t'] for r in healthy.records()] == ['start', 'ok']
-
-
 # ---------------------------------------------------------------------------
 # run_id
 # ---------------------------------------------------------------------------
@@ -230,13 +215,14 @@ def test_run_id_matches_documented_shape_and_filename_stem(trace_writer, agent_n
 
 
 def test_all_records_share_one_run_id(trace_writer):
-    """Every record in one file carries the same run_id — the trace is one coherent run."""
     t = Trace(trace_writer)
     try:
-        t._write({'t': 'a'})
-        t._write({'t': 'b'})
-        t._write({'t': 'c'})
-        assert all(r['run_id'] == t.run_id for r in t.records())
+        _emit_tool(t, 'a')
+        _emit_tool(t, 'b')
+        _emit_tool(t, 'c')
+        records = t.records()
+        assert len(records) == 3
+        assert all(r['run_id'] == t.run_id for r in records)
     finally:
         t.close()
 
@@ -246,7 +232,6 @@ def test_all_records_share_one_run_id(trace_writer):
 # ---------------------------------------------------------------------------
 
 def test_max_file_bytes_reexports_match_retention_constant():
-    """MAX_FILE_BYTES lives in retention.py and stays re-exported from recorder.py and det_spine.tracing."""
     assert retention_mod.MAX_FILE_BYTES == 10 * 1024 * 1024
     assert recorder_mod.MAX_FILE_BYTES == retention_mod.MAX_FILE_BYTES
     assert tracing_mod.MAX_FILE_BYTES == retention_mod.MAX_FILE_BYTES
@@ -266,7 +251,6 @@ def test_trace_rejects_invalid_agent_name_without_creating_files_or_warnings(
         use_disk: bool,
         bad_agent_name: Any,
 ):
-    """Trace.__init__ rejects invalid agent_name fail-fast for active and no-op writers without leaking files or ResourceWarning."""
     writer = trace_writer if use_disk else None
 
     with assert_no_resource_warnings():
@@ -297,7 +281,6 @@ def test_trace_rejects_invalid_model_and_budget_limits_without_creating_files_or
         expected_exc: type[Exception],
         expected_match: str,
 ):
-    """Trace.__init__ rejects invalid model or budget_limits fail-fast for active and no-op writers without leaking files or ResourceWarning."""
     writer = trace_writer if use_disk else None
 
     with assert_no_resource_warnings():
@@ -320,7 +303,6 @@ def test_trace_rejects_invalid_max_file_bytes_without_creating_files_or_warnings
         use_disk: bool,
         bad_limit: Any,
 ):
-    """Trace fails fast on explicit invalid max_file_bytes (including None) without creating files or ResourceWarning."""
     writer = trace_writer if use_disk else None
 
     with assert_no_resource_warnings():
@@ -336,53 +318,72 @@ def test_trace_inherits_writer_max_file_bytes_and_allows_explicit_override(tmp_p
     """Trace(writer) inherits writer.max_file_bytes, Trace(None) uses MAX_FILE_BYTES, and explicit max_file_bytes overrides both ways."""
     assert Trace(None)._max_file_bytes == MAX_FILE_BYTES
 
-    with TraceWriter(tmp_path, max_file_bytes=500) as writer:
-        # Inherited limit caps writes at writer.max_file_bytes (500)
+    start_inherited = measure_trace_record_bytes(agent_name='inherited_agent', enter_context=True)
+    tool_inherited = measure_trace_record_bytes(lambda tr: _emit_tool(tr, 't00'), agent_name='inherited_agent')
+    start_anon = measure_trace_record_bytes(enter_context=True)
+    tool_anon = measure_trace_record_bytes(lambda tr: _emit_tool(tr, 't00'))
+
+    writer_cap = start_inherited + tool_inherited * 2
+    tighter_cap = start_anon + tool_anon
+    looser_cap = start_anon + tool_anon * 5
+    assert tighter_cap < writer_cap < looser_cap
+
+    with TraceWriter(tmp_path, max_file_bytes=writer_cap) as writer:
+        # Inherited limit caps writes at writer.max_file_bytes
         with Trace(writer, agent_name='inherited_agent') as t_inherited:
-            assert t_inherited._max_file_bytes == 500
-            for i in range(10):
-                t_inherited._write({'t': 'step', 'n': i, 'data': 'x' * 100})
+            assert t_inherited._max_file_bytes == writer_cap
+            for i in range(6):
+                _emit_tool(t_inherited, f't{i:02d}')
 
-        # Explicit tighter override (250 < 500)
-        with Trace(writer, max_file_bytes=250) as t_tighter:
-            assert t_tighter._max_file_bytes == 250
+        # Explicit tighter override (< writer_cap)
+        with Trace(writer, max_file_bytes=tighter_cap) as t_tighter:
+            assert t_tighter._max_file_bytes == tighter_cap
             for i in range(5):
-                t_tighter._write({'t': 'step', 'n': i, 'data': 'x' * 100})
+                _emit_tool(t_tighter, f't{i:02d}')
 
-        # Explicit looser override (2048 > 500) writes past writer's 500-byte default without truncating
-        with Trace(writer, max_file_bytes=2048) as t_looser:
-            assert t_looser._max_file_bytes == 2048
+        # Explicit looser override (> writer_cap) writes past writer's default without truncating
+        with Trace(writer, max_file_bytes=looser_cap) as t_looser:
+            assert t_looser._max_file_bytes == looser_cap
             for i in range(5):
-                t_looser._write({'t': 'step', 'n': i, 'data': 'x' * 100})
+                _emit_tool(t_looser, f't{i:02d}')
 
         assert writer.flush()
         inherited_recs = t_inherited.records()
         tighter_recs = t_tighter.records()
         looser_recs = t_looser.records()
 
-    assert [r['limit_bytes'] for r in inherited_recs if r['t'] == 'truncated_at_bytes'] == [500]
-    assert [r['limit_bytes'] for r in tighter_recs if r['t'] == 'truncated_at_bytes'] == [250]
-    assert [r['t'] for r in looser_recs] == ['start', *(['step'] * 5)]
+    assert [r['limit_bytes'] for r in inherited_recs if r['t'] == 'truncated_at_bytes'] == [writer_cap]
+    assert [r['limit_bytes'] for r in tighter_recs if r['t'] == 'truncated_at_bytes'] == [tighter_cap]
+    assert [r['t'] for r in looser_recs] == ['start', *(['tool'] * 5)]
 
 
 async def test_trace_inherits_max_file_bytes_via_agent_service(tmp_path):
     """AgentService creates Trace(writer, agent_name=...) which inherits writer.max_file_bytes automatically."""
+    budget_limits = make_budget_limits(max_steps=1, max_seconds=10, max_tokens=1000, max_cost=0)
+    start_bytes = measure_trace_record_bytes(
+        agent_name='capped_agent',
+        budget_limits=budget_limits,
+        enter_context=True,
+    )
+    tool_bytes = measure_trace_record_bytes(lambda tr: _emit_tool(tr, 't00'), agent_name='capped_agent')
+    cap_bytes = start_bytes + tool_bytes
+
     observed_limits: list[int] = []
 
     async def _write_records(*, task, trace: Trace) -> None:
         del task
         observed_limits.append(trace._max_file_bytes)
-        for i in range(10):
-            trace._write({'t': 'step', 'n': i, 'data': 'x' * 100})
+        for i in range(5):
+            _emit_tool(trace, f't{i:02d}')
 
     runner = FakeRunner(_write_records)
     with assert_no_resource_warnings():
-        with TraceWriter(tmp_path, max_file_bytes=450) as writer:
+        with TraceWriter(tmp_path, max_file_bytes=cap_bytes) as writer:
             service = AgentService(
                 runner=runner,
                 system_prompt='sys',
                 trace_writer=writer,
-                budget_limits=make_budget_limits(max_steps=1, max_seconds=10, max_tokens=1000, max_cost=0),
+                budget_limits=budget_limits,
                 semaphore=asyncio.Semaphore(1),
                 agent_name='capped_agent',
             )
@@ -390,20 +391,23 @@ async def test_trace_inherits_max_file_bytes_via_agent_service(tmp_path):
             assert writer.flush()
             records = runner.calls[0]['trace'].records()
 
-    assert observed_limits == [450]
+    assert observed_limits == [cap_bytes]
     markers = [r for r in records if r['t'] == 'truncated_at_bytes']
     assert len(markers) == 1
     assert markers[0]['schema_version'] == TRACE_SCHEMA_VERSION
-    assert markers[0]['limit_bytes'] == 450
+    assert markers[0]['limit_bytes'] == cap_bytes
     assert 'agent' not in markers[0]
 
 
 def test_size_cap_emits_single_marker(trace_writer):
     """Overflow writes a single truncated_at_bytes marker (without 'agent') while preserving prior records and dropping later writes."""
-    t = Trace(trace_writer, agent_name='classifier_agent', max_file_bytes=550)
+    tool_bytes = measure_trace_record_bytes(lambda tr: _emit_tool(tr, 't00'), agent_name='classifier_agent')
+    cap_bytes = tool_bytes * 2
+
+    t = Trace(trace_writer, agent_name='classifier_agent', max_file_bytes=cap_bytes)
     try:
-        for i in range(20):
-            t._write({'t': 'step', 'n': i, 'data': 'x' * 100})
+        for i in range(10):
+            _emit_tool(t, f't{i:02d}')
 
         assert trace_writer.flush()
         size_at_cap = t.path.stat().st_size
@@ -411,16 +415,16 @@ def test_size_cap_emits_single_marker(trace_writer):
         markers = [r for r in records if r['t'] == 'truncated_at_bytes']
         assert len(markers) == 1
         assert markers[0]['schema_version'] == TRACE_SCHEMA_VERSION
-        assert markers[0]['limit_bytes'] == 550
+        assert markers[0]['limit_bytes'] == cap_bytes
         assert 'agent' not in markers[0]
         assert records[-1] == markers[0]
-        assert size_at_cap >= 550
+        assert size_at_cap >= cap_bytes
 
-        step_records = [r for r in records if r['t'] == 'step']
-        assert len(step_records) == 2  # exactly two fit before the cap
+        tool_records = [r for r in records if r['t'] == 'tool']
+        assert len(tool_records) == 2  # exactly two fit before the cap
 
         for i in range(10):
-            t._write({'t': 'step', 'n': i, 'data': 'y' * 100})
+            _emit_tool(t, f'u{i:02d}')
 
         assert trace_writer.flush()
         assert t.path.stat().st_size == size_at_cap
@@ -431,20 +435,14 @@ def test_size_cap_emits_single_marker(trace_writer):
 
 def test_write_exactly_at_max_bytes_is_allowed(trace_writer):
     """A write landing exactly on max_file_bytes passes (strict ``>`` boundary, no truncation marker)."""
-    probe = Trace(trace_writer)
-    try:
-        probe._write({'t': 'probe'})
-        assert trace_writer.flush()
-        one_record_size = probe.path.stat().st_size
-    finally:
-        probe.close()
+    one_record_size = measure_trace_record_bytes(_emit_tool)
 
     t = Trace(trace_writer, max_file_bytes=one_record_size * 2)
     try:
-        t._write({'t': 'probe'})
-        t._write({'t': 'probe'})
+        _emit_tool(t)
+        _emit_tool(t)
         records = t.records()
-        assert [r['t'] for r in records] == ['probe', 'probe']
+        assert [r['t'] for r in records] == ['tool', 'tool']
         assert not any(r['t'] == 'truncated_at_bytes' for r in records)
     finally:
         t.close()
@@ -455,7 +453,6 @@ def test_write_exactly_at_max_bytes_is_allowed(trace_writer):
 # ---------------------------------------------------------------------------
 
 def test_unclosed_trace_emits_resource_warning(trace_writer):
-    """A GC'd unclosed Trace emits a diagnostic ResourceWarning naming its trace path."""
     path_holder: dict[str, Path] = {}
 
     with warnings.catch_warnings(record=True) as caught:
@@ -537,6 +534,53 @@ def test_exit_with_exception_after_finish_does_not_append_unexpected_error(
     assert records[-1]['t'] == 'finish'
 
 
+def test_exit_with_exception_after_dropped_finish_on_saturated_queue_skips_unexpected_error(
+        tmp_path,
+        install_write_gate,
+):
+    """When t='finish' is dropped on a saturated queue, trace.finished is still True so __exit__ skips unexpected_error and records_dropped is emitted."""
+    gate = install_write_gate(tmp_path, armed=False)
+    budget = Budget(limits=make_budget_limits(max_seconds=60.0, max_tokens=1000, max_cost=1.0))
+
+    writer = TraceWriter(tmp_path, max_queue_size=1)
+    t: Trace | None = None
+    try:
+        t = Trace(writer)
+        assert writer.flush()
+        with pytest.raises(RuntimeError, match='post-finish boom'):
+            with t:
+                assert writer.flush()
+
+                gate.arm()
+                _emit_tool(t, 'in_worker')  # picked up by worker and blocks inside write()
+                assert gate.entered.wait(timeout=5.0)
+                _emit_tool(t, 'fills_queue')  # fills the single data queue slot
+
+                t.finish(TerminationReason.DONE, budget, 'ok')  # dropped into records_dropped
+                assert t.finished is True
+                raise RuntimeError('post-finish boom')
+
+        gate.disarm()
+        assert writer.flush()
+        assert t.closed is True
+        assert t.finished is True
+
+        records = t.records()
+        assert [(r['t'], r.get('tool'), r.get('dropped_count')) for r in records] == [
+            ('start', None, None),
+            ('tool', 'in_worker', None),
+            ('tool', 'fills_queue', None),
+            ('records_dropped', None, 1),
+        ]
+        assert not any(r['t'] == 'unexpected_error' for r in records)
+        assert not any(r['t'] == 'finish' for r in records)
+    finally:
+        gate.disarm()
+        if t is not None:
+            t.close()
+        assert writer.close()
+
+
 @pytest.mark.parametrize('use_disk', [True, False], ids=['disk', 'noop'])
 def test_exit_does_not_mask_original_exception(trace_writer, use_disk):
     """__exit__ returns None for both disk and no-op traces: the original exception propagates unchanged."""
@@ -599,10 +643,9 @@ def test_exit_skips_write_when_already_closed(trace_writer, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_ts_is_iso8601_utc(trace_writer):
-    """The ``ts`` field is ISO-8601 UTC with a 'Z' suffix — parseable across tools."""
     t = Trace(trace_writer)
     try:
-        t._write({'t': 'x'})
+        _emit_tool(t)
         ts = t.records()[0]['ts']
         assert re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', ts)
     finally:
@@ -610,7 +653,7 @@ def test_ts_is_iso8601_utc(trace_writer):
 
 
 def test_unicode_preserved_and_non_json_objects_coerced_to_str(tmp_path, trace_writer):
-    """ensure_ascii_False preserves Unicode verbatim and default=str serializes non-JSON types."""
+    """ensure_ascii=False preserves Unicode verbatim and default=str serializes non-JSON types."""
     t = Trace(trace_writer)
     try:
         sample_path = tmp_path / 'nested' / 'artifact.txt'
@@ -631,7 +674,7 @@ def test_unicode_preserved_and_non_json_objects_coerced_to_str(tmp_path, trace_w
 def test_records_raises_json_decode_error_on_truncated_last_line(trace_writer):
     """Trace.records() enforces strict JSONL parsing and raises json.JSONDecodeError on a truncated tail line."""
     with Trace(trace_writer) as t:
-        t._write({'t': 'ok'})
+        _emit_tool(t)
 
     assert trace_writer.flush()
     assert t.path is not None

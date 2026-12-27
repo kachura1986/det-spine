@@ -31,7 +31,7 @@ from det_spine import (
     Unset,
     build_agent_services,
 )
-from det_spine.domain import PostconditionInput, PostconditionSpec
+from det_spine.domain import PostconditionInput
 from det_spine.runtime.finalizer import FINALIZE_ANCHOR
 
 _FAST_RETRY_SETTINGS = RetrySettings(backoff_seconds=0.01, min_timeout_seconds=0.01)
@@ -62,7 +62,7 @@ class EngineSpy:
     infos: list[AgentInfo] = field(default_factory=list)
 
 
-def _make_scripted_pydantic_model(
+def make_scripted_pydantic_model(
         settings: ModelSettings,
         steps: Sequence[ScriptStep],
         *,
@@ -194,10 +194,6 @@ async def run_contract_scenario(
         service_postcondition_name: str | None = None,
         run_postcondition: PostconditionInput | None | Unset = UNSET,
         run_postcondition_name: str | None = None,
-        semaphore: asyncio.Semaphore | None = None,
-        queue_timeout_seconds: float | None = None,
-        trace_enabled: bool = True,
-        provider: str | None = 'openai',
 ) -> tuple[AgentResult, list[dict[str, Any]], str, EngineSpy]:
     """Execute a scripted scenario on PydanticAgentRunner and return ``(result, records, raw_jsonl, spy)``."""
     if finalize_step is not None and finalize_steps is not None:
@@ -213,51 +209,29 @@ async def run_contract_scenario(
     spy = EngineSpy()
 
     def _model_factory(settings: ModelSettings) -> FunctionModel:
-        return _make_scripted_pydantic_model(settings, steps, finalize_steps=resolved_finalize, spy=spy)
+        return make_scripted_pydantic_model(settings, steps, finalize_steps=resolved_finalize, spy=spy)
 
     postconditions_catalog: dict[str, PostconditionInput] | None = None
     if service_postcondition is not None:
-        if service_postcondition_name is not None:
-            rule_key = service_postcondition_name
-        elif isinstance(service_postcondition, PostconditionSpec) and service_postcondition.name is not None:
-            rule_key = service_postcondition.name
-        else:
-            rule_key = 'default_rule'
-        postconditions_catalog = {rule_key: service_postcondition}
-        cfg = cfg.model_copy(update={'postcondition': rule_key})
-
-    def _build_services(writer: TraceWriter | None) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {
-            'model_factory': _model_factory,
-            'provider': provider,
-            'trace_writer': writer,
-            'tools': tools,
-            'postconditions': postconditions_catalog,
-            'queue_timeout_seconds': queue_timeout_seconds,
-        }
-        if semaphore is not None:
-            kwargs['semaphore'] = semaphore
-        else:
-            kwargs['max_concurrent_runs'] = 1
-
-        return build_agent_services({'agent': cfg}, **kwargs)
+        assert service_postcondition_name is not None, (
+            'service_postcondition_name is required when service_postcondition is provided'
+        )
+        postconditions_catalog = {service_postcondition_name: service_postcondition}
+        cfg = cfg.model_copy(update={'postcondition': service_postcondition_name})
 
     messages = dialog if dialog is not None else [user_msg('ping')]
-
-    if not trace_enabled:
-        with assert_no_resource_warnings():
-            services = _build_services(None)
-            result = await services['agent'].run(
-                messages,
-                postcondition=run_postcondition,
-                postcondition_name=run_postcondition_name,
-            )
-        return result, [], '', spy
-
     runs_dir = tmp_path / 'runs'
     with assert_no_resource_warnings():
         with TraceWriter(runs_dir) as writer:
-            services = _build_services(writer)
+            services = build_agent_services(
+                {'agent': cfg},
+                model_factory=_model_factory,
+                provider='openai',
+                trace_writer=writer,
+                tools=tools,
+                postconditions=postconditions_catalog,
+                max_concurrent_runs=1,
+            )
             result = await services['agent'].run(
                 messages,
                 postcondition=run_postcondition,

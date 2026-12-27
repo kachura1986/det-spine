@@ -4,7 +4,6 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal
 
-import httpx2
 import pytest
 from _testing import (
     EchoArgs,
@@ -14,7 +13,6 @@ from _testing import (
     make_agent_config,
     make_budget_limits,
     make_task,
-    make_text_model,
     read_jsonl,
     user_msg,
     write_agents_yaml,
@@ -34,7 +32,6 @@ from det_spine import (
     Finalization,
     ModelSettings,
     PydanticAgentRunner,
-    RetrySettings,
     TerminationReason,
     Tool,
     Trace,
@@ -45,16 +42,11 @@ from det_spine import (
 )
 from det_spine._context import bind_run_id
 from det_spine.domain import StepStartedEvent, ToolStartedEvent
-from det_spine.runtime.retry import execute_with_retry
 
 type _CancelMode = Literal['run', 'stream_cancel', 'stream_break']
 
 
-# ---------------------------------------------------------------------------
-# Per-call request timeout (ModelSettings, ad-hoc runner, YAML finalizer)
-# ---------------------------------------------------------------------------
-
-async def test_per_call_default_timeout_yields_llm_timeout_not_budget_time(
+async def test_per_call_request_timeout_yields_llm_timeout_not_budget_time(
         tmp_path: Path,
 ) -> None:
     """Hitting per-call request_timeout_seconds (configured or on ad-hoc runner) returns LLM_TIMEOUT without retrying."""
@@ -173,10 +165,6 @@ async def test_yaml_request_timeout_seconds_enforced_in_finalizer(tmp_path: Path
     assert fallbacks[0]['message'] == 'llm_timeout'
 
 
-# ---------------------------------------------------------------------------
-# Overall max_seconds expiry and cancellation during transient retry backoff sleep
-# ---------------------------------------------------------------------------
-
 async def test_max_seconds_expiry_during_retry_backoff_skips_second_call(
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -215,78 +203,6 @@ async def test_max_seconds_expiry_during_retry_backoff_skips_second_call(
     assert any(r.get('kind') == 'llm_transient' for r in records)
     assert any(r.get('kind') == 'llm_retry' for r in records)
 
-
-@pytest.mark.parametrize(
-    'transient_exc',
-    [
-        ModelHTTPError(status_code=429, model_name='dummy', body='rate limited'),
-        httpx2.ConnectError('connect failed'),
-    ],
-    ids=['http_429', 'connect_error'],
-)
-async def test_execute_with_retry_cancellation_during_backoff_sleep_propagates_without_second_attempt(
-        monkeypatch: pytest.MonkeyPatch,
-        transient_exc: Exception,
-) -> None:
-    """Cancelling execute_with_retry() during asyncio.sleep(backoff) propagates CancelledError without a second attempt."""
-    backoff_entered = asyncio.Event()
-    observed_delays: list[float] = []
-    attempts = 0
-    on_retry_calls = 0
-
-    async def _blocking_backoff_sleep(delay: float) -> None:
-        observed_delays.append(delay)
-        backoff_entered.set()
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr('det_spine.runtime.retry.asyncio.sleep', _blocking_backoff_sleep)
-
-    budget = Budget(limits=make_budget_limits(max_steps=4))
-    model = make_text_model('ok', model_name='dummy', repeat_last=True)
-
-    def _before_attempt() -> None:
-        nonlocal attempts
-        attempts += 1
-        budget.steps += 1
-
-    def _on_retry(_exc: Exception, _latency_ms: int) -> None:
-        nonlocal on_retry_calls
-        on_retry_calls += 1
-
-    async def _op(_settings: Any) -> str:
-        raise transient_exc
-
-    task = asyncio.create_task(
-        execute_with_retry(
-            _op,
-            model=model,
-            base_settings=None,
-            budget=budget,
-            retry_settings=RetrySettings(max_retries=2, backoff_seconds=1.0, min_timeout_seconds=1.0),
-            request_timeout_seconds=10.0,
-            provider='openai',
-            log_prefix='Cancel backoff test',
-            before_attempt=_before_attempt,
-            can_retry_extra=budget.can_start_step,
-            on_retry=_on_retry,
-        )
-    )
-
-    await asyncio.wait_for(backoff_entered.wait(), timeout=2.0)
-    task.cancel()
-
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    assert attempts == 1
-    assert budget.steps == 1
-    assert on_retry_calls == 1
-    assert len(observed_delays) == 1 and observed_delays[0] > 0.0
-
-
-# ---------------------------------------------------------------------------
-# External task cancellation across queue, LLM, and tool phases (run & stream)
-# ---------------------------------------------------------------------------
 
 async def _run_cancellation_phases(
         *,

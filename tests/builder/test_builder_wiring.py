@@ -17,11 +17,12 @@ from _testing import (
     write_agents_yaml,
 )
 from pydantic_ai.exceptions import ModelHTTPError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
 import det_spine.builder as builder_mod
+import det_spine.runtime.instrumentation as instrumentation_mod
 from det_spine import (
     AgentQueueTimeoutError,
     Finalization,
@@ -95,6 +96,45 @@ def test_build_agent_services_from_yaml_loads_arbitrary_agent_names(tmp_path: Pa
         max_concurrent_runs=1,
     )
     assert set(services) == {'alpha_agent', 'zeta_agent'}
+
+
+async def test_system_prompt_exact_whitespace_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AgentConfig.system_prompt preserves exact whitespace into Task/prepare_model_history before downstream normalization."""
+    cfg = make_agent_config(system_prompt=' override ')
+    assert cfg.system_prompt == ' override '
+
+    seen_task_prompts: list[str] = []
+    real_prepare_model_history = instrumentation_mod.prepare_model_history
+
+    def _spy_prepare_model_history(messages: Any, *, system_prompt: str, **kwargs: Any) -> Any:
+        seen_task_prompts.append(system_prompt)
+        return real_prepare_model_history(messages, system_prompt=system_prompt, **kwargs)
+
+    monkeypatch.setattr(instrumentation_mod, 'prepare_model_history', _spy_prepare_model_history)
+
+    seen_instructions: list[str] = []
+
+    def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        for msg in messages:
+            if isinstance(msg, ModelRequest) and msg.instructions:
+                seen_instructions.append(msg.instructions)
+        return ModelResponse(
+            parts=[TextPart(content='ok')],
+            usage=RequestUsage(input_tokens=10, output_tokens=5),
+        )
+
+    services = build_agent_services(
+        {'custom_agent': cfg},
+        model_factory=lambda _m: FunctionModel(_handler, model_name='fake'),
+        trace_writer=None,
+        tools=[],
+        max_concurrent_runs=1,
+    )
+
+    await services['custom_agent'].run([user_msg('hi')])
+    assert seen_task_prompts[0] == ' override '
+    assert seen_instructions[0] == 'override'
 
 
 async def test_build_agent_services_defaults_to_base_tools_when_tools_none() -> None:

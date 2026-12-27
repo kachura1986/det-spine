@@ -188,10 +188,10 @@ class Task(BaseModel):
         """
         Construct a ``Task`` from already-validated, deep-snapshotted ``initial_messages``.
 
-        CONTRACT: internal fast path for :class:`~det_spine.service.AgentService` that passes the module-private
-        ``_PREVALIDATED_TOKEN`` sentinel in validation context to skip re-validating and re-snapshotting
-        ``initial_messages`` while preserving ``frozen=True``, ``extra='forbid'``, and all remaining field/model
-        validators.
+        CONTRACT: internal fast path for :meth:`Task.create_async` and :class:`~det_spine.service.AgentService` that
+        passes the module-private ``_PREVALIDATED_TOKEN`` sentinel in validation context to skip re-validating and
+        re-snapshotting ``initial_messages`` while preserving ``frozen=True``, ``extra='forbid'``, and all remaining
+        field/model validators.
         """
         return cls.model_validate(
             {

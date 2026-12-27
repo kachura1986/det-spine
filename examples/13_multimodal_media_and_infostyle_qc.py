@@ -128,7 +128,7 @@ def check_infostyle_blocks(answer: str) -> tuple[bool, str]:
       1. Valid strict JSON schema (`ProductCopyBlocks`).
       2. No newlines (`\\n`, `\\r`) or non-breaking spaces (`\\u00a0`) anywhere in any block.
       3. Character lengths both WITH spaces and WITHOUT spaces within `BLOCK_BOUNDS`.
-      4. `highlights` formatted as 3..4 concise facts joined strictly by `"; "` (no trailing `;`).
+      4. `highlights` formatted as at least 3 distinct concise facts joined strictly by `"; "` (no trailing `;`).
       5. Cross-block non-duplication: no duplicate normalized clauses/sentences and bounded lexical
          overlap across `headline`, `summary`, `highlights`, and `usage_notes`.
     """

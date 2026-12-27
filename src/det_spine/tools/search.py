@@ -189,9 +189,9 @@ class InMemoryBM25SearchBackend:
     Cyrillic ``ё`` -> ``е`` folding, diacritics stripping preserving ``й``, and ``snake_case`` splitting), scores tools
     across weighted fields (``name`` / ``aliases`` x3, ``tags`` x2, ``description`` x1) with exact tokens (x1.0)
     weighted ahead of 4..6 char prefix stems (x0.25) and field lengths computed strictly from real word counts (without
-    stem inflation), drops zero-score candidates, breaks ties deterministically by ``(-score, catalog_index)``,
-    deduplicates, and returns at most ``limit`` tool names. Unsegmented scripts (e.g. CJK) and semantic retrieval
-    require a custom :class:`ToolSearchBackend`.
+    stem inflation), drops zero-score candidates, breaks ties deterministically by ``(-score, catalog_index)``, and
+    returns at most ``limit`` tool names. Unsegmented scripts (e.g. CJK) and semantic retrieval require a custom
+    :class:`ToolSearchBackend`.
 
     Raises:
         ValueError: If ``k1`` is not a non-negative finite number, ``b`` is not a finite number in
@@ -356,7 +356,10 @@ class InMemoryBM25SearchBackend:
 
 
 class _PreselectResolver:
-    """Bounded per-run LRU push resolver backing ``create_tool_search_toolset``."""
+    """
+    Bounded per-toolset LRU push resolver (256 entries keyed by ``(run_id, sha256(query))``) backing
+    ``create_tool_search_toolset``.
+    """
 
     __slots__ = ('_backend', '_allowed', '_limit', '_cache')
 
@@ -416,9 +419,10 @@ def create_tool_search_toolset(
           to this toolset's entity tools, and returns ``ToolOutput(content=..., activate_tools=...)``.
         - When ``preselect_top_k > 0``, attaches an async push resolver that preselects up to
           ``min(preselect_top_k, max_results)`` tools from ``select_ctx.last_user_message`` (skipping
-          backend calls when the latest user message has no text) and memoizes successful results per
-          ``(select_ctx.run_id, sha256(query))`` in a bounded LRU cache so steps 2..N do not repeat
-          backend queries for the same run and user message while transient errors remain uncached.
+          backend calls when the latest user message has no text) and memoizes successful results in a
+          bounded per-toolset LRU cache (256 entries owned by the :class:`Toolset` instance, keyed by
+          ``(select_ctx.run_id, sha256(query))``) so steps 2..N do not repeat backend queries for the
+          same run and user message while transient errors remain uncached.
 
     Args:
         name: Unique toolset name referenced from ``AgentConfig.toolsets``.

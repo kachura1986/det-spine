@@ -249,8 +249,9 @@ def prepare_context(
     validate_non_negative_int(tool_schema_chars, label='tool_schema_chars')
 
     effective_system = system_prompt.strip()
-    if warning:
-        effective_system = f'{effective_system}\n\n{warning.strip()}'
+    stripped_warning = warning.strip() if warning else ''
+    if stripped_warning:
+        effective_system = f'{effective_system}\n\n{stripped_warning}'
 
     after_system = limits.max_estimated_chars - limits.reserved_output_chars - len(effective_system)
     if after_system <= 0:

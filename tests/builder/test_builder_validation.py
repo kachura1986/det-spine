@@ -1,6 +1,7 @@
 """Fail-fast argument, semaphore, postcondition-catalog, and YAML error tests for det_spine.builder."""
 import asyncio
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,16 @@ def _base_builder_kwargs() -> dict[str, Any]:
         trace_writer=None,
         tools=[make_tool('alpha'), make_tool('beta')],
     )
+
+
+def _make_counting_model_factory() -> tuple[Callable[[Any], Any], list[int]]:
+    calls: list[int] = []
+
+    def _factory(_m: Any) -> Any:
+        calls.append(1)
+        return make_text_model('ok')
+
+    return _factory, calls
 
 
 # ---------------------------------------------------------------------------
@@ -65,7 +76,6 @@ def test_build_agent_services_fail_fast_validation(overrides: dict[str, Any], ex
 
 
 def test_build_agent_services_requires_model_factory() -> None:
-    """Omitting model_factory fails fast with ValueError including optional config_source."""
     source_path = Path('/cfg/agents.yaml')
 
     with pytest.raises(ValueError, match=r"'model_factory' is required\.") as exc_info:
@@ -256,7 +266,6 @@ def test_build_agent_services_rejects_postcondition_spec_name_conflict_in_catalo
 
 @pytest.mark.parametrize('bad_key', ['', '   ', '\n\t '])
 def test_build_agent_services_rejects_blank_postcondition_key(bad_key: str) -> None:
-    """Empty or whitespace-only keys in the postconditions catalog fail fast with ValueError."""
     with pytest.raises(ValueError, match='postconditions keys'):
         build_agent_services(
             {'default_agent': make_agent_config(postcondition=None)},
@@ -273,12 +282,7 @@ def test_build_agent_services_rejects_blank_agent_name_before_model_factory_and_
 ) -> None:
     """Blank or non-string agent names fail fast in Phase 1 before invoking model_factory or logging startup warnings."""
     source_path = Path('/cfg/agents.yaml')
-    factory_calls = 0
-
-    def _forbidden_factory(_m: Any) -> Any:
-        nonlocal factory_calls
-        factory_calls += 1
-        return make_text_model('ok')
+    model_factory, factory_calls = _make_counting_model_factory()
 
     with caplog.at_level(logging.WARNING, logger='det_spine.builder'):
         with pytest.raises(ValueError, match='agent name must be a non-empty string') as exc_info:
@@ -287,7 +291,7 @@ def test_build_agent_services_rejects_blank_agent_name_before_model_factory_and_
                     'valid_first': make_agent_config(tools=()),
                     bad_agent_name: make_agent_config(tools=()),
                 },
-                model_factory=_forbidden_factory,
+                model_factory=model_factory,
                 trace_writer=None,
                 tools=[],
                 max_concurrent_runs=1,
@@ -295,12 +299,11 @@ def test_build_agent_services_rejects_blank_agent_name_before_model_factory_and_
             )
 
     assert f'{source_path}: ' in str(exc_info.value)
-    assert factory_calls == 0
+    assert factory_calls == []
     assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
 
 
 def test_build_agent_services_from_yaml_not_found() -> None:
-    """Missing YAML file raises FileNotFoundError."""
     with pytest.raises(FileNotFoundError):
         build_agent_services_from_yaml(
             Path('does_not_exist.yaml'),
@@ -310,7 +313,6 @@ def test_build_agent_services_from_yaml_not_found() -> None:
 
 
 def test_build_agent_services_from_yaml_propagates_yaml_structure_and_schema_errors(tmp_path: Path) -> None:
-    """build_agent_services_from_yaml propagates load_agent_configs ValueError on bad root and ValidationError with source note."""
     bad_root_path = tmp_path / 'bad_root.yaml'
     bad_root_path.write_text('- not-a-mapping\n', encoding='utf-8')
     with pytest.raises(ValueError, match=r'expected a YAML mapping at root') as exc_root:

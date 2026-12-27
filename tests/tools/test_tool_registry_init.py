@@ -1,8 +1,9 @@
 """Fail-fast registration, validation, strict-schema, and fingerprinting tests for Tool and ToolRegistry."""
+import re
 from typing import Any
 
 import pytest
-from _testing import EchoArgs, echo_fn
+from _testing import BAD_TEMP_LOG_LEVELS, EchoArgs, echo_fn
 from pydantic import BaseModel, ConfigDict
 
 from det_spine.tools import (
@@ -180,6 +181,13 @@ def test_registry_rejects_non_positive_limits(
         ToolRegistry([], default_timeout_seconds=default_timeout_seconds, max_output_chars=max_output_chars)
 
 
+@pytest.mark.parametrize('bad_level', BAD_TEMP_LOG_LEVELS)
+def test_registry_rejects_invalid_temporary_failure_log_level(bad_level: Any) -> None:
+    """ToolRegistry.__init__ validates temporary_failure_log_level fail-fast."""
+    with pytest.raises(ValueError, match='temporary_failure_log_level'):
+        ToolRegistry([], temporary_failure_log_level=bad_level)
+
+
 @pytest.mark.parametrize(
     "bad_name",
     ["", "   ", "\n\t ", None, 123, ["echo"]],
@@ -258,51 +266,19 @@ def test_tool_rejects_invalid_limits(kwargs, expected_param: str):
         Tool(name="bad", description="", fn=echo_fn, args_model=EchoArgs, **kwargs)
 
 
-@pytest.mark.parametrize(
-    ("flag_name", "bad_value", "expected_match"),
-    [
-        ("truncate", 1, "truncate must be a bool"),
-        ("truncate", 0, "truncate must be a bool"),
-        ("truncate", "true", "truncate must be a bool"),
-        ("truncate", "false", "truncate must be a bool"),
-        ("truncate", None, "truncate must be a bool"),
-        ("concurrency_safe", 1, "concurrency_safe must be a bool"),
-        ("concurrency_safe", 0, "concurrency_safe must be a bool"),
-        ("concurrency_safe", "true", "concurrency_safe must be a bool"),
-        ("concurrency_safe", None, "concurrency_safe must be a bool"),
-        ("takes_context", 1, "takes_context must be a bool"),
-        ("takes_context", 0, "takes_context must be a bool"),
-        ("takes_context", "true", "takes_context must be a bool"),
-        ("takes_context", None, "takes_context must be a bool"),
-        ("strict", 1, "strict must be a bool or None"),
-        ("strict", 0, "strict must be a bool or None"),
-        ("strict", "true", "strict must be a bool or None"),
-    ],
-    ids=[
-        "truncate_int_1",
-        "truncate_int_0",
-        "truncate_str_true",
-        "truncate_str_false",
-        "truncate_none",
-        "concurrency_safe_int_1",
-        "concurrency_safe_int_0",
-        "concurrency_safe_str",
-        "concurrency_safe_none",
-        "takes_context_int_1",
-        "takes_context_int_0",
-        "takes_context_str",
-        "takes_context_none",
-        "strict_int_1",
-        "strict_int_0",
-        "strict_str",
-    ],
-)
-def test_tool_rejects_non_bool_flags(flag_name: str, bad_value: Any, expected_match: str):
-    """Tool.__post_init__ rejects non-bool truncate, concurrency_safe, takes_context, and strict flags with TypeError."""
+def test_tool_boolean_flag_defaults() -> None:
     default_tool = Tool(name="default_tool", description="", fn=echo_fn, args_model=EchoArgs)
-    expected_default = True if flag_name == "truncate" else (None if flag_name == "strict" else False)
-    assert getattr(default_tool, flag_name) is expected_default
+    assert default_tool.truncate is True
+    assert default_tool.concurrency_safe is False
+    assert default_tool.takes_context is False
+    assert default_tool.strict is None
 
+
+@pytest.mark.parametrize("flag_name", ["truncate", "concurrency_safe", "takes_context", "strict"])
+@pytest.mark.parametrize("bad_value", [1, 0, "true", "false"], ids=["int_1", "int_0", "str_true", "str_false"])
+def test_tool_rejects_non_bool_flags(flag_name: str, bad_value: Any):
+    """Tool.__post_init__ rejects non-bool truncate, concurrency_safe, takes_context, and strict flags with TypeError."""
+    expected_match = "strict must be a bool or None" if flag_name == "strict" else f"{flag_name} must be a bool"
     with pytest.raises(TypeError, match=expected_match):
         Tool(
             name="bad_flag",
@@ -310,6 +286,18 @@ def test_tool_rejects_non_bool_flags(flag_name: str, bad_value: Any, expected_ma
             fn=echo_fn,
             args_model=_EmptyStrictArgs,
             **{flag_name: bad_value},  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("flag_name", ["truncate", "concurrency_safe", "takes_context"])
+def test_tool_rejects_none_for_required_bool_flags(flag_name: str):
+    with pytest.raises(TypeError, match=f"{flag_name} must be a bool"):
+        Tool(
+            name="bad_flag_none",
+            description="",
+            fn=echo_fn,
+            args_model=_EmptyStrictArgs,
+            **{flag_name: None},  # type: ignore[arg-type]
         )
 
 
@@ -511,8 +499,6 @@ def test_registry_rejects_duplicate_tool_names_and_preserves_order():
 ])
 def test_fingerprint_tolerates_malformed_calls_and_is_deterministic(malformed_call):
     """fingerprint() returns a 12-char hex digest for any malformed input and normalizes valid argument key order."""
-    import re
-
     fp = ToolRegistry.fingerprint(malformed_call)
     assert re.fullmatch(r"[0-9a-f]{12}", fp)
 

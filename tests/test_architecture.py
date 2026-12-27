@@ -1,7 +1,7 @@
 """Architectural isolation tests for det_spine."""
 import ast
+import importlib
 import importlib.metadata
-import os
 import re
 import subprocess
 import sys
@@ -9,6 +9,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from _testing import build_clean_subprocess_env
 
 import det_spine
 import det_spine.domain
@@ -43,26 +44,43 @@ FORBIDDEN_OS_ENV_ATTRS = frozenset({
     'getenvb',
 })
 
-SUBPROCESS_ENV_ALLOWLIST = frozenset({
-    'PATH',
-    'SYSTEMROOT',
-    'WINDIR',
-    'COMSPEC',
-    'TEMP',
-    'TMP',
-    'TMPDIR',
-    'LD_LIBRARY_PATH',
-    'DYLD_LIBRARY_PATH',
+DOMAIN_ONLY_EXPORTS = frozenset({
+    'LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES',
+    'StagedMessagesSnapshot',
+    'evaluate_postcondition',
+    'guard_event_sink',
+    'parse_user_content_mapping',
+    'resolve_postcondition_name',
+    'stage_initial_messages',
+    'unpack_postcondition',
+    'validate_postcondition',
 })
 
-_CORE_NON_PROVIDER_FORBIDDEN = frozenset({
+ROOT_ONLY_DOMAIN_TYPES = frozenset({
+    'UNSET',
+    'Unset',
+    'MessageContent',
+    'MultimodalContentItem',
+})
+
+PUBLIC_SUBPACKAGES = (
+    'det_spine.context',
+    'det_spine.domain',
     'det_spine.providers',
     'det_spine.runtime',
-    'pydantic_ai',
-    'openai',
-    'httpx',
-    'httpx2',
+    'det_spine.tools',
+    'det_spine.tracing',
+)
+
+_CORE_NON_PROVIDER_FORBIDDEN = (
+        GLOBAL_DENYLIST
+        | CORE_STRICT_DENYLIST
+        | RUNTIME_ONLY_PACKAGES
+        | frozenset({
+    'det_spine.providers',
+    'det_spine.runtime',
 })
+)
 
 _SHARED_INTERNAL_MODULES = frozenset({
     'det_spine._context',
@@ -110,30 +128,42 @@ LAYER_ISOLATION_RULES: tuple[tuple[str, tuple[str, ...], frozenset[str]], ...] =
     (
         'providers',
         ('det_spine/providers',),
-        frozenset({
+        GLOBAL_DENYLIST | RUNTIME_ONLY_PACKAGES | frozenset({
             'det_spine.runtime',
-            'pydantic_ai',
+        }),
+    ),
+    (
+        'runtime_models',
+        ('det_spine/runtime/models.py',),
+        GLOBAL_DENYLIST | (CORE_STRICT_DENYLIST - {'openai'}) | frozenset({
+            'det_spine.service',
+            'det_spine.builder',
         }),
     ),
     (
         'runtime',
-        ('det_spine/runtime',),
-        frozenset({
+        (
+            'det_spine/runtime/__init__.py',
+            'det_spine/runtime/_internal.py',
+            'det_spine/runtime/deps.py',
+            'det_spine/runtime/errors.py',
+            'det_spine/runtime/finalizer.py',
+            'det_spine/runtime/history',
+            'det_spine/runtime/instrumentation.py',
+            'det_spine/runtime/output.py',
+            'det_spine/runtime/retry.py',
+            'det_spine/runtime/runner.py',
+            'det_spine/runtime/toolset.py',
+        ),
+        GLOBAL_DENYLIST | CORE_STRICT_DENYLIST | frozenset({
             'det_spine.service',
             'det_spine.builder',
-            'httpx',
-            'httpx2',
         }),
     ),
     (
         'composition_root',
         ('det_spine/builder.py', 'det_spine/__init__.py'),
-        frozenset({
-            'pydantic_ai',
-            'openai',
-            'httpx',
-            'httpx2',
-        }),
+        GLOBAL_DENYLIST | CORE_STRICT_DENYLIST | RUNTIME_ONLY_PACKAGES,
     ),
 )
 
@@ -155,70 +185,21 @@ def test_package_version_matches_pyproject_and_metadata() -> None:
 
 
 def test_public_exports_resolve_without_duplicates() -> None:
-    """det_spine.__all__ and det_spine.domain.__all__ have no duplicates and resolve every exported public symbol."""
-    assert len(det_spine.__all__) == len(set(det_spine.__all__))
+    """Root and public subpackage __all__ lists resolve without duplicates and uphold the det_spine/domain facade boundary."""
+    for mod_name in ('det_spine', *PUBLIC_SUBPACKAGES):
+        mod = importlib.import_module(mod_name)
+        exports = getattr(mod, '__all__', None)
+        assert exports, f'{mod_name}.__all__ must not be empty'
+        assert len(exports) == len(set(exports)), f'Duplicate exports in {mod_name}.__all__'
+        for name in exports:
+            assert hasattr(mod, name), f'{mod_name}.{name} could not be resolved'
 
-    expected_root_exports = {
-        # Streaming & events
-        'AgentEvent',
-        'AgentEventStream',
-        'DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS',
-        'DEFAULT_EVENT_QUEUE_SIZE',
-        'DEFAULT_EVENT_SINK_TIMEOUT_SECONDS',
-        'EVENT_SCHEMA_VERSION',
-        'EventSink',
-        'FinalizingEvent',
-        'FinishedEvent',
-        'PostconditionCheckedEvent',
-        'RunStartedEvent',
-        'StepStartedEvent',
-        'StreamingAgentRunner',
-        'ToolFinishedEvent',
-        'ToolStartedEvent',
-        'emit_agent_event',
-        'validate_event_sink',
-        # Postconditions
-        'AsyncPostcondition',
-        'PostconditionFn',
-        'PostconditionInput',
-        'PostconditionSpec',
-        'evaluate_postcondition_async',
-        'validate_postcondition_input',
-        # Context limits & tool logging
-        'DEFAULT_MAX_ATTACHMENT_BYTES',
-        'TemporaryFailureLogLevel',
-        'snapshot_initial_messages_async',
-        'validate_initial_messages',
-        # Tracing
-        'TRACE_SCHEMA_VERSION',
-    }
-    missing_root = expected_root_exports - set(det_spine.__all__)
-    assert not missing_root, f'Missing expected exports in det_spine.__all__: {sorted(missing_root)}'
+    root_exports = set(det_spine.__all__)
+    domain_exports = set(det_spine.domain.__all__)
 
-    for name in det_spine.__all__:
-        assert hasattr(det_spine, name), f'det_spine.{name} could not be resolved'
-
-    assert len(det_spine.domain.__all__) == len(set(det_spine.domain.__all__))
-
-    expected_domain_exports = {
-        'DEFAULT_EVENT_SINK_TIMEOUT_SECONDS',
-        'EVENT_SCHEMA_VERSION',
-        'LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES',
-        'StagedMessagesSnapshot',
-        'emit_agent_event',
-        'guard_event_sink',
-        'parse_user_content_mapping',
-        'resolve_postcondition_name',
-        'stage_initial_messages',
-        'unpack_postcondition',
-        'validate_event_sink',
-        'validate_initial_messages',
-    }
-    missing_domain = expected_domain_exports - set(det_spine.domain.__all__)
-    assert not missing_domain, f'Missing exports in det_spine.domain.__all__: {sorted(missing_domain)}'
-
-    for name in det_spine.domain.__all__:
-        assert hasattr(det_spine.domain, name), f'det_spine.domain.{name} could not be resolved'
+    assert domain_exports - root_exports == DOMAIN_ONLY_EXPORTS
+    assert ROOT_ONLY_DOMAIN_TYPES <= root_exports
+    assert ROOT_ONLY_DOMAIN_TYPES.isdisjoint(domain_exports)
 
 
 # ---------------------------------------------------------------------------
@@ -227,18 +208,7 @@ def test_public_exports_resolve_without_duplicates() -> None:
 
 def test_core_imports_and_runs_without_env_vars() -> None:
     """det_spine imports lazily and executes a full run in a minimal clean environment without host app env vars."""
-    clean_env = {
-        k: v
-        for k, v in os.environ.items()
-        if k.upper() in SUBPROCESS_ENV_ALLOWLIST
-    }
-    clean_env['PYTHONIOENCODING'] = 'utf-8'
-    existing_pythonpath = os.environ.get('PYTHONPATH')
-    clean_env['PYTHONPATH'] = (
-        f"{SOURCE_ROOT}{os.pathsep}{existing_pythonpath}"
-        if existing_pythonpath
-        else str(SOURCE_ROOT)
-    )
+    clean_env = build_clean_subprocess_env(SOURCE_ROOT)
 
     script = """
 import asyncio
@@ -288,10 +258,6 @@ from det_spine import (
     ToolSettings,
     build_agent_services,
 )
-
-assert det_spine.__all__, 'det_spine.__all__ must not be empty'
-for export_name in det_spine.__all__:
-    assert hasattr(det_spine, export_name), f'Missing public export in det_spine: {export_name}'
 
 def _fake_model(_settings):
     return FunctionModel(
@@ -355,6 +321,19 @@ assert result.trace_path is None
 # Import isolation tests (AST-guard)
 # ---------------------------------------------------------------------------
 
+def _iter_layer_files(targets: tuple[str, ...]) -> list[Path]:
+    """Expand layer target file and directory paths into a sorted list of Python source files."""
+    files: list[Path] = []
+    for rel_target in targets:
+        path = SOURCE_ROOT / rel_target
+        if path.is_dir():
+            files.extend(sorted(path.rglob('*.py')))
+        else:
+            assert path.is_file(), f"Expected module not found: {path}"
+            files.append(path)
+    return files
+
+
 def _iter_imported_modules(py_file: Path) -> list[tuple[int, str]]:
     """Extract (line_number, resolved_dotted_module_path) for every import in ``py_file``."""
     source = py_file.read_text(encoding='utf-8')
@@ -391,16 +370,6 @@ def _iter_imported_modules(py_file: Path) -> list[tuple[int, str]]:
                         imported.append((node.lineno, '.'.join(base + [alias.name])))
 
     return imported
-
-
-def _iter_imported_roots(py_file: Path) -> list[tuple[int, str]]:
-    """Extract unique (line_number, top_level_module_name) pairs for every import in ``py_file``."""
-    return list(
-        dict.fromkeys(
-            (lineno, mod_path.split('.', 1)[0])
-            for lineno, mod_path in _iter_imported_modules(py_file)
-        )
-    )
 
 
 def _iter_os_env_accesses(py_file: Path) -> list[tuple[int, str]]:
@@ -491,34 +460,18 @@ def _file_layer_scope(py_file: Path) -> str:
     return '.'.join(parts[:2])
 
 
-def test_core_import_isolation_ast_guard() -> None:
-    """Static AST check: det_spine isolates provider/runtime SDKs and never imports forbidden libs or reads os env."""
+def test_no_os_env_access_ast_guard() -> None:
+    """Static AST check: det_spine source modules never read process environment variables via os."""
     core_dir = SOURCE_ROOT / 'det_spine'
-    providers_dir = core_dir / 'providers'
-    runtime_dir = core_dir / 'runtime'
-    runtime_models_file = runtime_dir / 'models.py'
     assert core_dir.is_dir(), f"Expected directory not found: {core_dir}"
 
     violations: list[str] = []
     for py_file in sorted(core_dir.rglob('*.py')):
         rel_path = py_file.relative_to(SOURCE_ROOT)
-        if providers_dir in py_file.parents:
-            denylist = GLOBAL_DENYLIST | RUNTIME_ONLY_PACKAGES
-        elif py_file == runtime_models_file:
-            denylist = GLOBAL_DENYLIST | (CORE_STRICT_DENYLIST - {'openai'})
-        elif runtime_dir in py_file.parents:
-            denylist = GLOBAL_DENYLIST | CORE_STRICT_DENYLIST
-        else:
-            denylist = GLOBAL_DENYLIST | CORE_STRICT_DENYLIST | RUNTIME_ONLY_PACKAGES
-
-        for lineno, root_mod in _iter_imported_roots(py_file):
-            if root_mod in denylist:
-                violations.append(f"{rel_path}:{lineno} imports forbidden module '{root_mod}'")
-
         for lineno, detail in _iter_os_env_accesses(py_file):
             violations.append(f"{rel_path}:{lineno} {detail}")
 
-    assert not violations, "Import isolation violations:\n" + "\n".join(violations)
+    assert not violations, "Environment access violations:\n" + "\n".join(violations)
 
 
 def test_layer_isolation_rules_cover_all_source_files() -> None:
@@ -527,16 +480,7 @@ def test_layer_isolation_rules_cover_all_source_files() -> None:
     duplicates: list[str] = []
 
     for layer_name, targets, _ in LAYER_ISOLATION_RULES:
-        layer_files: list[Path] = []
-        for rel_target in targets:
-            path = SOURCE_ROOT / rel_target
-            if path.is_dir():
-                layer_files.extend(sorted(path.rglob('*.py')))
-            else:
-                assert path.is_file(), f"Expected module not found: {path}"
-                layer_files.append(path)
-
-        for py_file in layer_files:
+        for py_file in _iter_layer_files(targets):
             if py_file in covered_files:
                 duplicates.append(f"{py_file.relative_to(SOURCE_ROOT)} (duplicate in layer '{layer_name}')")
             covered_files.add(py_file)
@@ -560,16 +504,8 @@ def test_layer_import_isolation_matrix(
         targets: tuple[str, ...],
         forbidden: frozenset[str],
 ) -> None:
-    """Static AST check: enforce directional import boundaries across det_spine architectural layers."""
-    target_files: list[Path] = []
-    for rel_target in targets:
-        path = SOURCE_ROOT / rel_target
-        if path.is_dir():
-            target_files.extend(sorted(path.rglob('*.py')))
-        else:
-            assert path.is_file(), f"Expected module not found: {path}"
-            target_files.append(path)
-
+    """Static AST check: enforce directional import boundaries and global denylist across det_spine layers."""
+    target_files = _iter_layer_files(targets)
     assert target_files, f"No Python files found for layer '{layer_name}'"
 
     forbidden_prefixes = tuple(f"{pkg}." for pkg in forbidden)

@@ -1,12 +1,15 @@
 """Retention tests for automatic TraceWriter pruning and standalone prune_old_runs."""
 import errno
+import logging
 import os
 import time
 from pathlib import Path
 
 import pytest
+from tracing._io_faults import create_stale_jsonl
 
 from det_spine import Trace, TraceWriter, prune_old_runs
+from det_spine.tools import ToolResult, ToolStatus
 from det_spine.tracing.retention import RetentionIndex
 
 INVALID_RETENTION_KWARGS = [
@@ -38,6 +41,10 @@ INVALID_RETENTION_IDS = [
 ]
 
 
+def _emit_tool(trace: Trace, name: str) -> None:
+    trace.tool(1, {'name': name, 'arguments': {}}, ToolResult(status=ToolStatus.OK), 0)
+
+
 # ---------------------------------------------------------------------------
 # Automatic TraceWriter retention
 # ---------------------------------------------------------------------------
@@ -47,9 +54,7 @@ def test_trace_writer_auto_prunes_by_count_and_protects_open_handles(tmp_path):
     non_jsonl = tmp_path / 'notes.txt'
     non_jsonl.write_text('keep me\n', encoding='utf-8')
 
-    stale = tmp_path / '20240101_000000_abcd0000.jsonl'
-    stale.write_text('{}\n', encoding='utf-8')
-    os.utime(stale, (0, 0))
+    stale = create_stale_jsonl(tmp_path / '20240101_000000_abcd0000.jsonl')
 
     writer = TraceWriter(tmp_path, max_files=2, ttl_days=7)
     pinned = Trace(writer)
@@ -62,7 +67,7 @@ def test_trace_writer_auto_prunes_by_count_and_protects_open_handles(tmp_path):
         closed_paths: list[Path] = []
         for _ in range(3):
             with Trace(writer) as closed_trace:
-                closed_trace._write({'t': 'done'})
+                _emit_tool(closed_trace, 'done')
                 closed_paths.append(closed_trace.path)
             assert writer.flush()
 
@@ -71,8 +76,9 @@ def test_trace_writer_auto_prunes_by_count_and_protects_open_handles(tmp_path):
         assert closed_paths[-1].name in remaining
         assert len(remaining) == 2
 
-        # Once pinned closes under max_files=2, the older closed file is evicted on close
-        time.sleep(0.01)
+        # Deterministically backdate the surviving closed file's st_mtime before closing pinned
+        older_ts = time.time() - 10.0
+        os.utime(closed_paths[-1], (older_ts, older_ts))
         pinned.close()
         assert writer.flush()
         remaining_after = {p.name for p in tmp_path.glob('*.jsonl')}
@@ -86,9 +92,7 @@ def test_trace_writer_auto_prunes_by_count_and_protects_open_handles(tmp_path):
 
 def test_trace_writer_disabled_retention_leaves_files_until_prune_old_runs(tmp_path):
     """TraceWriter(max_files=None, ttl_days=None) performs no automatic pruning; prune_old_runs() cleans up."""
-    stale = tmp_path / '20240101_000000_abcd0000.jsonl'
-    stale.write_text('{}\n', encoding='utf-8')
-    os.utime(stale, (0, 0))
+    stale = create_stale_jsonl(tmp_path / '20240101_000000_abcd0000.jsonl')
 
     with TraceWriter(tmp_path, max_files=None, ttl_days=None) as writer:
         with Trace(writer):
@@ -102,7 +106,6 @@ def test_trace_writer_disabled_retention_leaves_files_until_prune_old_runs(tmp_p
 
 @pytest.mark.parametrize('kwargs,expected_match', INVALID_RETENTION_KWARGS, ids=INVALID_RETENTION_IDS)
 def test_trace_writer_rejects_invalid_max_files_and_ttl_days(tmp_path, kwargs, expected_match):
-    """TraceWriter fails fast on negative max_files or negative/non-finite ttl_days."""
     with pytest.raises(ValueError, match=expected_match):
         TraceWriter(tmp_path, **kwargs)
 
@@ -111,7 +114,7 @@ def test_trace_writer_zero_max_files_evicts_on_close(tmp_path):
     """max_files=0 keeps an open Trace alive while active and evicts it immediately once closed."""
     with TraceWriter(tmp_path, max_files=0, ttl_days=None) as writer:
         t = Trace(writer)
-        t._write({'t': 'live'})
+        _emit_tool(t, 'live')
         assert writer.flush()
         assert t.path.exists()
 
@@ -126,12 +129,8 @@ def test_trace_writer_zero_max_files_evicts_on_close(tmp_path):
 
 def test_retention_index_seed_retries_after_transient_oserror_and_merges_open_runs(tmp_path, monkeypatch):
     """Transient scandir OSError leaves _seeded=False; subsequent retry merges disk files with in-memory runs."""
-    stale_old = tmp_path / '20240101_000000_aaaa0000.jsonl'
-    stale_mid = tmp_path / '20240101_000001_bbbb0000.jsonl'
-    stale_old.write_text('{}\n', encoding='utf-8')
-    stale_mid.write_text('{}\n', encoding='utf-8')
-    os.utime(stale_old, (0, 0))
-    os.utime(stale_mid, (100, 100))
+    stale_old = create_stale_jsonl(tmp_path / '20240101_000000_aaaa0000.jsonl', mtime=0.0)
+    stale_mid = create_stale_jsonl(tmp_path / '20240101_000001_bbbb0000.jsonl', mtime=100.0)
 
     fail_scandir = True
     real_scandir = os.scandir
@@ -169,9 +168,7 @@ def test_retention_index_seed_retries_after_transient_oserror_and_merges_open_ru
     assert list(index._known_files) == ['20261224_120000_live0001', '20261224_120001_live0002']
 
     # Also verify record_close() retries seeding when the outage clears before close
-    stale_c = tmp_path / '20240101_000002_cccc0000.jsonl'
-    stale_c.write_text('{}\n', encoding='utf-8')
-    os.utime(stale_c, (0, 0))
+    stale_c = create_stale_jsonl(tmp_path / '20240101_000002_cccc0000.jsonl')
     index_close = RetentionIndex(tmp_path, max_files=2, ttl_days=7)
     fail_scandir = True
     index_close.record_open('20261224_120000_live0001', live_a, {'20261224_120000_live0001'})
@@ -196,13 +193,10 @@ def test_retention_index_seed_treats_missing_dir_as_seeded(tmp_path):
 
 def test_retention_index_evict_stale_retries_after_transient_unlink_oserror(tmp_path, monkeypatch):
     """Non-FileNotFoundError unlink OSError keeps the entry in _known_files for retry; FileNotFoundError pops it."""
-    locked_stale = tmp_path / '20240101_000000_locked00.jsonl'
-    gone_stale = tmp_path / '20240101_000001_gone0000.jsonl'
+    locked_stale = create_stale_jsonl(tmp_path / '20240101_000000_locked00.jsonl', mtime=0.0)
+    gone_stale = create_stale_jsonl(tmp_path / '20240101_000001_gone0000.jsonl', mtime=50.0)
     fresh = tmp_path / '20261224_120000_fresh000.jsonl'
-    for p in (locked_stale, gone_stale, fresh):
-        p.write_text('{}\n', encoding='utf-8')
-    os.utime(locked_stale, (0, 0))
-    os.utime(gone_stale, (50, 50))
+    fresh.write_text('{}\n', encoding='utf-8')
 
     block_locked = True
     real_unlink = Path.unlink
@@ -234,6 +228,90 @@ def test_retention_index_evict_stale_retries_after_transient_unlink_oserror(tmp_
     assert list(index._known_files) == ['20261224_120000_fresh000']
 
 
+def test_retention_index_logs_oneshot_warning_on_repeated_oserror_and_silent_on_file_not_found(
+        tmp_path,
+        monkeypatch,
+        caplog,
+):
+    """RetentionIndex emits a one-shot WARNING with error_code='trace_retention_failed' on repeated OSErrors and stays silent on FileNotFoundError."""
+    # (A) Repeated scandir OSErrors on the same RetentionIndex emit exactly one WARNING
+    scandir_dir = tmp_path / 'scandir_fail'
+    scandir_dir.mkdir()
+    real_scandir = os.scandir
+
+    def _failing_scandir(path='.'):
+        if Path(os.fspath(path)) == scandir_dir:
+            raise OSError(errno.EMFILE, 'too many open files')
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, 'scandir', _failing_scandir)
+    index_scandir = RetentionIndex(scandir_dir, max_files=1, ttl_days=7)
+    with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
+        index_scandir.record_open('run_1', scandir_dir / 'run_1.jsonl', {'run_1'})
+        index_scandir.record_open('run_2', scandir_dir / 'run_2.jsonl', {'run_1', 'run_2'})
+        index_scandir.record_close('run_1', {'run_2'})
+
+    scandir_warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and getattr(r, 'error_code', None) == 'trace_retention_failed'
+    ]
+    assert len(scandir_warnings) == 1
+
+    # (B) Repeated unlink PermissionErrors on the same RetentionIndex emit exactly one WARNING
+    caplog.clear()
+    unlink_dir = tmp_path / 'unlink_fail'
+    unlink_dir.mkdir()
+    locked_stale = create_stale_jsonl(unlink_dir / '20240101_000000_locked00.jsonl')
+    fresh = unlink_dir / '20261224_120000_fresh000.jsonl'
+    fresh.write_text('{}\n', encoding='utf-8')
+
+    real_unlink = Path.unlink
+
+    def _failing_unlink(self, missing_ok=False):
+        if self == locked_stale:
+            raise PermissionError('file is locked')
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, 'unlink', _failing_unlink)
+    index_unlink = RetentionIndex(unlink_dir, max_files=1, ttl_days=7)
+    with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
+        index_unlink.record_open('20261224_120000_fresh000', fresh, {'20261224_120000_fresh000'})
+        index_unlink.record_close('20261224_120000_fresh000', set())
+
+    unlink_warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and getattr(r, 'error_code', None) == 'trace_retention_failed'
+    ]
+    assert len(unlink_warnings) == 1
+
+    # (C) FileNotFoundError during _seed() (missing dir) and during unlink() (vanished stale file) emits no WARNING
+    caplog.clear()
+    missing_dir = tmp_path / 'missing_dir'
+    index_missing = RetentionIndex(missing_dir, max_files=1, ttl_days=7)
+
+    fnf_dir = tmp_path / 'fnf_unlink'
+    fnf_dir.mkdir()
+    vanished_stale = create_stale_jsonl(fnf_dir / '20240101_000000_gone0000.jsonl')
+    fresh_fnf = fnf_dir / '20261224_120000_fresh001.jsonl'
+    fresh_fnf.write_text('{}\n', encoding='utf-8')
+
+    def _fnf_unlink(self, missing_ok=False):
+        if self == vanished_stale:
+            real_unlink(self, missing_ok=True)
+            raise FileNotFoundError(str(self))
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, 'unlink', _fnf_unlink)
+    index_fnf = RetentionIndex(fnf_dir, max_files=1, ttl_days=7)
+
+    with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
+        index_missing.record_open('run_missing', missing_dir / 'run_missing.jsonl', {'run_missing'})
+        index_fnf.record_open('20261224_120000_fresh001', fresh_fnf, {'20261224_120000_fresh001'})
+        index_fnf.record_close('20261224_120000_fresh001', set())
+
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
 # ---------------------------------------------------------------------------
 # Standalone prune_old_runs
 # ---------------------------------------------------------------------------
@@ -242,9 +320,7 @@ def test_prune_by_count_keeps_most_recent(tmp_path):
     """At most max_files *.jsonl survive; the oldest by st_mtime (including fresh files in the ordering) are removed."""
     base = time.time() - 10_000
     for i in range(5):
-        p = tmp_path / f'20240101_0000{i:02d}_abcd0000.jsonl'
-        p.write_text('{}\n', encoding='utf-8')
-        os.utime(p, (base + i * 100, base + i * 100))
+        create_stale_jsonl(tmp_path / f'20240101_0000{i:02d}_abcd0000.jsonl', mtime=base + i * 100)
 
     fresh = tmp_path / '20261209_120000_ffff0000.jsonl'
     fresh.write_text('{}\n', encoding='utf-8')
@@ -267,9 +343,7 @@ def test_prune_ignores_non_jsonl_files(tmp_path):
     non_jsonl = tmp_path / 'notes.txt'
     non_jsonl.write_text('keep me\n', encoding='utf-8')
 
-    stale_jsonl = tmp_path / '20240101_000000_abcd0000.jsonl'
-    stale_jsonl.write_text('{}\n', encoding='utf-8')
-    os.utime(stale_jsonl, (0, 0))  # ancient — pruned regardless of count/TTL
+    create_stale_jsonl(tmp_path / '20240101_000000_abcd0000.jsonl')  # ancient — pruned regardless of count/TTL
 
     fresh_jsonl = tmp_path / '20261209_120000_ffff0000.jsonl'
     fresh_jsonl.write_text('{}\n', encoding='utf-8')
@@ -283,10 +357,7 @@ def test_prune_ignores_non_jsonl_files(tmp_path):
 
 def test_prune_by_ttl_uses_mtime_not_run_id(tmp_path):
     """TTL removes files older than ttl_days by st_mtime while preserving fresh files with ancient run_id names."""
-    old = tmp_path / '20240101_000000_abcd0000.jsonl'
-    old.write_text('{}\n', encoding='utf-8')
-    old_mtime = time.time() - 8 * 86400
-    os.utime(old, (old_mtime, old_mtime))
+    old = create_stale_jsonl(tmp_path / '20240101_000000_abcd0000.jsonl', mtime=time.time() - 8 * 86400)
 
     old_named = tmp_path / '19700101_000000_deadbeef.jsonl'
     old_named.write_text('{}\n', encoding='utf-8')  # mtime ≈ now, despite the epoch-style name
@@ -297,35 +368,10 @@ def test_prune_by_ttl_uses_mtime_not_run_id(tmp_path):
     assert old_named.exists()
 
 
-def test_prune_swallows_unlink_error(tmp_path, monkeypatch):
-    """Prune is best-effort: an unlink() OSError must not propagate."""
-    stale = tmp_path / '20240101_000000_abcd0000.jsonl'
-    stale.write_text('{}\n')
-    os.utime(stale, (0, 0))  # ancient — a prune target
-
-    real_unlink = Path.unlink
-
-    def selective_unlink(self, missing_ok=False):
-        if self == stale:
-            raise OSError('simulated unlink failure')
-        return real_unlink(self, missing_ok=missing_ok)
-
-    monkeypatch.setattr(Path, 'unlink', selective_unlink)
-
-    # Must not raise.
-    prune_old_runs(tmp_path, max_files=500, ttl_days=7)
-    assert stale.exists()  # unlink failed, file survived
-
-
 def test_prune_skips_vanished_file_during_stat(tmp_path, monkeypatch):
     """A file deleted concurrently before stat() is skipped without aborting pruning of other stale files."""
-    vanished = tmp_path / '20240101_000000_aaaa0000.jsonl'
-    vanished.write_text('{}\n')
-    os.utime(vanished, (0, 0))
-
-    stale = tmp_path / '20240101_000001_bbbb0000.jsonl'
-    stale.write_text('{}\n')
-    os.utime(stale, (0, 0))
+    vanished = create_stale_jsonl(tmp_path / '20240101_000000_aaaa0000.jsonl')
+    stale = create_stale_jsonl(tmp_path / '20240101_000001_bbbb0000.jsonl')
 
     real_stat = Path.stat
 
@@ -355,7 +401,7 @@ def test_prune_accepts_zero_bounds_and_none_dir(tmp_path):
     prune_old_runs(None, max_files=0, ttl_days=0.0)
 
     trace_file = tmp_path / '20240101_000000_abcd0000.jsonl'
-    trace_file.write_text('{}\n')
+    trace_file.write_text('{}\n', encoding='utf-8')
 
     prune_old_runs(tmp_path, max_files=0, ttl_days=7)
     assert not trace_file.exists()

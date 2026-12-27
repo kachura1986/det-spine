@@ -15,9 +15,6 @@ from det_spine import (
 )
 from det_spine.runtime.history import messages_to_canonical_history
 
-# ---------------------------------------------------------------------------
-# NO_PROGRESS (empty_limit, error, unknown), OUTPUT_TRUNCATED (truncation_limit), and CONTENT_FILTER
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
     ('empty_limit', 'max_steps'),
@@ -219,7 +216,7 @@ async def test_incomplete_max_output_tokens_discards_tools_obeys_truncation_limi
 async def test_mixed_empty_and_truncation_series_use_independent_counters(
         tmp_path: Path,
 ) -> None:
-    """E2E smoke: mixed empty and truncation series enforce empty_limit and truncation_limit independently."""
+    """Mixed empty and truncation series enforce empty_limit and truncation_limit independently."""
     cfg = make_agent_config(
         budget={'max_steps': 6, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
         policy={

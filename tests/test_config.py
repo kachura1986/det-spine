@@ -2,13 +2,18 @@ from pathlib import Path
 from typing import Any, get_args
 
 import pytest
-from _testing import OMIT, agent_dict, make_agent_config, model_dict, user_msg, write_agents_yaml
+from _testing import (
+    BAD_BLANK_STRS,
+    BAD_POSITIVE_INTS,
+    BAD_TEMP_LOG_LEVELS,
+    OMIT,
+    agent_dict,
+    make_agent_config,
+    model_dict,
+    write_agents_yaml,
+)
 from pydantic import ValidationError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.usage import RequestUsage
 
-import det_spine.runtime.instrumentation as instrumentation_mod
 from det_spine import (
     DEFAULT_CONTEXT_LIMITS,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -18,7 +23,6 @@ from det_spine import (
     ReasoningEffort,
     RetrySettings,
 )
-from det_spine.builder import build_agent_services
 from det_spine.config import AgentConfig, ModelSettings, ToolSettings, load_agent_configs
 
 # ---------------------------------------------------------------------------
@@ -50,14 +54,15 @@ def test_agent_config_optional_fields_default_to_none():
     assert cfg.max_concurrent_runs is None
 
 
-def test_agent_config_max_concurrent_runs_validation():
-    """max_concurrent_runs accepts None or positive ints and rejects 0, negatives, bools, floats, and strings."""
+def test_agent_config_max_concurrent_runs_accepts_none_and_positive_int():
     assert make_agent_config(max_concurrent_runs=None).max_concurrent_runs is None
     assert make_agent_config(max_concurrent_runs=3).max_concurrent_runs == 3
 
-    for bad_value in (0, -1, True, False, 1.0, 1.5, '2'):
-        with pytest.raises(ValidationError, match='max_concurrent_runs'):
-            AgentConfig.model_validate(agent_dict(max_concurrent_runs=bad_value))
+
+@pytest.mark.parametrize('bad_value', (*BAD_POSITIVE_INTS, 1.0, '2'))
+def test_agent_config_max_concurrent_runs_validation(bad_value: Any):
+    with pytest.raises(ValidationError, match='max_concurrent_runs'):
+        AgentConfig.model_validate(agent_dict(max_concurrent_runs=bad_value))
 
 
 # ---------------------------------------------------------------------------
@@ -87,14 +92,7 @@ def test_agent_config_budget_tokens_below_min_rejected_and_boundary_allowed():
     ('max_tokens', 0),  # > gt=0
     ('tariff', OMIT),
     ('tariff', None),
-    ('tariff', {'input_cost_per_million': -1}),
-    ('tariff', {'input_cost_per_million': float('inf')}),
-    ('tariff', {'input_cost_per_million': float('-inf')}),
-    ('tariff', {'input_cost_per_million': float('nan')}),
-    ('tariff', {'output_cost_per_million': -1}),
-    ('tariff', {'cached_input_cost_per_million': -1}),
-    ('tariff', {'cache_write_cost_per_million': -1}),
-    ('tariff', {'reasoning_output_cost_per_million': -1}),
+    ('tariff', {'input_cost_per_million': -1}),  # TariffRates schema delegation (full matrix in domain/test_budget.py)
     ('strict_usage', None),
     ('request_timeout_seconds', 0),
     ('request_timeout_seconds', -1.0),
@@ -117,7 +115,7 @@ def test_model_settings_accepts_all_reasoning_effort_values(effort: ReasoningEff
 
 
 @pytest.mark.parametrize('field_name', ['model_name', 'provider'])
-@pytest.mark.parametrize('blank_value', ['', '   ', '\t\n'])
+@pytest.mark.parametrize('blank_value', BAD_BLANK_STRS)
 def test_model_settings_rejects_blank_string_fields(field_name: str, blank_value: str):
     """Empty or whitespace-only model_name or provider fails validation at startup."""
     with pytest.raises(ValidationError, match=field_name):
@@ -157,7 +155,7 @@ def test_tool_settings_temporary_failure_log_level_validation_and_yaml(tmp_path:
         })
         assert ts.temporary_failure_log_level == valid_level
 
-    for bad_level in ('error', 'WARNING', '', None, 10):
+    for bad_level in BAD_TEMP_LOG_LEVELS:
         with pytest.raises(ValidationError, match='temporary_failure_log_level'):
             ToolSettings.model_validate({
                 'timeout_seconds': 10.0,
@@ -427,50 +425,11 @@ def test_agent_config_tools_and_toolsets_reject_invalid_names(field_name: str, n
 
 
 # ---------------------------------------------------------------------------
-# System prompt formatting & blank string fields
+# Blank string fields
 # ---------------------------------------------------------------------------
 
-async def test_system_prompt_exact_whitespace_preserved(monkeypatch):
-    """AgentConfig.system_prompt preserves exact whitespace into Task/prepare_model_history before downstream normalization."""
-    cfg = make_agent_config(system_prompt=' override ')
-    assert cfg.system_prompt == ' override '
-
-    seen_task_prompts: list[str] = []
-    real_prepare_model_history = instrumentation_mod.prepare_model_history
-
-    def _spy_prepare_model_history(messages, *, system_prompt: str, **kwargs):
-        seen_task_prompts.append(system_prompt)
-        return real_prepare_model_history(messages, system_prompt=system_prompt, **kwargs)
-
-    monkeypatch.setattr(instrumentation_mod, 'prepare_model_history', _spy_prepare_model_history)
-
-    seen_instructions: list[str] = []
-
-    def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del info
-        for msg in messages:
-            if isinstance(msg, ModelRequest) and msg.instructions:
-                seen_instructions.append(msg.instructions)
-        return ModelResponse(
-            parts=[TextPart(content='ok')],
-            usage=RequestUsage(input_tokens=10, output_tokens=5),
-        )
-
-    services = build_agent_services(
-        {'custom_agent': cfg},
-        model_factory=lambda _m: FunctionModel(_handler, model_name='fake'),
-        trace_writer=None,
-        tools=[],
-        max_concurrent_runs=1,
-    )
-
-    await services['custom_agent'].run([user_msg('hi')])
-    assert seen_task_prompts[0] == ' override '
-    assert seen_instructions[0] == 'override'
-
-
 @pytest.mark.parametrize('field_name', ['system_prompt', 'postcondition'])
-@pytest.mark.parametrize('blank_value', ['', '   ', '\n\t '])
+@pytest.mark.parametrize('blank_value', BAD_BLANK_STRS)
 def test_agent_config_rejects_blank_string_fields(field_name: str, blank_value: str):
     """Empty or whitespace-only string fields are rejected with ValidationError."""
     with pytest.raises(ValidationError, match=field_name):

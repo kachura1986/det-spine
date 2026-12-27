@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 from _testing import (
+    SpySearchBackend,
     assert_no_resource_warnings,
     make_agent_config,
     make_text_model,
@@ -45,19 +46,13 @@ from det_spine.tools.search import (
 
 async def test_multimodal_inputs_skip_push_without_text_and_extract_text_when_mixed() -> None:
     """Image-only inputs skip Push backend calls; mixed text + image inputs run Push on text parts only."""
-    queries_seen: list[str] = []
     entries = sample_search_entries()
-    inner = InMemoryBM25SearchBackend(entries)
-
-    class _SpyBackend:
-        async def search(self, query: str, *, limit: int) -> Sequence[str]:
-            queries_seen.append(query)
-            return await inner.search(query, limit=limit)
+    spy_backend = SpySearchBackend(InMemoryBM25SearchBackend(entries))
 
     ts = create_tool_search_toolset(
         'entities',
         entries,
-        backend=_SpyBackend(),
+        backend=spy_backend,
         preselect_top_k=2,
         resolve_timeout_seconds=1.0,
     )
@@ -94,7 +89,7 @@ async def test_multimodal_inputs_skip_push_without_text_and_extract_text_when_mi
     ]
     res_img = await services['mm_agent'].run([user_msg(img_only)])  # type: ignore[arg-type]
     assert res_img.reason is TerminationReason.DONE_UNVERIFIED
-    assert queries_seen == []
+    assert spy_backend.queries == []
     assert seen_tools[-1] == ['native_clock', 'search_tools']
 
     # (B) Mixed text + ImageUrl + BinaryContent -> Push receives only text and preselects billing_list_invoices
@@ -105,7 +100,7 @@ async def test_multimodal_inputs_skip_push_without_text_and_extract_text_when_mi
     ]
     res_mixed = await services['mm_agent'].run([user_msg(mixed)])  # type: ignore[arg-type]
     assert res_mixed.reason is TerminationReason.DONE_UNVERIFIED
-    assert queries_seen == ['check invoice statement']
+    assert spy_backend.queries == ['check invoice statement']
     assert 'billing_list_invoices' in seen_tools[-1]
     assert 'search_tools' in seen_tools[-1]
 
@@ -421,7 +416,6 @@ async def test_multiple_dynamic_toolsets_combine_memoized_push_custom_step_resol
         tmp_path: Path,
 ) -> None:
     """Multiple dynamic toolsets isolate fallback errors, memoize Push search per run, and still run custom resolvers per step."""
-    crm_backend_calls = 0
     flaky_backend_calls = 0
     custom_steps_seen: list[tuple[int, frozenset[str]]] = []
 
@@ -437,13 +431,7 @@ async def test_multiple_dynamic_toolsets_combine_memoized_push_custom_step_resol
             aliases=('memo',),
         ),
     ]
-    crm_inner = InMemoryBM25SearchBackend(crm_entries)
-
-    class _CrmSpyBackend:
-        async def search(self, query: str, *, limit: int) -> Sequence[str]:
-            nonlocal crm_backend_calls
-            crm_backend_calls += 1
-            return await crm_inner.search(query, limit=limit)
+    crm_spy_backend = SpySearchBackend(InMemoryBM25SearchBackend(crm_entries))
 
     class _FlakyOpsBackend:
         async def search(self, query: str, *, limit: int) -> Sequence[str]:
@@ -457,7 +445,7 @@ async def test_multiple_dynamic_toolsets_combine_memoized_push_custom_step_resol
     crm_ts = create_tool_search_toolset(
         'crm_search',
         crm_entries,
-        backend=_CrmSpyBackend(),
+        backend=crm_spy_backend,
         search_tool_name='search_crm_tools',
         preselect_top_k=1,
         resolve_timeout_seconds=1.0,
@@ -543,7 +531,7 @@ async def test_multiple_dynamic_toolsets_combine_memoized_push_custom_step_resol
     assert res.answer == 'multi-toolset ok'
 
     # crm_ts: 1 Push call on step 1 (memoized on step 2) + 1 explicit Pull call = 2 total
-    assert crm_backend_calls == 2
+    assert crm_spy_backend.calls == 2
     # ops_ts: failed on step 1 (not cached, fell back cleanly) and recovered on step 2 = 2 total
     assert flaky_backend_calls == 2
     # Custom dynamic resolver still ran on every step and observed newly activated tools on step 2
@@ -571,19 +559,12 @@ async def test_multiple_dynamic_toolsets_combine_memoized_push_custom_step_resol
 async def test_search_tools_respects_policy_repeat_limit() -> None:
     """Identical search_tools queries trip REPEATED_ACTION past policy.repeat_limit while distinct queries succeed."""
     entries = sample_search_entries()
-    inner = InMemoryBM25SearchBackend(entries)
-    backend_calls = 0
-
-    class _CountingBackend:
-        async def search(self, query: str, *, limit: int) -> Sequence[str]:
-            nonlocal backend_calls
-            backend_calls += 1
-            return await inner.search(query, limit=limit)
+    spy_backend = SpySearchBackend(InMemoryBM25SearchBackend(entries))
 
     ts = create_tool_search_toolset(
         'entities_repeat',
         entries,
-        backend=_CountingBackend(),
+        backend=spy_backend,
         preselect_top_k=0,
     )
     cfg = make_agent_config(
@@ -634,10 +615,10 @@ async def test_search_tools_respects_policy_repeat_limit() -> None:
     assert res_distinct.reason is TerminationReason.DONE_UNVERIFIED
     assert res_distinct.answer == 'distinct search ok'
     assert res_distinct.steps == 4
-    assert backend_calls == 3
+    assert spy_backend.calls == 3
 
     # (B) Repeating the exact same search_tools query past repeat_limit=2 aborts with REPEATED_ACTION
-    backend_calls = 0
+    spy_backend.calls = 0
     loop_step = 0
 
     def _loop_model_factory(settings: ModelSettings) -> FunctionModel:
@@ -671,4 +652,4 @@ async def test_search_tools_respects_policy_repeat_limit() -> None:
     assert res_loop.reason is TerminationReason.REPEATED_ACTION
     assert res_loop.answer is None
     assert res_loop.steps == 3
-    assert backend_calls == 2
+    assert spy_backend.calls == 2

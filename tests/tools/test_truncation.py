@@ -27,14 +27,12 @@ from det_spine.tools.truncation import MAX_DEPTH, TRUNCATED_FIELDS_KEY, TRUNCATE
     ({"id": 1, "name": "test"}, {"id": 1, "name": "test"}),
 ])
 def test_small_values_roundtrip(value, expected):
-    """Small scalars and containers survive a JSON round-trip without truncation."""
     content, truncated = truncate_for_model(value, 1000)
     assert not truncated
     assert json.loads(content) == expected
 
 
 def test_none_max_chars_disables_truncation():
-    """Passing max_chars=None serializes the full payload without truncation."""
     data = {"items": [{"id": i, "text": "x" * 100} for i in range(50)]}
     content, truncated = truncate_for_model(data, None)
     assert not truncated
@@ -50,7 +48,6 @@ def test_none_max_chars_disables_truncation():
     ids=["ints", "dicts"],
 )
 def test_list_truncated_from_end(items, max_chars, expected_total, expected_first):
-    """Lists of scalars or dicts are truncated from the end while preserving list type and marker counts."""
     content, truncated = truncate_for_model(items, max_chars)
     assert truncated
     assert len(content) <= max_chars
@@ -72,7 +69,6 @@ def test_list_stays_list_in_fallback():
 
 
 def test_truncated_total_preserved_on_reduction():
-    """When an already truncated list is reduced again, `total` is preserved."""
     content, _ = truncate_for_model(list(range(100)), 200)
     parsed = json.loads(content)
     assert parsed[-1]["total"] == 100
@@ -92,7 +88,6 @@ def test_truncated_total_preserved_on_reduction():
 # ---------------------------------------------------------------------------
 
 def test_dict_with_nested_list_truncated():
-    """A dictionary with a nested list is reduced while preserving outer fields."""
     data = {"total": 100, "items": [{"id": i} for i in range(100)]}
     content, truncated = truncate_for_model(data, 400)
     assert truncated
@@ -104,7 +99,6 @@ def test_dict_with_nested_list_truncated():
 
 
 def test_dict_with_nested_dict_truncated():
-    """A dictionary with a nested dictionary is reduced while preserving metadata fields."""
     data = {
         "meta": {"version": 1, "source": "catalog"},
         "payload": {f"k{i}": "x" * 100 for i in range(50)},
@@ -127,7 +121,6 @@ def test_nested_list_preserves_type():
 
 
 def test_dict_with_long_string_truncated():
-    """Long string values are shortened while scalar fields survive."""
     data = {"id": 1, "description": "x" * 5000, "price": 99.5}
     content, truncated = truncate_for_model(data, 300)
     assert truncated
@@ -138,24 +131,35 @@ def test_dict_with_long_string_truncated():
     assert "truncated" in parsed["description"]
 
 
-def test_dict_fields_dropped():
-    """Fields are dropped and recorded in `_truncated_fields` when needed."""
-    data = {f"k{i}": "v" * 200 for i in range(20)}
-    content, truncated = truncate_for_model(data, 200)
+@pytest.mark.parametrize(
+    ("data", "max_chars", "require_truncated_fields"),
+    [
+        ({f"k{i}": "v" * 200 for i in range(20)}, 200, True),
+        ({"a": "x" * 1000, "b": "y" * 1000}, 60, False),
+        ({f"k{i}": "v" * 50 for i in range(30)}, 100, False),
+        ({f"k{i}": "v" * 30 for i in range(50)}, 100, True),
+    ],
+    ids=[
+        "fields_dropped_recorded",
+        "all_fields_dropped_tiny_budget",
+        "many_small_fields_no_hang",
+        "truncated_fields_compressed",
+    ],
+)
+def test_dict_field_dropping_preserves_valid_dict_under_budget(
+        data: dict[str, Any],
+        max_chars: int,
+        require_truncated_fields: bool,
+):
+    content, truncated = truncate_for_model(data, max_chars)
     assert truncated
-    assert len(content) <= 200
+    assert len(content) <= max_chars
     parsed = json.loads(content)
-    assert TRUNCATED_FIELDS_KEY in parsed
-    assert len(parsed[TRUNCATED_FIELDS_KEY]) > 0
-
-
-def test_dict_all_fields_dropped_when_tiny_budget():
-    """All fields can be dropped for a very small budget, but the result remains valid JSON."""
-    data = {"a": "x" * 1000, "b": "y" * 1000}
-    content, truncated = truncate_for_model(data, 60)
-    assert truncated
-    assert len(content) <= 60
-    json.loads(content)
+    assert isinstance(parsed, dict)
+    if require_truncated_fields:
+        assert TRUNCATED_FIELDS_KEY in parsed
+        assert isinstance(parsed[TRUNCATED_FIELDS_KEY], list)
+        assert len(parsed[TRUNCATED_FIELDS_KEY]) > 0
 
 
 def test_marker_key_collision_with_non_list_value():
@@ -171,7 +175,6 @@ def test_marker_key_collision_with_non_list_value():
 
 
 def test_marker_key_append_to_existing_list():
-    """An existing list `_truncated_fields` value is preserved when fields are dropped."""
     data: dict[str, Any] = {f"k{i}": "v" * 200 for i in range(20)}
     data[TRUNCATED_FIELDS_KEY] = ["prior"]
 
@@ -181,15 +184,6 @@ def test_marker_key_append_to_existing_list():
     parsed = json.loads(content)
     assert isinstance(parsed[TRUNCATED_FIELDS_KEY], list)
     assert "prior" in parsed[TRUNCATED_FIELDS_KEY]
-
-
-def test_many_small_fields_do_not_hang():
-    """Regression: many small fields must not cause an infinite loop."""
-    data = {f"k{i}": "v" * 50 for i in range(30)}
-    content, truncated = truncate_for_model(data, 100)
-    assert truncated
-    assert len(content) <= 100
-    json.loads(content)
 
 
 def test_single_field_string_does_not_hang():
@@ -202,24 +196,11 @@ def test_single_field_string_does_not_hang():
     assert "only" in parsed or TRUNCATED_FIELDS_KEY in parsed
 
 
-def test_truncated_fields_compressed():
-    """An overgrown `_truncated_fields` marker is compressed to fit the budget."""
-    data = {f"k{i}": "v" * 30 for i in range(50)}
-    content, truncated = truncate_for_model(data, 100)
-    assert truncated
-    assert len(content) <= 100
-    parsed = json.loads(content)
-    assert TRUNCATED_FIELDS_KEY in parsed
-    assert isinstance(parsed[TRUNCATED_FIELDS_KEY], list)
-
-
 # ---------------------------------------------------------------------------
 # Non-standard types, cycles & budget boundaries
 # ---------------------------------------------------------------------------
 
 class _Product(BaseModel):
-    """Pydantic model used to verify serialization."""
-
     id: int
     name: str
     price: float
@@ -227,8 +208,6 @@ class _Product(BaseModel):
 
 @dataclass
 class _Point:
-    """Dataclass used to verify serialization."""
-
     x: int
     y: int
 
@@ -250,14 +229,12 @@ class _Point:
     ids=["pydantic", "dataclass", "decimal", "nan_infinity", "bytes", "set", "tuple"],
 )
 def test_non_standard_types_serialized_to_json(obj, expected):
-    """Pydantic models, dataclasses, Decimal, NaN/Inf, bytes, sets, and tuples normalize to JSON-compatible values."""
     content, truncated = truncate_for_model(obj, 1000)
     assert not truncated
     assert json.loads(content) == expected
 
 
 def test_cycle_handling():
-    """Dictionary and list cycles are replaced with a cycle marker."""
     cyclic_dict: dict = {}
     cyclic_dict["self"] = cyclic_dict
     content_dict, _ = truncate_for_model(cyclic_dict, 1000)
@@ -270,7 +247,6 @@ def test_cycle_handling():
 
 
 def test_deeply_nested_depth_marker():
-    """Excessively deep nesting is replaced with a depth marker."""
     data: dict = {}
     cur = data
     for _ in range(MAX_DEPTH + 10):
@@ -281,16 +257,14 @@ def test_deeply_nested_depth_marker():
 
 
 def test_huge_int_returns_valid_fallback():
-    """A huge integer returns a valid fallback when it cannot fit."""
     big = 10 ** 2000
     content, truncated = truncate_for_model({"n": big}, 20)
     assert truncated
     assert len(content) <= 20
-    json.loads(content)
+    assert isinstance(json.loads(content), dict)
 
 
 def test_bool_cannot_be_partially_truncated():
-    """A boolean exceeding a tiny budget is never partially sliced; a valid JSON fallback is returned."""
     content, truncated = truncate_for_model(True, 3)
     assert truncated
     assert len(content) <= 3
@@ -299,14 +273,14 @@ def test_bool_cannot_be_partially_truncated():
 
 @pytest.mark.parametrize("max_chars", [50, 100, 200, 500, 1000, 5000])
 def test_always_valid_json_for_reasonable_limits(max_chars):
-    """The result is valid JSON and within budget for reasonable limits."""
     data = {
         "items": [{"id": i, "desc": "x" * 100} for i in range(100)],
         "note": "y" * 500,
     }
-    content, _ = truncate_for_model(data, max_chars)
+    content, truncated = truncate_for_model(data, max_chars)
+    assert truncated is True
     assert len(content) <= max_chars
-    json.loads(content)
+    assert isinstance(json.loads(content), dict)
 
 
 @pytest.mark.parametrize(
@@ -314,12 +288,13 @@ def test_always_valid_json_for_reasonable_limits(max_chars):
     [
         ({"a": 1}, 0, ("",)),
         ("hello", 1, ("0",)),
-        ({"a": 1}, 2, ('""', "[]", "{}", "0")),
+        ({"a": 1}, 2, ("{}",)),
+        ([1], 2, ("[]",)),
     ],
-    ids=["zero", "one_char", "two_chars"],
+    ids=["zero", "one_char", "two_chars_dict", "two_chars_list"],
 )
 def test_tiny_max_chars_boundaries(payload, max_chars, allowed_outputs):
-    """Tiny budgets (0, 1, 2) return '' for 0, '0' for 1, and a minimal valid JSON fragment for 2."""
+    """Tiny budgets preserve the outer JSON container type at max_chars >= 2 ('{}' / '[]'), '0' at 1, and '' at 0."""
     content, truncated = truncate_for_model(payload, max_chars)
     assert truncated
     assert len(content) <= max_chars
@@ -399,7 +374,6 @@ def _assert_valid_truncation_markers(node: Any) -> None:
     max_chars=st.integers(min_value=0, max_value=4000),
 )
 def test_property_truncate_budget_valid_json_and_lossless_roundtrip(value: Any, max_chars: int) -> None:
-    """Output fits budget, parses as valid JSON when max_chars > 0, and is lossless if untruncated."""
     content, truncated = truncate_for_model(value, max_chars)
 
     assert len(content) <= max_chars
@@ -426,7 +400,6 @@ def test_property_truncate_recompression_is_stable_under_budget(
         first_budget: int,
         second_budget: int,
 ) -> None:
-    """Re-truncating an already truncated payload succeeds and obeys the new budget."""
     first_content, _ = truncate_for_model(value, first_budget)
     first_parsed = json.loads(first_content)
 
@@ -447,7 +420,6 @@ def test_property_truncate_recompression_is_stable_under_budget(
     max_chars=st.integers(min_value=1, max_value=1500),
 )
 def test_property_truncate_markers_maintain_schema_without_key_collisions(value: Any, max_chars: int) -> None:
-    """Synthetic ``_truncated`` and ``_truncated_fields`` markers keep valid types and counts on collision-free inputs."""
     content, _ = truncate_for_model(value, max_chars)
     parsed = json.loads(content)
     _assert_valid_truncation_markers(parsed)

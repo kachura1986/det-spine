@@ -1,10 +1,11 @@
-"""Contract tests for Pydantic models: extra='forbid', frozen=True, Reply usage, and Task validation."""
+"""Contract tests for Pydantic models: extra='forbid', frozen=True, and Reply usage validation."""
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from _testing import agent_dict, make_budget_limits, make_mutable_binary_content, model_dict
+from _testing import agent_dict, make_budget_limits, model_dict
 from pydantic import BaseModel, ValidationError
-from pydantic_ai.messages import BinaryContent, ImageUrl
+from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 
 from det_spine import (
     AgentConfig,
@@ -22,7 +23,6 @@ from det_spine import (
     TerminationReason,
     ToolSettings,
 )
-from det_spine.domain.task import validate_initial_messages
 from det_spine.tools.base_tools import GetDatetimeArgs
 
 _BUDGET_LIMITS = make_budget_limits(max_tokens=1000)
@@ -165,133 +165,96 @@ def test_reply_accepts_incomplete_reason_enum_and_rejects_arbitrary_strings(reas
             Reply(incomplete_reason=bad_reason)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize(
-    'bad_messages',
-    [
-        [],
-        ['not-a-dict'],
-        [{'role': 'system', 'content': 'sys'}],
-        [{'role': 'tool', 'content': 'out'}],
-        [{'content': 'missing role'}],
-        [{'role': 'assistant', 'content': [{'type': 'text', 'text': 'hi'}]}],
-        [{'role': 'assistant', 'content': 123}],
-        [{'role': 'assistant', 'content': b'raw'}],
-        [{'role': 'user', 'content': b'raw'}],
-        [{'role': 'user', 'content': bytearray(b'raw')}],
-        [{'role': 'user', 'content': memoryview(b'raw')}],
-        [{'role': 'user', 'content': memoryview(b'')}],
-        [{'role': 'user', 'content': 123}],
-        [{'role': 'user', 'content': {'type': 'text', 'text': 'hi'}}],
-        [{'role': 'user', 'content': [{'type': 'audio', 'data': 'x'}]}],
-        [{'role': 'user', 'content': [{'type': 'text', 'text': 123}]}],
-        [{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': '   '}}]}],
-        [{'role': 'user', 'content': [123]}],
-        [{'role': 'user', 'content': [None]}],
-    ],
-    ids=[
-        'empty_list',
-        'non_dict_item',
-        'system_role',
-        'tool_role',
-        'missing_role',
-        'assistant_multimodal_list',
-        'assistant_int_content',
-        'assistant_bytes_content',
-        'user_bytes_content',
-        'user_bytearray_content',
-        'user_memoryview_content',
-        'user_empty_memoryview_content',
-        'user_int_content',
-        'user_bare_dict_content',
-        'unsupported_multimodal_type',
-        'non_str_text_field',
-        'blank_image_url',
-        'int_multimodal_item',
-        'none_multimodal_item',
-    ],
+_FORBIDDEN_SCHEMA_RST_TOKENS: tuple[str, ...] = (
+    '``',
+    ':class:',
+    ':func:',
+    ':mod:',
+    ':meth:',
+    ':attr:',
+    ':data:',
 )
-def test_task_initial_messages_fail_fast_validation(bad_messages: Any) -> None:
-    """validate_initial_messages (snapshot=True/False) and Task reject empty, non-mapping, unsupported-role, invalid top-level content, and invalid multimodal initial_messages."""
-    with pytest.raises(ValueError):
-        validate_initial_messages(bad_messages)
 
-    with pytest.raises(ValueError):
-        validate_initial_messages(bad_messages, snapshot=False)
-
-    with pytest.raises(ValidationError):
-        Task(
-            system_prompt='sys',
-            initial_messages=bad_messages,
-            budget_limits=_BUDGET_LIMITS,
-        )
-
-
-def test_task_initial_messages_accepts_valid_multimodal_items() -> None:
-    """Task accepts text, valid image_url dicts, native ImageUrl / BinaryContent items, and assistant content=None."""
-    img = ImageUrl(url='https://example.test/native.png')
-    blob = BinaryContent(data=b'png-bytes', media_type='image/png')
-    task = Task(
-        system_prompt='sys',
-        initial_messages=[
-            {
-                'role': 'user',
-                'content': [
-                    'plain text',
-                    {'type': 'text', 'text': 'dict text'},
-                    {'type': 'image_url', 'image_url': {'url': 'https://example.test/a.png'}},
-                    img,
-                    blob,
-                ],
-            },
-            {'role': 'assistant', 'content': 'ok'},
-            {'role': 'assistant', 'content': None},
-        ],
-        budget_limits=_BUDGET_LIMITS,
-    )
-
-    assert len(task.initial_messages) == 3
-
-
-@pytest.mark.parametrize(
-    'forged_value',
-    [True, object(), '_PREVALIDATED_TOKEN'],
-    ids=['bool_true', 'foreign_object', 'token_name_str'],
+_PUBLIC_SCHEMA_MODELS: tuple[type[BaseModel], ...] = (
+    AgentConfig,
+    ModelSettings,
+    ToolSettings,
+    AgentPolicy,
+    RetrySettings,
+    BudgetLimits,
+    TariffRates,
+    ContextLimits,
+    AgentResult,
+    Task,
+    Reply,
+    GetDatetimeArgs,
 )
-def test_task_model_validate_rejects_forged_prevalidated_context(forged_value: Any) -> None:
-    """Forged context values cannot bypass Task.initial_messages validation or deep-snapshotting."""
-    forged_context = {'_prevalidated_initial_messages': forged_value}
 
-    for bad_messages in ([], [{'role': 'system', 'content': 'sys'}]):
-        with pytest.raises(ValidationError):
-            Task.model_validate(
-                {
-                    'system_prompt': 'sys',
-                    'initial_messages': bad_messages,
-                    'budget_limits': _BUDGET_LIMITS,
-                },
-                context=forged_context,
-            )
 
-    img_part: dict[str, Any] = {'type': 'image_url', 'image_url': {'url': 'https://example.test/orig.png'}}
-    ba_buf = bytearray(b'forged-buf')
-    native_bin = make_mutable_binary_content(ba_buf)
+class _CallableTolerantJsonSchemaGenerator(GenerateJsonSchema):
+    """Allow JSON Schema generation for in-process models (Task) carrying Python Callable fields."""
 
-    raw_content: list[Any] = [img_part, native_bin]
-    task = Task.model_validate(
-        {
-            'system_prompt': 'sys',
-            'initial_messages': [{'role': 'user', 'content': raw_content}],
-            'budget_limits': _BUDGET_LIMITS,
-        },
-        context=forged_context,
+    def handle_invalid_for_json_schema(self, schema: Any, error_info: str) -> JsonSchemaValue:
+        if error_info == 'core_schema.CallableSchema':
+            return {}
+        return super().handle_invalid_for_json_schema(schema, error_info)
+
+
+def _iter_schema_field_descriptions(node: Any, *, path: str = '$') -> Iterator[tuple[str, str]]:
+    """Yield ``(json_path, description)`` for field properties in ``model_json_schema()``, skipping model docstrings."""
+    if not isinstance(node, dict):
+        return
+
+    props = node.get('properties')
+    if isinstance(props, dict):
+        for field_name, prop_schema in props.items():
+            prop_path = f'{path}.properties.{field_name}'
+            if isinstance(prop_schema, dict):
+                desc = prop_schema.get('description')
+                if isinstance(desc, str):
+                    yield prop_path, desc
+                yield from _iter_schema_field_descriptions(prop_schema, path=prop_path)
+
+    for defs_key in ('$defs', 'definitions'):
+        defs = node.get(defs_key)
+        if isinstance(defs, dict):
+            for def_name, def_schema in defs.items():
+                yield from _iter_schema_field_descriptions(def_schema, path=f'{path}.{defs_key}.{def_name}')
+
+    for combinator in ('anyOf', 'oneOf', 'allOf'):
+        branches = node.get(combinator)
+        if isinstance(branches, list):
+            for idx, branch in enumerate(branches):
+                yield from _iter_schema_field_descriptions(branch, path=f'{path}.{combinator}[{idx}]')
+
+    if 'items' in node:
+        yield from _iter_schema_field_descriptions(node['items'], path=f'{path}.items')
+
+
+@pytest.mark.parametrize('model_cls', _PUBLIC_SCHEMA_MODELS, ids=lambda cls: cls.__name__)
+def test_public_model_json_schema_field_descriptions_contain_no_rst_markup(
+        model_cls: type[BaseModel],
+) -> None:
+    """Public Pydantic field descriptions in model_fields and model_json_schema() stay free of Sphinx/RST markup."""
+    schema = (
+        model_cls.model_json_schema(schema_generator=_CallableTolerantJsonSchemaGenerator)
+        if model_cls is Task
+        else model_cls.model_json_schema()
     )
+    assert isinstance(schema.get('properties'), dict)
 
-    raw_content.append('mutated')
-    img_part['image_url']['url'] = 'https://evil.test/mutated.png'
-    ba_buf[:] = b'0000000000'
+    violations: list[str] = []
 
-    parts = task.initial_messages[0]['content']
-    assert len(parts) == 2
-    assert parts[0] == {'type': 'image_url', 'image_url': {'url': 'https://example.test/orig.png'}}
-    assert isinstance(parts[1], BinaryContent)
-    assert type(parts[1].data) is bytes and parts[1].data == b'forged-buf'
+    for field_name, field_info in model_cls.model_fields.items():
+        desc = field_info.description
+        if isinstance(desc, str):
+            for token in _FORBIDDEN_SCHEMA_RST_TOKENS:
+                if token in desc:
+                    violations.append(f'{model_cls.__name__}.model_fields[{field_name!r}] contains {token!r}: {desc!r}')
+
+    for json_path, desc in _iter_schema_field_descriptions(schema):
+        for token in _FORBIDDEN_SCHEMA_RST_TOKENS:
+            if token in desc:
+                violations.append(f'{model_cls.__name__} {json_path} contains {token!r}: {desc!r}')
+
+    assert not violations, 'RST/Sphinx markup leaked into field descriptions:\n' + '\n'.join(violations)

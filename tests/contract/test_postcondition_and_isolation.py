@@ -1,7 +1,5 @@
 """Contract tests for postcondition lifecycle, async PostconditionSpec timeouts, retry limits, error handling, and concurrent service isolation."""
 import asyncio
-import gc
-import warnings
 from pathlib import Path
 from typing import Any
 
@@ -17,9 +15,9 @@ from _testing import (
 from contract._driver import (
     EngineSpy,
     ScriptStep,
-    _make_scripted_pydantic_model,
     assert_zero_pii,
     extract_user_prompts,
+    make_scripted_pydantic_model,
     run_contract_scenario,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -35,9 +33,6 @@ from det_spine import (
 )
 from det_spine.domain import PostconditionSpec
 
-# ---------------------------------------------------------------------------
-# Postcondition lifecycle (retry, tool interleave, override, disable, invalid shape, exception)
-# ---------------------------------------------------------------------------
 
 async def test_postcondition_retry_with_tool_interleave_and_override_isolation(
         tmp_path: Path,
@@ -246,8 +241,7 @@ async def test_postcondition_error_preserves_answer_and_traces_zero_pii(
     """Raising, malformed, or coroutine-returning sync postconditions preserve candidate answer without RuntimeWarning."""
     cfg = make_agent_config(tools=[])
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+    with assert_no_resource_warnings(categories=(ResourceWarning, RuntimeWarning)):
         res, records, raw_trace, _ = await run_contract_scenario(
             tmp_path=tmp_path,
             steps=[ScriptStep(text='SECRET-CANDIDATE-ANSWER')],
@@ -256,10 +250,7 @@ async def test_postcondition_error_preserves_answer_and_traces_zero_pii(
             run_postcondition=bad_verifier,
             run_postcondition_name='broken_rule',
         )
-        gc.collect()
-        gc.collect()
 
-    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert res.reason is TerminationReason.POSTCONDITION_ERROR
     assert res.verified is False
     assert res.answer == 'SECRET-CANDIDATE-ANSWER'
@@ -274,10 +265,6 @@ async def test_postcondition_error_preserves_answer_and_traces_zero_pii(
     assert errors[0]['attempt'] == 1
     assert errors[0]['retries'] == 0
 
-
-# ---------------------------------------------------------------------------
-# Async postcondition & PostconditionSpec (nested timeouts)
-# ---------------------------------------------------------------------------
 
 async def test_async_postcondition_and_spec_retry_and_name_resolution_e2e(
         tmp_path: Path,
@@ -350,7 +337,7 @@ async def test_async_postcondition_three_way_timeout_classification_e2e(
         expected_answer: str | None,
         expected_error_kind: str,
 ) -> None:
-    """E2E smoke: nested async postcondition timeouts map to BUDGET_TIME vs POSTCONDITION_ERROR with zero-PII traces."""
+    """Nested async postcondition timeouts map to BUDGET_TIME vs POSTCONDITION_ERROR with zero-PII traces."""
 
     async def _verifier(_answer: str) -> tuple[bool, str]:
         if mode == 'internal_timeout':
@@ -376,10 +363,6 @@ async def test_async_postcondition_three_way_timeout_classification_e2e(
     assert_zero_pii(raw_trace, ['SECRET-CANDIDATE', 'SECRET-INTERNAL-TIMEOUT'])
     assert any(r.get('kind') == expected_error_kind for r in records)
 
-
-# ---------------------------------------------------------------------------
-# Concurrent isolation on a shared AgentService instance
-# ---------------------------------------------------------------------------
 
 async def test_concurrent_runs_on_shared_service_stay_isolated(
         tmp_path: Path,
@@ -417,7 +400,7 @@ async def test_concurrent_runs_on_shared_service_stay_isolated(
             tag = _tag_from_pydantic_messages(messages)
             step = per_tag_queues[tag].pop(0)
             await asyncio.sleep(0.01)
-            tmp_model = _make_scripted_pydantic_model(settings, [step], spy=EngineSpy())
+            tmp_model = make_scripted_pydantic_model(settings, [step], spy=EngineSpy())
             return await tmp_model.function(messages, info)
 
         return FunctionModel(_handler, model_name=settings.model_name)

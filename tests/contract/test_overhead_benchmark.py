@@ -4,7 +4,7 @@ import platform
 import sys
 import time
 import tracemalloc
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,11 +19,13 @@ from _testing import (
     make_infinite_tool_loop_model,
     make_malformed_and_ungrounded_model,
     make_rate_limit_storm_model,
+    make_text_model,
     make_truncation_storm_model,
+    percentile,
     user_msg,
 )
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import AgentRunError, ModelHTTPError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
@@ -40,12 +42,6 @@ from det_spine import (
 from det_spine.runtime.history import adapt_initial_messages
 
 _ZERO_BACKOFF_RETRY = RetrySettings(max_retries=1, backoff_seconds=0.0, min_timeout_seconds=0.01)
-
-
-def _percentile(sorted_values: Sequence[float], pct: float) -> float:
-    """Compute a deterministic nearest-rank percentile from a non-empty sorted sequence."""
-    idx = min(len(sorted_values) - 1, int(len(sorted_values) * pct))
-    return sorted_values[idx]
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,23 +100,10 @@ async def _measure_mode(
         profile=profile,
         mode=mode,
         steps_per_run=steps_per_run,
-        p50_ms_per_step=_percentile(latencies_ms_per_step, 0.50),
-        p95_ms_per_step=_percentile(latencies_ms_per_step, 0.95),
-        p50_peak_kb_per_run=_percentile(peak_kbs, 0.50),
+        p50_ms_per_step=percentile(latencies_ms_per_step, 0.50),
+        p95_ms_per_step=percentile(latencies_ms_per_step, 0.95),
+        p50_peak_kb_per_run=percentile(peak_kbs, 0.50),
     )
-
-
-def _make_single_step_model() -> FunctionModel:
-    """Zero-I/O single-step FunctionModel."""
-
-    def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del messages, info
-        return ModelResponse(
-            parts=[TextPart(content='benchmark-ok')],
-            usage=RequestUsage(input_tokens=40, output_tokens=12),
-        )
-
-    return FunctionModel(_handler, model_name='bench-single')
 
 
 def _make_multi_step_model(step_state: dict[str, int]) -> FunctionModel:
@@ -180,7 +163,7 @@ async def test_runtime_overhead_vs_raw_pydantic_ai_benchmark(tmp_path: Path) -> 
     all_stats: list[_OverheadStats] = []
 
     # --- Profile A: single-step (1 LLM step, no tools, no postcondition) ---
-    single_model = _make_single_step_model()
+    single_model = make_text_model('benchmark-ok', model_name='bench-single', repeat_last=True)
     raw_single_agent: Agent[None, str] = Agent(
         single_model,
         system_prompt='You are a benchmark assistant.',
@@ -369,7 +352,7 @@ async def test_runtime_overhead_vs_raw_pydantic_ai_benchmark(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 
 @pytest.mark.benchmark
-async def test_adversarial_eval_comparison_vs_raw_pydantic_ai_benchmark(tmp_path: Path) -> None:
+async def test_adversarial_eval_comparison_vs_raw_pydantic_ai_benchmark() -> None:
     """Compare raw PydanticAI vs det_spine across adversarial failure classes and print summary table."""
     rows: list[tuple[str, str, str]] = []
     raw_cap = UsageLimits(request_limit=15)
@@ -401,7 +384,7 @@ async def test_adversarial_eval_comparison_vs_raw_pydantic_ai_benchmark(tmp_path
     loop_cfg = make_agent_config(
         budget={'max_steps': 6, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
         policy={'empty_limit': 2, 'repeat_limit': 2, 'finalize_on_max_steps': False},
-        retry=_ZERO_BACKOFF_RETRY.model_dump(),
+        retry=_ZERO_BACKOFF_RETRY,
         tools=['echo'],
     )
     svc_loop = build_agent_services(
@@ -445,7 +428,7 @@ async def test_adversarial_eval_comparison_vs_raw_pydantic_ai_benchmark(tmp_path
     fanout_cfg = make_agent_config(
         budget={'max_steps': 6, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
         policy={'empty_limit': 2, 'repeat_limit': 3, 'max_tool_calls_per_step': 4},
-        retry=_ZERO_BACKOFF_RETRY.model_dump(),
+        retry=_ZERO_BACKOFF_RETRY,
         tools=['echo'],
     )
     svc_fanout = build_agent_services(
@@ -470,20 +453,27 @@ async def test_adversarial_eval_comparison_vs_raw_pydantic_ai_benchmark(tmp_path
         make_truncation_storm_model(mode='unclosed_think', recover_after=1),
         output_type=str,
     )
+    raw_trunc_leaked_think = False
+    raw_trunc_exc: AgentRunError | None = None
     try:
         raw_trunc_res = await raw_trunc_agent.run('go')
+        raw_trunc_leaked_think = '<think>' in raw_trunc_res.output
         raw_trunc_outcome = (
             'returned unstripped <think>'
-            if '<think>' in raw_trunc_res.output
+            if raw_trunc_leaked_think
             else f'output ({len(raw_trunc_res.output)} chars)'
         )
-    except Exception as exc:  # noqa: BLE001
+    except AgentRunError as exc:
+        raw_trunc_exc = exc
         raw_trunc_outcome = f'{type(exc).__name__} (unrecovered)'
+    assert raw_trunc_leaked_think or raw_trunc_exc is not None, (
+        f'Expected raw PydanticAI to leak <think> or raise AgentRunError, got: {raw_trunc_outcome}'
+    )
 
     trunc_cfg = make_agent_config(
         budget={'max_steps': 4, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
         policy={'empty_limit': 2, 'repeat_limit': 3, 'truncation_limit': 1},
-        retry=_ZERO_BACKOFF_RETRY.model_dump(),
+        retry=_ZERO_BACKOFF_RETRY,
         tools=[],
     )
     svc_trunc = build_agent_services(
@@ -510,12 +500,13 @@ async def test_adversarial_eval_comparison_vs_raw_pydantic_ai_benchmark(tmp_path
     try:
         await raw_429_agent.run('go')
         raw_429_outcome = 'recovered'
-    except Exception as exc:  # noqa: BLE001
+    except ModelHTTPError as exc:
         raw_429_outcome = f'{type(exc).__name__} (0% recovery)'
+    assert raw_429_outcome == 'ModelHTTPError (0% recovery)'
 
     rl_cfg = make_agent_config(
         budget={'max_steps': 4, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
-        retry=_ZERO_BACKOFF_RETRY.model_dump(),
+        retry=_ZERO_BACKOFF_RETRY,
         tools=[],
     )
     svc_429 = build_agent_services(
@@ -595,12 +586,13 @@ async def test_adversarial_eval_comparison_vs_raw_pydantic_ai_benchmark(tmp_path
     try:
         await raw_env_agent.run('go', usage_limits=UsageLimits(request_limit=3))
         raw_env_outcome = 'completed'
-    except Exception as exc:  # noqa: BLE001
-        raw_env_outcome = f'{type(exc).__name__}'
+    except AgentRunError as exc:
+        raw_env_outcome = type(exc).__name__
+    assert raw_env_outcome != 'completed'
 
     env_cfg = make_agent_config(
         budget={'max_steps': 4, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
-        retry=_ZERO_BACKOFF_RETRY.model_dump(),
+        retry=_ZERO_BACKOFF_RETRY,
         tools=['echo'],
     )
     svc_env = build_agent_services(
@@ -618,7 +610,7 @@ async def test_adversarial_eval_comparison_vs_raw_pydantic_ai_benchmark(tmp_path
         f'{res_env.reason.value} (1 step, 0 tool calls)',
     ))
 
-    print(f'\n[bench-eval] det_spine={det_spine.__version__} (tmp={tmp_path.name})')
+    print(f'\n[bench-eval] det_spine={det_spine.__version__}')
     print('| Adversarial Scenario | Raw PydanticAI | det_spine |')
     print('| :--- | :--- | :--- |')
     for scenario, raw_out, spine_out in rows:

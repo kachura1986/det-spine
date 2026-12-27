@@ -9,9 +9,15 @@ from typing import Any
 
 import pytest
 from _testing import assert_no_resource_warnings
-from tracing.conftest import _patch_jsonl_open
+from tracing._io_faults import _patch_jsonl_open, measure_trace_record_bytes
 
 from det_spine import TRACE_SCHEMA_VERSION, Trace, TraceWriter
+from det_spine.tools import ToolResult, ToolStatus
+
+
+def _emit_tool(trace: Trace, name: str = 'evt', *, step: int = 0) -> None:
+    """Emit a deterministic public tool record."""
+    trace.tool(step, {'name': name, 'arguments': {}}, ToolResult(status=ToolStatus.OK), 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +54,15 @@ def test_trace_writer_concurrent_ordering_and_cleanup_stress(
         return f'20261222_120000_{seq:08x}'
 
     monkeypatch.setattr(Trace, 'generate_run_id', staticmethod(_unique_run_id))
+
+    small_tool_bytes = measure_trace_record_bytes(
+        lambda tr: _emit_tool(tr, 'evt', step=9),
+        agent_name='agent_0',
+    )
+    trunc_cap_bytes = small_tool_bytes * 3
+    burst_tool_name = 'burst_' + ('a' * 32)
+    oversized_x_name = 'oversized_' + ('x' * trunc_cap_bytes)
+    oversized_y_name = 'oversized_' + ('y' * trunc_cap_bytes)
 
     # Inject thread yields on every write/close plus sparse real pauses so queues saturate without slow Windows CI
     io_counts = {'writes': 0, 'closes': 0}
@@ -118,7 +133,7 @@ def test_trace_writer_concurrent_ordering_and_cleanup_stress(
                             try:
                                 if t.path is not None:
                                     for seq in range(4):
-                                        t._write({'t': 'evt', 'seq': seq})
+                                        _emit_tool(t, 'evt', step=seq)
                                         sent += 1
                             finally:
                                 t.close()
@@ -140,7 +155,7 @@ def test_trace_writer_concurrent_ordering_and_cleanup_stress(
                             try:
                                 if t.path is not None:
                                     for seq in range(6):
-                                        t._write({'t': 'evt', 'seq': seq, 'pad': 'a' * 32})
+                                        _emit_tool(t, burst_tool_name, step=seq)
                                         sent += 1
                             finally:
                                 t.close()
@@ -157,16 +172,15 @@ def test_trace_writer_concurrent_ordering_and_cleanup_stress(
 
                         elif bucket == 2:
                             # Truncation while commands are in flight (inflight > 0 -> pending_truncations)
-                            cap_bytes = 350
-                            t = Trace(writer, agent_name=agent_name, max_file_bytes=cap_bytes)
+                            t = Trace(writer, agent_name=agent_name, max_file_bytes=trunc_cap_bytes)
                             try:
                                 if t.path is not None:
-                                    t._write({'t': 'evt', 'seq': 0})
-                                    t._write({'t': 'evt', 'seq': 1})
-                                    t._write({'t': 'evt', 'seq': 2})
-                                    t._write({'t': 'evt', 'seq': 3, 'pad': 'x' * 400})
-                                    t._write({'t': 'evt', 'seq': 4})
-                                    t._write({'t': 'evt', 'seq': 5})
+                                    _emit_tool(t, 'evt', step=0)
+                                    _emit_tool(t, 'evt', step=1)
+                                    _emit_tool(t, 'evt', step=2)
+                                    _emit_tool(t, oversized_x_name, step=3)
+                                    _emit_tool(t, 'evt', step=4)
+                                    _emit_tool(t, 'evt', step=5)
                             finally:
                                 t.close()
                             if t.path is not None:
@@ -175,20 +189,19 @@ def test_trace_writer_concurrent_ordering_and_cleanup_stress(
                                         run_id=t.run_id,
                                         path=t.path,
                                         agent_name=agent_name,
-                                        max_file_bytes=cap_bytes,
+                                        max_file_bytes=trunc_cap_bytes,
                                         sent_events=0,
                                         expect_truncated=True,
                                     ))
 
                         elif (run_idx // 4) % 2 == 0:
                             # Idle truncation (inflight == 0 after flush -> ready_truncations)
-                            cap_bytes = 350
-                            t = Trace(writer, agent_name=agent_name, max_file_bytes=cap_bytes)
+                            t = Trace(writer, agent_name=agent_name, max_file_bytes=trunc_cap_bytes)
                             try:
                                 if t.path is not None:
                                     assert writer.flush(timeout=5.0)
-                                    t._write({'t': 'evt', 'seq': 0, 'pad': 'y' * 400})
-                                    t._write({'t': 'evt', 'seq': 1})
+                                    _emit_tool(t, oversized_y_name, step=0)
+                                    _emit_tool(t, 'evt', step=1)
                             finally:
                                 t.close()
                             if t.path is not None:
@@ -197,7 +210,7 @@ def test_trace_writer_concurrent_ordering_and_cleanup_stress(
                                         run_id=t.run_id,
                                         path=t.path,
                                         agent_name=agent_name,
-                                        max_file_bytes=cap_bytes,
+                                        max_file_bytes=trunc_cap_bytes,
                                         sent_events=0,
                                         expect_truncated=True,
                                     ))
@@ -208,9 +221,9 @@ def test_trace_writer_concurrent_ordering_and_cleanup_stress(
                             sent = 0
                             try:
                                 if t.path is not None:
-                                    t._write({'t': 'evt', 'seq': 0})
+                                    _emit_tool(t, 'evt', step=0)
                                     sent += 1
-                                    t._write({'t': 'evt', 'seq': 1})
+                                    _emit_tool(t, 'evt', step=1)
                                     sent += 1
                             finally:
                                 t.close()
@@ -280,12 +293,12 @@ def test_trace_writer_concurrent_ordering_and_cleanup_stress(
         assert all(rec['run_id'] == spec.run_id for rec in records)
         assert all(rec['schema_version'] == TRACE_SCHEMA_VERSION for rec in records)
 
-        evt_records = [rec for rec in records if rec['t'] == 'evt']
+        evt_records = [rec for rec in records if rec['t'] == 'tool']
         drop_indices = [idx for idx, rec in enumerate(records) if rec['t'] == 'records_dropped']
         trunc_indices = [idx for idx, rec in enumerate(records) if rec['t'] == 'truncated_at_bytes']
 
         # Regular records preserve FIFO order and carry agent
-        seqs = [rec['seq'] for rec in evt_records]
+        seqs = [rec['step'] for rec in evt_records]
         assert seqs == sorted(seqs)
         assert len(seqs) == len(set(seqs))
         assert all(rec['agent'] == spec.agent_name for rec in evt_records)

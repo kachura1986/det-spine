@@ -1,9 +1,10 @@
-"""Unit tests for tools/errors.py and ToolError / ToolDomainError / ToolResult invariants in tools/tool.py."""
+"""Unit tests for det_spine.tools.errors: failure classification, Retry-After, validation hints, and error logging."""
 import logging
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from _testing import BAD_TEMP_LOG_LEVELS, _FakeAPIStatusError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from det_spine._context import bind_run_id
@@ -17,30 +18,12 @@ from det_spine.tools.errors import (
     validation_hint,
 )
 from det_spine.tools.tool import (
-    _MAX_ERROR_MESSAGE_CHARS,
     TemporaryFailureLogLevel,
     ToolDomainError,
     ToolError,
     ToolErrorCode,
-    ToolResult,
     ToolStatus,
 )
-
-
-class _StatusError(Exception):
-    """Minimal HTTP-status exception stand-in covering httpx, requests, and aiohttp shapes."""
-
-    def __init__(self, *, status_code=None, status=None, response=None, headers=None) -> None:
-        super().__init__('http error')
-        if status_code is not None:
-            self.status_code = status_code
-        if status is not None:
-            self.status = status
-        if response is not None:
-            self.response = response
-        if headers is not None:
-            self.headers = headers
-
 
 # ---------------------------------------------------------------------------
 # is_temporary_failure
@@ -87,18 +70,18 @@ def test_is_temporary_failure_checks_mro_and_class_name():
 )
 def test_is_temporary_failure_http_status_codes(status: int, expected: bool):
     """HTTP 429 and 5xx (500..599) on status_code, status (aiohttp), or response.status_code (httpx) are temporary; other codes are permanent."""
-    assert is_temporary_failure(_StatusError(status_code=status)) is expected
-    assert is_temporary_failure(_StatusError(status=status)) is expected
-    assert is_temporary_failure(_StatusError(response=SimpleNamespace(status_code=status))) is expected
+    assert is_temporary_failure(_FakeAPIStatusError(status_code=status)) is expected
+    assert is_temporary_failure(_FakeAPIStatusError(status=status)) is expected
+    assert is_temporary_failure(_FakeAPIStatusError(response=SimpleNamespace(status_code=status))) is expected
 
 
 def test_is_temporary_failure_ignores_non_int_status():
     """Non-integer and bool status attributes are ignored rather than raising TypeError."""
-    assert is_temporary_failure(_StatusError(status_code='503')) is False
-    assert is_temporary_failure(_StatusError(status_code=True)) is False
-    assert is_temporary_failure(_StatusError(status_code=False)) is False
-    assert is_temporary_failure(_StatusError(status_code=503.0)) is False
-    assert is_temporary_failure(_StatusError(response=SimpleNamespace(status_code=None))) is False
+    assert is_temporary_failure(_FakeAPIStatusError(status_code='503')) is False
+    assert is_temporary_failure(_FakeAPIStatusError(status_code=True)) is False
+    assert is_temporary_failure(_FakeAPIStatusError(status_code=False)) is False
+    assert is_temporary_failure(_FakeAPIStatusError(status_code=503.0)) is False
+    assert is_temporary_failure(_FakeAPIStatusError(response=SimpleNamespace(status_code=None))) is False
 
 
 # ---------------------------------------------------------------------------
@@ -409,8 +392,8 @@ def test_temporary_failure_log_level_does_not_affect_other_codes_or_uncaught_exc
     uncaught_exceptions = [
         TimeoutError('socket timeout'),
         ConnectionError('connection reset'),
-        _StatusError(status_code=429),
-        _StatusError(status_code=503),
+        _FakeAPIStatusError(status_code=429),
+        _FakeAPIStatusError(status_code=503),
     ]
 
     with bind_run_id('run-scope-1'):
@@ -453,7 +436,7 @@ def test_temporary_failure_log_level_does_not_affect_other_codes_or_uncaught_exc
         assert rec.error_code == ToolErrorCode.TEMPORARY_FAILURE.value
 
 
-@pytest.mark.parametrize('bad_level', ['error', 'WARNING', '', None, 10])
+@pytest.mark.parametrize('bad_level', BAD_TEMP_LOG_LEVELS)
 def test_invalid_temporary_failure_log_level_fails_fast(bad_level: Any):
     """domain_refusal_result and handle_execution_exception reject invalid temporary_failure_log_level values."""
     with pytest.raises(ValueError, match='temporary_failure_log_level'):
@@ -473,12 +456,12 @@ def test_invalid_temporary_failure_log_level_fails_fast(bad_level: Any):
 
 def test_handle_execution_exception_http_429_extracts_retry_after_and_4xx_fails_permanently():
     """HTTP 429/5xx map to TEMPORARY_FAILURE with Retry-After; 4xx maps to EXECUTION_FAILED."""
-    httpx_429 = _StatusError(
+    httpx_429 = _FakeAPIStatusError(
         response=SimpleNamespace(status_code=429, headers={'Retry-After': '12'}),
     )
-    aiohttp_429 = _StatusError(status=429, headers={'retry-after': '5.5'})
-    http_503 = _StatusError(response=SimpleNamespace(status_code=503, headers={}))
-    http_404 = _StatusError(response=SimpleNamespace(status_code=404, headers={'Retry-After': '10'}))
+    aiohttp_429 = _FakeAPIStatusError(status=429, headers={'retry-after': '5.5'})
+    http_503 = _FakeAPIStatusError(response=SimpleNamespace(status_code=503, headers={}))
+    http_404 = _FakeAPIStatusError(response=SimpleNamespace(status_code=404, headers={'Retry-After': '10'}))
 
     res_httpx = handle_execution_exception('fetch', httpx_429)
     assert res_httpx.error.error_code is ToolErrorCode.TEMPORARY_FAILURE
@@ -499,167 +482,6 @@ def test_handle_execution_exception_http_429_extracts_retry_after_and_4xx_fails_
     assert res_404.error.error_code is ToolErrorCode.EXECUTION_FAILED
     assert res_404.retryable is False
     assert res_404.error.retry_after is None
-
-
-# ---------------------------------------------------------------------------
-# ToolDomainError, ToolError & ToolResult invariants
-# ---------------------------------------------------------------------------
-
-def test_tool_domain_error_validation_and_conversion():
-    """ToolDomainError validates message, hint, retryable, error_code (forbidding UNKNOWN_TOOL), and retry_after."""
-    default_err = ToolDomainError('Access denied')
-    assert default_err.error_code is ToolErrorCode.DOMAIN_REFUSED
-    assert default_err.hint == ''
-    assert default_err.retryable is False
-    assert default_err.retry_after is None
-    converted = default_err.to_tool_error()
-    assert converted.error_code is ToolErrorCode.DOMAIN_REFUSED
-    assert converted.is_user_message is True
-    assert converted.message == 'Access denied'
-
-    retry_err = ToolDomainError('Quota paused', retryable=True, retry_after=0)
-    assert retry_err.retry_after == 0.0
-    assert isinstance(retry_err.retry_after, float)
-
-    for bad_msg in ('', '   ', 123, None):
-        with pytest.raises(ValueError, match='message'):
-            ToolDomainError(bad_msg)  # type: ignore[arg-type]
-
-    with pytest.raises(TypeError, match='hint'):
-        ToolDomainError('denied', hint=123)  # type: ignore[arg-type]
-
-    with pytest.raises(TypeError, match='retryable'):
-        ToolDomainError('denied', retryable=1)  # type: ignore[arg-type]
-
-    with pytest.raises(TypeError, match='error_code'):
-        ToolDomainError('denied', error_code='domain_refused')  # type: ignore[arg-type]
-
-    with pytest.raises(ValueError, match='UNKNOWN_TOOL'):
-        ToolDomainError('denied', error_code=ToolErrorCode.UNKNOWN_TOOL)
-
-    for bad_retry_after in (-0.1, float('nan'), float('inf'), float('-inf'), True, False, '5', 10 ** 400):
-        with pytest.raises(ValueError, match='retry_after'):
-            ToolDomainError('denied', retry_after=bad_retry_after)  # type: ignore[arg-type]
-
-
-def test_tool_error_validates_fields_in_post_init():
-    """ToolError.__post_init__ validates error_code, message, hint, retryable, and retry_after and coerces int retry_after to float."""
-    ok_err = ToolError(ToolErrorCode.TEMPORARY_FAILURE, 'busy', retryable=True, retry_after=0)
-    assert ok_err.retry_after == 0.0
-    assert isinstance(ok_err.retry_after, float)
-
-    unknown_err = ToolError(ToolErrorCode.UNKNOWN_TOOL, 'not registered', retryable=True)
-    assert unknown_err.error_code is ToolErrorCode.UNKNOWN_TOOL
-
-    with pytest.raises(TypeError, match='error_code'):
-        ToolError('validation', 'msg')  # type: ignore[arg-type]
-
-    for bad_msg in (123, '', '   '):
-        with pytest.raises(ValueError, match='message'):
-            ToolError(ToolErrorCode.VALIDATION, bad_msg)  # type: ignore[arg-type]
-
-    with pytest.raises(TypeError, match='hint'):
-        ToolError(ToolErrorCode.VALIDATION, 'msg', hint=123)  # type: ignore[arg-type]
-
-    with pytest.raises(TypeError, match='retryable'):
-        ToolError(ToolErrorCode.VALIDATION, 'msg', retryable='no')  # type: ignore[arg-type]
-
-    for bad_retry_after in ('5', True, -1, float('nan'), float('inf'), float('-inf'), 10 ** 400):
-        with pytest.raises(ValueError, match='retry_after'):
-            ToolError(
-                ToolErrorCode.TEMPORARY_FAILURE,
-                'msg',
-                retryable=True,
-                retry_after=bad_retry_after,  # type: ignore[arg-type]
-            )
-
-
-def test_tool_error_is_user_message_and_message_truncation():
-    """DOMAIN_REFUSED forces is_user_message=True; non-bool is rejected; oversized messages are truncated."""
-    core_err = ToolError(ToolErrorCode.VALIDATION, 'bad args', 'fix', retryable=True)
-    assert core_err.is_user_message is False
-
-    domain_err = ToolError(ToolErrorCode.DOMAIN_REFUSED, 'business refusal')
-    assert domain_err.is_user_message is True
-
-    with pytest.raises(TypeError, match='is_user_message'):
-        ToolError(ToolErrorCode.VALIDATION, 'msg', is_user_message='yes')  # type: ignore[arg-type]
-
-    exact_limit = 'x' * _MAX_ERROR_MESSAGE_CHARS
-    assert ToolError(ToolErrorCode.DOMAIN_REFUSED, exact_limit).message == exact_limit
-
-    over_limit = 'HEAD-' + ('y' * (_MAX_ERROR_MESSAGE_CHARS + 500)) + '-TAIL'
-    truncated_err = ToolError(ToolErrorCode.DOMAIN_REFUSED, over_limit)
-    assert len(truncated_err.message) <= _MAX_ERROR_MESSAGE_CHARS
-    assert '…[truncated ' in truncated_err.message
-
-
-def test_tool_error_hint_truncation_boundary():
-    """Hints up to 200 chars stay intact; 201+ chars are truncated to 197 + '...'."""
-    exact_200 = 'a' * 200
-    err_exact = ToolError(ToolErrorCode.VALIDATION, 'msg', exact_200, retryable=True)
-    assert err_exact.hint == exact_200
-
-    over_200 = 'b' * 201
-    err_over = ToolError(ToolErrorCode.VALIDATION, 'msg', over_200, retryable=True)
-    assert len(err_over.hint) == 200
-    assert err_over.hint == 'b' * 197 + '...'
-
-
-def test_tool_error_to_model_formatting():
-    """to_model omits Hint when empty, renders retry_after=0.0 explicitly, and appends retry guidance."""
-    retryable_err = ToolError(
-        ToolErrorCode.TEMPORARY_FAILURE,
-        'Rate limited',
-        'Wait',
-        retryable=True,
-        retry_after=0.0,
-    )
-    assert retryable_err.to_model() == (
-        'ERROR temporary_failure. Rate limited. Hint: Wait. '
-        'Retry after 0.0 sec. Retry is possible.'
-    )
-
-    permanent_err = ToolError(
-        ToolErrorCode.EXECUTION_FAILED,
-        'Boom',
-        'Stop',
-        retryable=False,
-    )
-    assert permanent_err.to_model() == (
-        'ERROR execution_failed. Boom. Hint: Stop. '
-        'Retrying with the same arguments will not help.'
-    )
-
-    no_hint_err = ToolError(
-        ToolErrorCode.DOMAIN_REFUSED,
-        'Insufficient balance',
-        hint='   ',
-        retryable=False,
-    )
-    assert no_hint_err.to_model() == (
-        'ERROR domain_refused. Insufficient balance. '
-        'Retrying with the same arguments will not help.'
-    )
-
-
-def test_tool_result_invariants_and_to_model():
-    """ToolResult enforces status/error consistency and returns OK content verbatim."""
-    with pytest.raises(TypeError, match='ToolStatus'):
-        ToolResult(status='ok')  # type: ignore[arg-type]
-
-    with pytest.raises(ValueError, match='must not contain an error'):
-        ToolResult(
-            status=ToolStatus.OK,
-            error=ToolError(ToolErrorCode.VALIDATION, 'm', 'h', retryable=True),
-        )
-
-    with pytest.raises(ValueError, match='must contain an error'):
-        ToolResult(status=ToolStatus.ERROR, error=None)
-
-    ok_res = ToolResult(status=ToolStatus.OK, content='{"raw": true}')
-    assert ok_res.to_model() == '{"raw": true}'
-    assert ok_res.retryable is False
 
 
 def test_synthetic_error_result_helpers():

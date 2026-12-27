@@ -189,7 +189,7 @@ async def test_closed_trace_writer_falls_back_to_noop_trace(service_kwargs, trac
 
 
 # ---------------------------------------------------------------------------
-# postcondition: precedence and __init__ fail-fast validation
+# postcondition: precedence and per-run overrides
 # ---------------------------------------------------------------------------
 
 async def test_postcondition_name_default_and_override_isolation(service_kwargs):
@@ -308,79 +308,6 @@ async def test_postcondition_none_logs_oneshot_warning_when_service_default_conf
     with caplog.at_level(logging.WARNING, logger="det_spine.service"):
         await unverified_service.run([user_msg(content="q3")], postcondition=None)
     assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
-
-
-def test_invalid_postcondition_name_in_init_fails_fast(service_kwargs):
-    """Invalid, orphan, or conflicting postcondition_name fails fast in AgentService.__init__."""
-    runner = FakeRunner()
-
-    with pytest.raises(ValueError, match="postcondition is None"):
-        AgentService(
-            **{**service_kwargs, "runner": runner},
-            semaphore=asyncio.Semaphore(1),
-            postcondition=None,
-            postcondition_name="orphan_rule",
-        )
-
-    with pytest.raises(ValueError, match="postcondition_name"):
-        AgentService(
-            **{**service_kwargs, "runner": runner},
-            semaphore=asyncio.Semaphore(1),
-            postcondition=lambda _a: (True, "ok"),
-            postcondition_name="   ",
-        )
-
-    with pytest.raises(ValueError, match="conflicts with external name 'other_rule'"):
-        AgentService(
-            **{**service_kwargs, "runner": runner},
-            semaphore=asyncio.Semaphore(1),
-            postcondition=PostconditionSpec(fn=async_verifier, name="spec_rule"),
-            postcondition_name="other_rule",
-        )
-
-
-def test_system_prompt_and_agent_name_validation_in_init_fails_fast(service_kwargs):
-    """AgentService.__init__ allows empty system_prompt, rejects non-str system_prompt with TypeError, and rejects invalid agent_name with ValueError."""
-    for valid_prompt in ("", "   "):
-        svc = AgentService(
-            **{**service_kwargs, "system_prompt": valid_prompt},
-            semaphore=asyncio.Semaphore(1),
-        )
-        assert svc._system_prompt == valid_prompt
-
-    for bad_prompt in (None, 123, ["sys"], b"sys"):
-        with pytest.raises(TypeError, match="system_prompt must be a str"):
-            AgentService(
-                **{**service_kwargs, "system_prompt": bad_prompt},
-                semaphore=asyncio.Semaphore(1),
-            )
-
-    for bad_agent_name in ("", "   ", "\n\t ", 123, ["agent"]):
-        with pytest.raises(ValueError, match="agent_name"):
-            AgentService(
-                **service_kwargs,
-                semaphore=asyncio.Semaphore(1),
-                agent_name=bad_agent_name,  # type: ignore[arg-type]
-            )
-
-
-def test_queue_timeout_seconds_validation_in_init_fails_fast(service_kwargs):
-    """AgentService.__init__ accepts None or positive finite queue_timeout_seconds and rejects invalid values."""
-    for valid_timeout in (None, 1, 0.25):
-        svc = AgentService(
-            **service_kwargs,
-            semaphore=asyncio.Semaphore(1),
-            queue_timeout_seconds=valid_timeout,
-        )
-        assert svc._queue_timeout_seconds == valid_timeout
-
-    for bad_timeout in (0, -0.5, True, False, float("nan"), float("inf"), float("-inf"), "1.0"):
-        with pytest.raises(ValueError, match="queue_timeout_seconds"):
-            AgentService(
-                **service_kwargs,
-                semaphore=asyncio.Semaphore(1),
-                queue_timeout_seconds=bad_timeout,  # type: ignore[arg-type]
-            )
 
 
 # ---------------------------------------------------------------------------

@@ -1,3 +1,9 @@
+"""Usage extraction, response normalization, and postcondition output validation for ``det_spine.runtime``.
+
+INTERNAL: this module is not part of the public ``det_spine`` API and is excluded from
+backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+"""
+
 import asyncio
 import logging
 import math
@@ -296,11 +302,11 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
     distinguish run wall-clock exhaustion (``_TerminationAbort(TerminationReason.BUDGET_TIME)`` with ``answer=None``),
     individual rule timeout, and internal ``TimeoutError`` raised by the verifier itself. Preserves the cleaned
     candidate answer via ``_PostconditionAbort`` on any verifier exception, invalid return shape, or rule timeout, and
-    via ``_TerminationAbort(TerminationReason.POSTCONDITION_FAILED, answer=...)`` when retries exceed
-    ``policy.postcondition_limit``. When a failed check has no remaining steps (``not budget.can_start_step()``),
-    stores the formatted observation in ``pending_postcondition_observation`` for finalization (when
-    ``not fail_closed_on_budget``, ``finalize_on_max_steps``, and ``has_tool_results`` hold) and raises
-    ``_TerminationAbort(TerminationReason.BUDGET_STEPS)`` instead of ``ModelRetry``.
+    via ``_TerminationAbort(TerminationReason.POSTCONDITION_FAILED, answer=...)`` when prior retries reach
+    ``policy.postcondition_limit`` (``retries >= policy.postcondition_limit``). When a failed check has no remaining
+    steps (``not budget.can_start_step()``), stores the formatted observation in ``pending_postcondition_observation``
+    for finalization (when ``not fail_closed_on_budget``, ``finalize_on_max_steps``, and ``has_tool_results`` hold)
+    and raises ``_TerminationAbort(TerminationReason.BUDGET_STEPS)`` instead of ``ModelRetry``.
     """
     deps = ctx.deps
     progress = deps.progress

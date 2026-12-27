@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import pytest
-from _testing import make_select_ctx, make_tool
+from _testing import BAD_NON_NEGATIVE_FLOATS, SpySearchBackend, make_select_ctx, make_tool
 
 import det_spine.tools.search as search_mod
 from det_spine.tools import ToolRegistry, ToolsetMode, ToolStatus
@@ -60,37 +60,16 @@ async def test_bm25_accepts_boundary_hyperparameters_normalizes_to_float_and_sea
 
 
 @pytest.mark.parametrize(
-    'bad_k1',
-    [-0.1, -1, True, False, float('nan'), float('inf'), float('-inf'), '1.5', 10 ** 400],
-    ids=['neg_float', 'neg_int', 'bool_true', 'bool_false', 'nan', 'inf', 'neg_inf', 'str', 'overflow_int'],
-)
-def test_bm25_rejects_invalid_k1_fail_fast(bad_k1: Any) -> None:
-    """InMemoryBM25SearchBackend fails fast with ValueError on negative, bool, non-finite, str, or overflowing k1."""
-    with pytest.raises(ValueError, match='k1'):
-        InMemoryBM25SearchBackend([make_tool('entity_a')], k1=bad_k1)
-
-
-@pytest.mark.parametrize(
-    'bad_b',
-    [-0.01, -1, 1.01, 2, True, False, float('nan'), float('inf'), float('-inf'), '0.75', 10 ** 400],
-    ids=[
-        'neg_float',
-        'neg_int',
-        'above_1_float',
-        'above_1_int',
-        'bool_true',
-        'bool_false',
-        'nan',
-        'inf',
-        'neg_inf',
-        'str',
-        'overflow_int',
+    ('param', 'bad_value'),
+    [
+        *(('k1', v) for v in BAD_NON_NEGATIVE_FLOATS),
+        *(('b', v) for v in (*BAD_NON_NEGATIVE_FLOATS, 1.01, 2)),
     ],
 )
-def test_bm25_rejects_invalid_b_fail_fast(bad_b: Any) -> None:
-    """InMemoryBM25SearchBackend fails fast with ValueError on b outside [0.0, 1.0], bool, non-finite, str, or overflowing int."""
-    with pytest.raises(ValueError, match='b'):
-        InMemoryBM25SearchBackend([make_tool('entity_a')], b=bad_b)
+def test_bm25_rejects_invalid_hyperparameters_fail_fast(param: str, bad_value: Any) -> None:
+    """InMemoryBM25SearchBackend fails fast with ValueError on invalid k1 (< 0) or b (outside [0.0, 1.0])."""
+    with pytest.raises(ValueError, match=param):
+        InMemoryBM25SearchBackend([make_tool('entity_a')], **{param: bad_value})
 
 
 async def test_bm25_english_aliases_snake_case_and_word_inflections() -> None:
@@ -401,21 +380,21 @@ async def test_preselect_resolver_memoizes_per_run_and_query_with_bounded_lru_an
     """Push resolver memoizes successful lookups per (run_id, sha256(query)), skips caching errors, and bounds cache size."""
     monkeypatch.setattr(search_mod, '_PRESELECT_CACHE_MAX_SIZE', 2)
 
-    seen_queries: list[str] = []
     fail_next = False
 
-    class _CountingBackend:
+    class _FlakyBackend:
         async def search(self, query: str, *, limit: int) -> Sequence[str]:
-            del limit
-            seen_queries.append(query)
+            del query, limit
             if fail_next:
                 raise ConnectionError('transient search error')
             return ['entity_a']
 
+    spy_backend = SpySearchBackend(_FlakyBackend())
+
     ts = create_tool_search_toolset(
         'entities',
         [make_tool('entity_a'), make_tool('entity_b')],
-        backend=_CountingBackend(),
+        backend=spy_backend,
         preselect_top_k=2,
         resolve_timeout_seconds=1.0,
     )
@@ -429,7 +408,7 @@ async def test_preselect_resolver_memoizes_per_run_and_query_with_bounded_lru_an
     r3 = await ts.resolver(make_select_ctx('find entity', run_id='run-1', step=3))
     assert list(r1) == ['entity_a']
     assert r2 == r1 and r3 == r1
-    assert seen_queries == ['find entity']
+    assert spy_backend.queries == ['find entity']
 
     # Cache keys store SHA-256 digests rather than raw user prompt text
     expected_digest = hashlib.sha256(b'find entity').hexdigest()
@@ -438,31 +417,31 @@ async def test_preselect_resolver_memoizes_per_run_and_query_with_bounded_lru_an
 
     # Distinct query in same run or same query in a new run_id queries the backend
     await ts.resolver(make_select_ctx('other query', run_id='run-1', step=4))
-    assert len(seen_queries) == 2
+    assert spy_backend.calls == 2
 
     # Touch ('run-1', 'find entity') so ('run-1', 'other query') becomes LRU and gets evicted on 3rd key
     await ts.resolver(make_select_ctx('find entity', run_id='run-1', step=5))
-    assert len(seen_queries) == 2
+    assert spy_backend.calls == 2
 
     await ts.resolver(make_select_ctx('find entity', run_id='run-2', step=1))
-    assert len(seen_queries) == 3
+    assert spy_backend.calls == 3
 
     # ('run-1', 'find entity') survived LRU eviction; ('run-1', 'other query') was evicted and re-queries
     await ts.resolver(make_select_ctx('find entity', run_id='run-1', step=6))
-    assert len(seen_queries) == 3
+    assert spy_backend.calls == 3
     await ts.resolver(make_select_ctx('other query', run_id='run-1', step=7))
-    assert len(seen_queries) == 4
+    assert spy_backend.calls == 4
 
     # Transient backend failure is not cached: subsequent retry on next step succeeds
     fail_next = True
     with pytest.raises(ConnectionError, match='transient search error'):
         await ts.resolver(make_select_ctx('flaky query', run_id='run-err', step=1))
-    assert len(seen_queries) == 5
+    assert spy_backend.calls == 5
 
     fail_next = False
     recovered = await ts.resolver(make_select_ctx('flaky query', run_id='run-err', step=2))
     assert list(recovered) == ['entity_a']
-    assert len(seen_queries) == 6
+    assert spy_backend.calls == 6
 
 
 async def test_preselect_resolver_concurrent_cache_miss_updates_lru_via_move_to_end(
@@ -473,21 +452,25 @@ async def test_preselect_resolver_concurrent_cache_miss_updates_lru_via_move_to_
 
     first_entered = asyncio.Event()
     release_first = asyncio.Event()
-    calls: list[str] = []
 
     class _ConcurrentBackend:
+        def __init__(self) -> None:
+            self._paused_once = False
+
         async def search(self, query: str, *, limit: int) -> Sequence[str]:
             del limit
-            calls.append(query)
-            if query == 'query a' and len(calls) == 1:
+            if query == 'query a' and not self._paused_once:
+                self._paused_once = True
                 first_entered.set()
                 await release_first.wait()
             return ['entity_a'] if query == 'query a' else ['entity_b']
 
+    spy_backend = SpySearchBackend(_ConcurrentBackend())
+
     ts = create_tool_search_toolset(
         'entities',
         [make_tool('entity_a'), make_tool('entity_b')],
-        backend=_ConcurrentBackend(),
+        backend=spy_backend,
         preselect_top_k=2,
         resolve_timeout_seconds=1.0,
     )
@@ -520,13 +503,59 @@ async def test_preselect_resolver_concurrent_cache_miss_updates_lru_via_move_to_
 
     assert list(ts.resolver._cache) == [key_a, key_c]
     assert key_b not in ts.resolver._cache
-    assert len(calls) == 4
+    assert spy_backend.calls == 4
 
     # A is still cached; B was evicted and hits the backend again
     await ts.resolver(make_select_ctx('query a', run_id='run-1', step=5))
-    assert len(calls) == 4
+    assert spy_backend.calls == 4
     await ts.resolver(make_select_ctx('query b', run_id='run-1', step=6))
-    assert len(calls) == 5
+    assert spy_backend.calls == 5
+
+
+async def test_preselect_resolver_lru_cache_is_isolated_per_toolset_instance() -> None:
+    """Independent create_tool_search_toolset instances own separate _PreselectResolver LRU caches."""
+    entries_a = [make_tool('alpha_a', description='Alpha entity A'), make_tool('alpha_b', description='Alpha entity B')]
+    entries_b = [make_tool('beta_a', description='Beta entity A'), make_tool('beta_b', description='Beta entity B')]
+
+    spy_a = SpySearchBackend(InMemoryBM25SearchBackend(entries_a))
+    spy_b = SpySearchBackend(InMemoryBM25SearchBackend(entries_b))
+
+    ts_a = create_tool_search_toolset(
+        'entities_a',
+        entries_a,
+        backend=spy_a,
+        preselect_top_k=2,
+        resolve_timeout_seconds=1.0,
+    )
+    ts_b = create_tool_search_toolset(
+        'entities_b',
+        entries_b,
+        backend=spy_b,
+        preselect_top_k=2,
+        resolve_timeout_seconds=1.0,
+    )
+    assert isinstance(ts_a.resolver, search_mod._PreselectResolver)
+    assert isinstance(ts_b.resolver, search_mod._PreselectResolver)
+    assert ts_a.resolver._cache is not ts_b.resolver._cache
+
+    ctx = make_select_ctx('entity', run_id='shared-run-id', step=1)
+
+    res_a1 = await ts_a.resolver(ctx)
+    assert set(res_a1) == {'alpha_a', 'alpha_b'}
+    assert spy_a.calls == 1
+    assert spy_b.calls == 0
+
+    # Warming ts_a must not serve cached entries to ts_b for the same (run_id, query)
+    res_b1 = await ts_b.resolver(ctx)
+    assert set(res_b1) == {'beta_a', 'beta_b'}
+    assert spy_a.calls == 1
+    assert spy_b.calls == 1
+
+    # Subsequent calls hit each toolset's own cache independently
+    assert await ts_a.resolver(make_select_ctx('entity', run_id='shared-run-id', step=2)) == res_a1
+    assert await ts_b.resolver(make_select_ctx('entity', run_id='shared-run-id', step=2)) == res_b1
+    assert spy_a.calls == 1
+    assert spy_b.calls == 1
 
 
 def test_create_tool_search_toolset_pure_pull_mode_disables_resolver() -> None:

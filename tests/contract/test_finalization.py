@@ -1,5 +1,6 @@
 """Contract tests for step-budget finalization, deterministic fallback, overrun handling, and tariff billing."""
 import asyncio
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -478,12 +479,41 @@ async def test_finalization_retries_transient_error_without_incrementing_steps(
     assert fallbacks[0]['message'] == 'llm_transient'
 
 
-async def test_finalization_skips_llm_when_tokens_below_minimum(
+@pytest.mark.parametrize(
+    ('config_overrides', 'in_tokens', 'out_tokens'),
+    [
+        (
+                {
+                    'budget': {
+                        'max_steps': 1,
+                        'max_seconds': 30,
+                        'max_tokens': MIN_EXPECTED_TOKENS + 100,
+                        'max_cost': 0.5,
+                    },
+                },
+                150,
+                50,
+        ),
+        (
+                {
+                    'model': {'tariff': {'input_cost_per_million': 100.0, 'output_cost_per_million': 100.0}},
+                    'budget': {'max_steps': 1, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.01},
+                },
+                50,
+                40,
+        ),
+    ],
+    ids=['tokens_below_minimum', 'preflight_cost_exceeds_remaining'],
+)
+async def test_finalization_skips_llm_when_preflight_budget_exhausted(
         tmp_path: Path,
+        config_overrides: dict[str, Any],
+        in_tokens: int,
+        out_tokens: int,
 ) -> None:
-    """If remaining tokens drop below MIN_EXPECTED_TOKENS before finalization, skip LLM and emit budget_exhausted."""
+    """If remaining tokens drop below MIN_EXPECTED_TOKENS or pre-flight cost exceeds remaining_cost, skip LLM and emit budget_exhausted."""
     cfg = make_agent_config(
-        budget={'max_steps': 1, 'max_seconds': 30, 'max_tokens': MIN_EXPECTED_TOKENS + 100, 'max_cost': 0.5},
+        **config_overrides,
         policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
         tools=['echo'],
     )
@@ -493,42 +523,8 @@ async def test_finalization_skips_llm_when_tokens_below_minimum(
         steps=[
             ScriptStep(
                 tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': {'value': 'saved'}}],
-                in_tokens=150,
-                out_tokens=50,
-            ),
-        ],
-        finalize_step=ScriptStep(text='must not be called'),
-        config=cfg,
-        tools=[echo_tool()],
-    )
-
-    assert res.reason is TerminationReason.BUDGET_STEPS
-    assert res.finalization is Finalization.FALLBACK
-    assert res.answer is not None and 'PAYLOAD:saved' in res.answer
-    assert spy.call_count == 1
-    fallbacks = [r for r in records if r.get('kind') == 'finalization_fallback']
-    assert len(fallbacks) == 1
-    assert fallbacks[0]['message'] == 'budget_exhausted'
-
-
-async def test_finalization_skips_llm_when_preflight_cost_exceeds_remaining(
-        tmp_path: Path,
-) -> None:
-    """If pre-flight input cost for finalization exceeds remaining_cost, skip LLM and emit budget_exhausted."""
-    cfg = make_agent_config(
-        model={'tariff': {'input_cost_per_million': 100.0, 'output_cost_per_million': 100.0}},
-        budget={'max_steps': 1, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.01},
-        policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
-        tools=['echo'],
-    )
-
-    res, records, _, spy = await run_contract_scenario(
-        tmp_path=tmp_path,
-        steps=[
-            ScriptStep(
-                tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': {'value': 'saved'}}],
-                in_tokens=50,
-                out_tokens=40,
+                in_tokens=in_tokens,
+                out_tokens=out_tokens,
             ),
         ],
         finalize_step=ScriptStep(text='must not be called'),
@@ -548,9 +544,11 @@ async def test_finalization_skips_llm_when_preflight_cost_exceeds_remaining(
 
 
 async def test_finalization_accounting_failure_falls_back_without_retry(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """record_llm failure during finalization falls back with accounting_failed without retrying."""
+    """record_llm failure during finalization logs 'Failed to record finalization LLM usage.' and falls back with accounting_failed without retrying."""
     real_record = Budget.record_llm
     record_calls = 0
 
@@ -568,13 +566,14 @@ async def test_finalization_accounting_failure_falls_back_without_retry(
         tools=['echo'],
     )
 
-    res, records, _, spy = await run_contract_scenario(
-        tmp_path=tmp_path,
-        steps=[ScriptStep(tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': {'value': 'saved'}}])],
-        finalize_step=ScriptStep(text='unbilled final answer', in_tokens=10, out_tokens=5),
-        config=cfg,
-        tools=[echo_tool()],
-    )
+    with caplog.at_level(logging.ERROR, logger='det_spine.runtime.output'):
+        res, records, _, spy = await run_contract_scenario(
+            tmp_path=tmp_path,
+            steps=[ScriptStep(tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': {'value': 'saved'}}])],
+            finalize_step=ScriptStep(text='unbilled final answer', in_tokens=10, out_tokens=5),
+            config=cfg,
+            tools=[echo_tool()],
+        )
 
     assert res.reason is TerminationReason.BUDGET_STEPS
     assert res.finalization is Finalization.FALLBACK
@@ -584,6 +583,61 @@ async def test_finalization_accounting_failure_falls_back_without_retry(
     fallbacks = [r for r in records if r.get('kind') == 'finalization_fallback']
     assert len(fallbacks) == 1
     assert fallbacks[0]['message'] == 'accounting_failed'
+
+    error_logs = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(error_logs) == 1
+    assert 'Failed to record finalization LLM usage.' in error_logs[0].message
+    assert 'Failed to normalize finalization LLM response.' not in error_logs[0].message
+    assert error_logs[0].step == 1
+    assert error_logs[0].run_id == res.run_id
+    assert error_logs[0].exc_info is not None
+    assert error_logs[0].exc_info[0] is RuntimeError
+
+
+async def test_finalization_normalization_failure_falls_back_without_retry_and_logs_distinct_error(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """normalize_model_response failure during finalization logs 'Failed to normalize finalization LLM response.' and falls back with accounting_failed."""
+
+    def _fail_finalizer_normalize(_response: Any) -> Any:
+        raise ValueError('finalizer normalization failure')
+
+    monkeypatch.setattr('det_spine.runtime.finalizer.normalize_model_response', _fail_finalizer_normalize)
+    cfg = make_agent_config(
+        budget={'max_steps': 1, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
+        policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
+        tools=['echo'],
+    )
+
+    with caplog.at_level(logging.ERROR, logger='det_spine.runtime.output'):
+        res, records, _, spy = await run_contract_scenario(
+            tmp_path=tmp_path,
+            steps=[ScriptStep(tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': {'value': 'saved'}}])],
+            finalize_step=ScriptStep(text='unnormalized final answer', in_tokens=10, out_tokens=5),
+            config=cfg,
+            tools=[echo_tool()],
+        )
+
+    assert res.reason is TerminationReason.BUDGET_STEPS
+    assert res.finalization is Finalization.FALLBACK
+    assert res.answer is not None and 'PAYLOAD:saved' in res.answer
+    assert 'unnormalized final answer' not in res.answer
+    assert spy.call_count == 2
+    fallbacks = [r for r in records if r.get('kind') == 'finalization_fallback']
+    assert len(fallbacks) == 1
+    assert fallbacks[0]['message'] == 'accounting_failed'
+    assert not any(r['t'] == 'finalize' for r in records)
+
+    error_logs = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(error_logs) == 1
+    assert 'Failed to normalize finalization LLM response.' in error_logs[0].message
+    assert 'Failed to record finalization LLM usage.' not in error_logs[0].message
+    assert error_logs[0].step == 1
+    assert error_logs[0].run_id == res.run_id
+    assert error_logs[0].exc_info is not None
+    assert error_logs[0].exc_info[0] is ValueError
 
 
 async def test_yaml_optional_tariffs_bill_identically_in_step_and_finalizer_and_trace(
@@ -794,7 +848,7 @@ async def test_finalization_context_overflow_falls_back_cleanly(
     ) -> Any:
         nonlocal calls
         calls += 1
-        if warning is not None and 'final step' in warning:
+        if warning == FINALIZE_ANCHOR:
             raise cw_mod.ContextOverflow('finalize_overflow', 'Finalize context too large')
         return real_prepare_model_history(messages, system_prompt=system_prompt, warning=warning, **kwargs)
 

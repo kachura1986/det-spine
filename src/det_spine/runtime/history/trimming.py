@@ -146,18 +146,21 @@ def _truncate_tool_return_parts(
         message: ModelMessage,
         *,
         limits: ContextLimits = DEFAULT_CONTEXT_LIMITS,
+        tool_trim_cache: dict[tuple[int, int], tuple[str, str]] | None = None,
 ) -> ModelMessage:
     """
     Trim oversized ``ToolReturnPart`` payloads to ``limits.per_tool_msg_limit`` without mutating input.
 
     CONTRACT: trims ``str`` payloads exceeding ``limits.per_tool_msg_limit`` structurally via
     ``truncate_for_model`` when the stripped string parses as a JSON object or array (preserving valid JSON and
-    staying idempotent in O(1) on already-trimmed ``ModelMessage`` lists; within ``Agent.run()``, PydanticAI keeps
-    untrimmed history across steps so ``json.loads`` re-runs on raw oversized parts — see ADR 0005,
-    ``docs/adr/0005-pydantic-ai-integration-contract.md``), falling back to ``truncate_text`` (2/3 head + 1/3 tail
-    within ``limits.per_tool_msg_limit``) for non-JSON or excessively nested strings, and serializes oversized
-    ``dict`` / ``list`` payloads via ``truncate_for_model`` (leaving small structured payloads untouched); all other
-    message and part types are returned unchanged.
+    staying idempotent in O(1) on already-trimmed ``ModelMessage`` lists; when ``tool_trim_cache`` is supplied,
+    results for exact ``str`` payloads are memoized by ``(id(raw_str), limit)`` with a strong reference to
+    ``raw_str`` verified via ``is``, so subsequent steps inside ``Agent.run()`` reuse the trimmed string in O(1)
+    without re-running ``json.loads`` — keep ``tool_trim_cache`` strictly per-run so oversized tool outputs are not
+    pinned in memory after the run completes), falling back to ``truncate_text`` (2/3 head + 1/3 tail within
+    ``limits.per_tool_msg_limit``) for non-JSON or excessively nested strings, and serializes oversized ``dict`` /
+    ``list`` payloads via ``truncate_for_model`` (leaving small structured payloads untouched); all other message
+    and part types are returned unchanged.
     """
     if not isinstance(message, ModelRequest):
         return message
@@ -172,17 +175,25 @@ def _truncate_tool_return_parts(
             continue
         tool_part = cast(ToolReturnPart, part)
         if isinstance(tool_part.content, str) and len(tool_part.content) > limit:
+            raw_str = tool_part.content
             trimmed_content: str | None = None
-            stripped = tool_part.content.lstrip()
-            if stripped.startswith(('{', '[')):
-                try:
-                    parsed = json.loads(stripped)
-                except (ValueError, RecursionError):
-                    parsed = None
-                if isinstance(parsed, (dict, list)):
-                    trimmed_content, _ = truncate_for_model(parsed, limit)
+            if tool_trim_cache is not None and type(raw_str) is str:
+                cached = tool_trim_cache.get((id(raw_str), limit))
+                if cached is not None and cached[0] is raw_str:
+                    trimmed_content = cached[1]
             if trimmed_content is None:
-                trimmed_content = truncate_text(tool_part.content, limit)
+                stripped = raw_str.lstrip()
+                if stripped.startswith(('{', '[')):
+                    try:
+                        parsed = json.loads(stripped)
+                    except (ValueError, RecursionError):
+                        parsed = None
+                    if isinstance(parsed, (dict, list)):
+                        trimmed_content, _ = truncate_for_model(parsed, limit)
+                if trimmed_content is None:
+                    trimmed_content = truncate_text(raw_str, limit)
+                if tool_trim_cache is not None and type(raw_str) is str:
+                    tool_trim_cache[(id(raw_str), limit)] = (raw_str, trimmed_content)
             new_parts.append(replace(tool_part, content=trimmed_content))
             changed = True
         elif isinstance(tool_part.content, (dict, list)):
@@ -208,6 +219,7 @@ def _trim_model_messages_with_budget(
         tail_observation: str | None = None,
         limits: ContextLimits = DEFAULT_CONTEXT_LIMITS,
         binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
+        tool_trim_cache: dict[tuple[int, int], tuple[str, str]] | None = None,
 ) -> tuple[list[ModelMessage], list[dict[str, Any]], int, int]:
     """
     Trim ``ModelMessage`` groups under ``history_budget_chars`` and ``limits.max_messages``.
@@ -236,7 +248,10 @@ def _trim_model_messages_with_budget(
 
     max_messages = limits.max_messages
     hash_cache = binary_hash_cache if binary_hash_cache is not None else {}
-    normalized = [_truncate_tool_return_parts(msg, limits=limits) for msg in messages]
+    normalized = [
+        _truncate_tool_return_parts(msg, limits=limits, tool_trim_cache=tool_trim_cache)
+        for msg in messages
+    ]
     spans = _group_model_messages(normalized)
     groups: list[list[ModelMessage]] = [list(normalized[lo:hi + 1]) for lo, hi in spans]
     groups = _attach_tail_observation(groups, tail_observation)
@@ -351,6 +366,7 @@ def prepare_model_history(
         limits: ContextLimits = DEFAULT_CONTEXT_LIMITS,
         tool_schema_chars: int = 0,
         binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
+        tool_trim_cache: dict[tuple[int, int], tuple[str, str]] | None = None,
 ) -> tuple[list[ModelMessage], AgentContextWindow]:
     """
     Trim ``ModelMessage`` history and build the matching ``AgentContextWindow`` in one pass.
@@ -376,6 +392,9 @@ def prepare_model_history(
         tool_schema_chars: Non-negative character weight of visible tool JSON schemas sent on this call.
         binary_hash_cache: Optional per-run memoization dict for immutable ``BinaryContent`` SHA-256 digests
             (see :func:`messages_to_canonical_history` for strong-reference and per-run lifetime semantics).
+        tool_trim_cache: Optional per-run memoization dict for oversized ``str`` ``ToolReturnPart`` trim results
+            keyed by ``(id(raw_str), limit)`` (see :func:`_truncate_tool_return_parts` for strong-reference and
+            per-run lifetime semantics).
 
     Returns:
         Tuple ``(trimmed_messages, context_window)``.
@@ -397,6 +416,7 @@ def prepare_model_history(
         tail_observation=tail_observation,
         limits=limits,
         binary_hash_cache=binary_hash_cache,
+        tool_trim_cache=tool_trim_cache,
     )
 
     return trimmed, AgentContextWindow(

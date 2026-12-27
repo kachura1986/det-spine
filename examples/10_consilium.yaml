@@ -1,7 +1,9 @@
 # Multi-model consilium configuration for examples/10_multi_model_consilium.py.
 #
 # Notes:
-# - `model_name` encodes a route prefix (`<route>::<default_wire_model>`) parsed by model_factory.
+# - `model_name` encodes a route prefix (`<route>::<illustrative_model>`) parsed by model_factory;
+#   the suffix after `<route>::` is illustrative and is overridden in model_factory by
+#   MODEL_NAME / SECONDARY_MODEL_NAME / ARBITER_MODEL_NAME.
 # - `provider` is intentionally omitted (null) so infer_provider() recognizes OpenAIChatModel
 #   as 'openai' and keeps financially safe HTTP 429 retries active without startup warnings.
 # - `max_concurrent_runs` is intentionally omitted here because per-family semaphores are injected

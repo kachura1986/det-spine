@@ -71,7 +71,7 @@ class AgentResult(BaseModel):
     )
     finalization: Finalization = Field(
         default=Finalization.NONE,
-        description="How the final answer was produced (see :class:`Finalization`).",
+        description="How the final answer was produced (Finalization enum: 'llm', 'fallback', or 'none').",
     )
 
     @model_validator(mode='after')

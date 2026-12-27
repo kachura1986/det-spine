@@ -54,9 +54,11 @@ class AgentPolicy(BaseModel):
         gt=0,
         le=5,
         description=(
-            "Maximum consecutive no-progress steps (empty, incomplete error/unknown, or fan-out-exceeded responses). "
-            "``IncompleteReason.CONTENT_FILTER`` terminates the run with ``CONTENT_FILTER`` immediately, while "
-            "``IncompleteReason.MAX_OUTPUT_TOKENS`` is bounded by ``truncation_limit``."
+            "Maximum consecutive no-progress responses allowed (empty, incomplete error/unknown, or exceeding "
+            "max_tool_calls_per_step) before terminating with TerminationReason.NO_PROGRESS on the "
+            "(empty_limit + 1)-th consecutive such step. IncompleteReason.CONTENT_FILTER terminates the run "
+            "immediately with CONTENT_FILTER, while IncompleteReason.MAX_OUTPUT_TOKENS is bounded by "
+            "truncation_limit."
         ),
     )
     repeat_limit: int = Field(
@@ -69,8 +71,8 @@ class AgentPolicy(BaseModel):
         ge=0,
         le=3,
         description=(
-            "Maximum retries after ``IncompleteReason.MAX_OUTPUT_TOKENS`` without intervening progress before "
-            "terminating with ``TerminationReason.OUTPUT_TRUNCATED`` (0 stops on the first truncated reply; "
+            "Maximum retries after IncompleteReason.MAX_OUTPUT_TOKENS without intervening progress before "
+            "terminating with TerminationReason.OUTPUT_TRUNCATED (0 stops on the first truncated reply; "
             "counter resets only on a valid progress step)."
         ),
     )
@@ -80,25 +82,25 @@ class AgentPolicy(BaseModel):
         le=10,
         description=(
             "Optional maximum number of retries after failed postcondition checks before terminating with "
-            "``TerminationReason.POSTCONDITION_FAILED`` (0 stops on the first failure; ``None`` bounds retries "
-            "only by ``BudgetLimits.max_steps``)."
+            "TerminationReason.POSTCONDITION_FAILED (0 stops on the first failure; None bounds retries "
+            "only by BudgetLimits.max_steps)."
         ),
     )
     fail_closed_on_budget: bool = Field(
         default=False,
         description=(
-            "When True, any ``BUDGET_*`` termination returns ``answer=None`` and ``Finalization.NONE`` "
-            "(skipping post-max_steps finalization even when ``finalize_on_max_steps=True``) so unverified "
+            "When True, any BUDGET_* termination returns answer=None and Finalization.NONE "
+            "(skipping post-max_steps finalization even when finalize_on_max_steps=True) so unverified "
             "partial answers are never returned on budget exhaustion."
         ),
     )
     finalize_on_max_steps: bool = Field(
         default=True,
         description=(
-            "When True (and ``fail_closed_on_budget`` is False), max_steps is exhausted, and the run contains at "
+            "When True (and fail_closed_on_budget is False), max_steps is exhausted, and the run contains at "
             "least one tool result, the finalizer makes one additional tool-less LLM call to synthesize a final "
             "answer from the collected history; on failure or insufficient budget a deterministic fallback "
-            "(``Finalization.FALLBACK``) is returned from the collected tool results."
+            "(Finalization.FALLBACK) is returned from the collected tool results."
         ),
     )
     max_tool_calls_per_step: int | None = Field(
@@ -107,8 +109,8 @@ class AgentPolicy(BaseModel):
         le=50,
         description=(
             "Maximum number of tool calls permitted in a single LLM step (defaults to "
-            "``DEFAULT_MAX_TOOL_CALLS_PER_STEP``; pass ``None`` to disable the cap). When exceeded, "
-            "the whole batch is discarded before execution and counted as a no-progress step toward ``empty_limit``."
+            "DEFAULT_MAX_TOOL_CALLS_PER_STEP; pass None to disable the cap). When exceeded, "
+            "the whole batch is discarded before execution and counted as a no-progress step toward empty_limit."
         ),
     )
     max_concurrent_tools: int = Field(
@@ -116,7 +118,7 @@ class AgentPolicy(BaseModel):
         gt=0,
         le=32,
         description=(
-            "Maximum number of ``concurrency_safe=True`` tool calls executed concurrently within a single batch. "
-            "Tools with ``concurrency_safe=False`` always run exclusively."
+            "Maximum number of concurrency_safe=True tool calls executed concurrently within a single batch. "
+            "Tools with concurrency_safe=False always run exclusively."
         ),
     )

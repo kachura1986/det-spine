@@ -1,3 +1,10 @@
+"""PydanticAI execution runner and builder for ``det_spine.runtime``.
+
+Public symbols in this module are limited to those re-exported in ``det_spine.runtime.__all__``
+(:class:`PydanticAgentRunner` and :func:`build_pydantic_runner`). All other helpers in this module
+are INTERNAL and excluded from backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+"""
+
 import asyncio
 import logging
 from collections.abc import Sequence
@@ -278,6 +285,7 @@ class PydanticAgentRunner:
             trace: Trace,
             budget: Budget,
             binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
+            tool_trim_cache: dict[tuple[int, int], tuple[str, str]] | None = None,
     ) -> AgentResult | None:
         """Validate initial context budget before starting the run loop, returning an overflow result if exceeded."""
         preflight_messages: list[ModelMessage] = list(message_history)
@@ -290,6 +298,7 @@ class PydanticAgentRunner:
                 system_prompt=task.system_prompt,
                 limits=self._llm_config.context_limits,
                 binary_hash_cache=binary_hash_cache,
+                tool_trim_cache=tool_trim_cache,
             )
         except ContextOverflow as exc:
             logger.info(
@@ -349,7 +358,10 @@ class PydanticAgentRunner:
             deps: PydanticRunDeps,
             captured: Sequence[ModelMessage],
     ) -> tuple[str | None, Finalization]:
-        """Run ``finalize_after_max_steps`` when enabled by policy, not fail-closed, and tool results exist."""
+        """
+        Unconditionally close any interrupted active tool calls via :meth:`_close_active_tool_calls`, then run
+        ``finalize_after_max_steps`` when enabled by policy, not fail-closed, and tool results exist.
+        """
         await self._close_active_tool_calls(
             deps,
             error_code=ToolErrorCode.TEMPORARY_FAILURE.value,
@@ -366,7 +378,7 @@ class PydanticAgentRunner:
         )
 
     async def run(self, task: Task, *, trace: Trace) -> AgentResult:
-        """Execute ``task`` via PydanticAI while leaving ``trace`` closure to ``AgentService``."""
+        """Execute ``task`` via PydanticAI while leaving ``trace`` closure to the caller."""
         return await self._run_impl(task, trace=trace, event_sink=None)
 
     async def run_streaming(
@@ -569,6 +581,7 @@ class PydanticAgentRunner:
         )
         user_prompt, message_history = adapt_initial_messages(task.initial_messages, validate=False)
         binary_hash_cache: dict[int, tuple[bytes, str]] = {}
+        tool_trim_cache: dict[tuple[int, int], tuple[str, str]] = {}
 
         if event_sink is not None:
             await emit_agent_event(
@@ -604,6 +617,7 @@ class PydanticAgentRunner:
                 trace=trace,
                 budget=budget,
                 binary_hash_cache=binary_hash_cache,
+                tool_trim_cache=tool_trim_cache,
             )
             if overflow_result is not None:
                 if event_sink is not None:
@@ -635,6 +649,7 @@ class PydanticAgentRunner:
                 activatable_tools=self._activatable_tools,
                 event_sink=event_sink,
                 binary_hash_cache=binary_hash_cache,
+                tool_trim_cache=tool_trim_cache,
             )
             result = await self._execute_with_deps(
                 deps=deps,
@@ -680,6 +695,15 @@ class PydanticAgentRunner:
                         ),
                     )
                 except asyncio.CancelledError:
+                    logger.error(
+                        'Unhandled exception during agent run',
+                        exc_info=(type(exc), exc, exc.__traceback__),
+                        extra={
+                            'run_id': trace.run_id,
+                            'error_code': 'unexpected_error',
+                            'agent': trace.agent_name,
+                        },
+                    )
                     _record_consumer_timeout()
                     raise
             raise

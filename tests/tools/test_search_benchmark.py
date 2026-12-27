@@ -2,10 +2,9 @@
 import gc
 import time
 import tracemalloc
-from collections.abc import Sequence
 
 import pytest
-from _testing import make_select_ctx, make_tool
+from _testing import SpySearchBackend, make_select_ctx, make_tool, percentile
 
 from det_spine.tools.search import (
     InMemoryBM25SearchBackend,
@@ -151,12 +150,6 @@ def _build_synthetic_catalog(size: int) -> list[ToolSearchEntry]:
     return entries
 
 
-def _percentile(sorted_values: Sequence[float], pct: float) -> float:
-    """Compute a deterministic nearest-rank percentile from a non-empty sorted sequence."""
-    idx = min(len(sorted_values) - 1, int(len(sorted_values) * pct))
-    return sorted_values[idx]
-
-
 # ---------------------------------------------------------------------------
 # 1. BM25 scalability: index latency, memory, search p50/p95, ranking recall
 # ---------------------------------------------------------------------------
@@ -204,8 +197,8 @@ async def test_bm25_search_scalability_and_ranking_quality_benchmark(catalog_siz
                 top3_hits += 1
 
     latencies_ms.sort()
-    p50_ms = _percentile(latencies_ms, 0.50)
-    p95_ms = _percentile(latencies_ms, 0.95)
+    p50_ms = percentile(latencies_ms, 0.50)
+    p95_ms = percentile(latencies_ms, 0.95)
     recall_at_1 = top1_hits / total_queries
     recall_at_3 = top3_hits / total_queries
     max_mem_mb = _MAX_INDEX_MEM_MB[catalog_size]
@@ -235,19 +228,12 @@ async def test_bm25_search_scalability_and_ranking_quality_benchmark(catalog_siz
 async def test_hybrid_push_memoization_cost_benchmark(catalog_size: int) -> None:
     """Measure cold step-1 Push cost vs memoized steps 2..10 in Hybrid create_tool_search_toolset."""
     entries = _build_synthetic_catalog(catalog_size)
-    inner_backend = InMemoryBM25SearchBackend(entries)
-    backend_calls = 0
-
-    class _CountingBackend:
-        async def search(self, query: str, *, limit: int) -> Sequence[str]:
-            nonlocal backend_calls
-            backend_calls += 1
-            return await inner_backend.search(query, limit=limit)
+    spy_backend = SpySearchBackend(InMemoryBM25SearchBackend(entries))
 
     toolset = create_tool_search_toolset(
         f'bench_hybrid_{catalog_size}',
         entries,
-        backend=_CountingBackend(),
+        backend=spy_backend,
         preselect_top_k=3,
         max_results=5,
         resolve_timeout_seconds=5.0,
@@ -274,16 +260,16 @@ async def test_hybrid_push_memoization_cost_benchmark(catalog_size: int) -> None
         assert cached_result == cold_result
 
     cached_latencies_ms.sort()
-    cached_p50_ms = _percentile(cached_latencies_ms, 0.50)
-    cached_p95_ms = _percentile(cached_latencies_ms, 0.95)
+    cached_p50_ms = percentile(cached_latencies_ms, 0.50)
+    cached_p95_ms = percentile(cached_latencies_ms, 0.95)
     speedup = cold_ms / max(cached_p50_ms, 1e-6)
 
-    assert backend_calls == 1
+    assert spy_backend.calls == 1
     assert 'billing_list_invoices' in cold_result
     assert 'logistics_get_shipment' in cold_result
 
     print(
         f'\n[bench-hybrid] size={catalog_size} cold_ms={cold_ms:.3f} '
         f'cached_p50_ms={cached_p50_ms:.4f} cached_p95_ms={cached_p95_ms:.4f} '
-        f'speedup={speedup:.1f}x backend_calls={backend_calls}/{total_steps}'
+        f'speedup={speedup:.1f}x backend_calls={spy_backend.calls}/{total_steps}'
     )

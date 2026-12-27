@@ -124,7 +124,14 @@ class _QueueEventSink:
 
     @property
     def _det_spine_consumer_timed_out(self) -> bool:
-        """Return True once :meth:`on_event` aborted due to ``put_timeout_seconds`` (internal marker)."""
+        """
+        Return True once :meth:`on_event` aborted due to ``put_timeout_seconds`` (internal marker).
+
+        Matches :data:`~det_spine._utils.CONSUMER_TIMED_OUT_ATTR`, checked via
+        ``getattr(..., CONSUMER_TIMED_OUT_ATTR, False) is True`` in ``_GuardedEventSink``,
+        :class:`AgentService`, and :class:`~det_spine.runtime.PydanticAgentRunner` so it cannot
+        collide with a user-defined ``consumer_timed_out`` attribute on custom :class:`EventSink`s.
+        """
         return self._consumer_timed_out
 
     def bind_run_id(self, run_id: str) -> None:
@@ -310,7 +317,13 @@ class AgentEventStream(AsyncIterator[AgentEvent]):
 
     @property
     def result(self) -> AgentResult | None:
-        """Return the final :class:`AgentResult` once the run completes, or ``None`` otherwise."""
+        """
+        Return the final :class:`AgentResult` once the run completes, or ``None`` otherwise.
+
+        Preserves the completed result even if ``TimeoutError`` occurred while enqueuing the terminal
+        end-of-stream sentinel after :class:`~det_spine.domain.FinishedEvent` was already placed on the
+        queue; if a timeout aborted delivery of ``FinishedEvent`` itself, remains ``None``.
+        """
         return self._state.result
 
     @property
@@ -797,6 +810,15 @@ class AgentService:
                         ),
                     )
                 except asyncio.CancelledError:
+                    logger.error(
+                        'Unhandled exception during agent run',
+                        exc_info=(type(exc), exc, exc.__traceback__),
+                        extra={
+                            'run_id': trace.run_id,
+                            'error_code': 'unexpected_error',
+                            'agent': trace.agent_name,
+                        },
+                    )
                     _record_consumer_timeout()
                     raise
             raise
@@ -974,8 +996,8 @@ class AgentService:
 
         Raises:
             ValueError: If ``messages`` fails :func:`~det_spine.domain.snapshot_initial_messages_async` (including
-                effective ``max_attachment_bytes``), or ``postcondition_name`` is passed without an explicit
-                ``postcondition`` override or fails :func:`~det_spine.domain.validate_postcondition_input`.
+                effective ``max_attachment_bytes``), or ``postcondition_name`` is passed when ``postcondition``
+                is ``UNSET`` or ``None`` or fails :func:`~det_spine.domain.validate_postcondition_input`.
             TypeError: If ``postcondition`` (not ``UNSET``/``None``) fails
                 :func:`~det_spine.domain.validate_postcondition_input`, ``metadata`` is not a ``Mapping`` or
                 ``None``, or ``event_sink`` fails :func:`~det_spine.domain.validate_event_sink`.
@@ -1035,8 +1057,9 @@ class AgentService:
         Raises:
             ValueError: If ``max_queue_size`` is not a positive ``int``, ``queue_put_timeout_seconds`` is
                 provided and is not a positive finite number, ``messages`` fails
-                :func:`~det_spine.domain.stage_initial_messages`, or ``postcondition_name`` is passed without an
-                explicit ``postcondition`` override or fails :func:`~det_spine.domain.validate_postcondition_input`.
+                :func:`~det_spine.domain.stage_initial_messages`, or ``postcondition_name`` is passed when
+                ``postcondition`` is ``UNSET`` or ``None`` or fails
+                :func:`~det_spine.domain.validate_postcondition_input`.
             TypeError: If ``postcondition`` (not ``UNSET``/``None``) fails
                 :func:`~det_spine.domain.validate_postcondition_input` or ``metadata`` is not a ``Mapping`` or
                 ``None``.

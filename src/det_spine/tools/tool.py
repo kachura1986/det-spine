@@ -260,6 +260,7 @@ def _is_object_schema(node: Mapping[str, Any]) -> bool:
         return True
     if isinstance(node_type, list) and 'object' in node_type:
         return True
+    # Catch implicit JSON Schema object nodes where "type": "object" is omitted
     return 'properties' in node or 'additionalProperties' in node
 
 

@@ -59,7 +59,14 @@ def _resolve_temporary_failure_log_level(level: TemporaryFailureLogLevel) -> int
 
 
 def is_temporary_failure(exc: Exception) -> bool:
-    """Return True if the exception represents a temporary failure."""
+    """
+    Return True if the exception represents a temporary failure.
+
+    Unlike the LLM retry classifier (:mod:`det_spine.providers.errors`), HTTP 500..599 and the ``.status``
+    attribute (``include_status_attr=True``) are treated as temporary here because this only returns a
+    model-facing text ``Hint`` (``TEMPORARY_FAILURE`` / ``ModelRetry``) rather than triggering a hidden
+    paid LLM auto-retry.
+    """
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
 

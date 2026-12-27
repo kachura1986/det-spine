@@ -5,6 +5,12 @@ import re
 from collections.abc import Iterator, Mapping
 
 import pytest
+from _testing import (
+    BAD_NON_NEGATIVE_FLOATS,
+    BAD_NON_NEGATIVE_INTS,
+    BAD_POSITIVE_FLOATS,
+    BAD_POSITIVE_INTS,
+)
 
 from det_spine._utils import (
     get_header_ci,
@@ -18,9 +24,6 @@ from det_spine._utils import (
     validate_positive_int,
 )
 
-# ---------------------------------------------------------------------------
-# strip_reasoning_tags: reasoning/think tag stripping and whitespace
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
     'raw,expected',
@@ -69,17 +72,10 @@ from det_spine._utils import (
     ],
 )
 def test_strip_reasoning_tags_normalizes_whitespace_and_strips_tags(raw: str, expected: str) -> None:
-    """Strips closed/unclosed <think> and <reasoning> blocks, normalizes outer whitespace, and preserves unrelated tags."""
     assert strip_reasoning_tags(raw) == expected
 
 
-# ---------------------------------------------------------------------------
-# is_async_callable
-# ---------------------------------------------------------------------------
-
 def test_is_async_callable_unwraps_partials_and_rejects_sync_or_classes() -> None:
-    """is_async_callable accepts async functions, async callable instances, and partial chains over them while rejecting sync callables and uninstantiated classes."""
-
     async def _async_fn(a: int, b: int = 0) -> int:
         return a + b
 
@@ -121,79 +117,48 @@ def test_is_async_callable_unwraps_partials_and_rejects_sync_or_classes() -> Non
     assert is_async_callable(123) is False
 
 
-# ---------------------------------------------------------------------------
-# Positive and non-negative limit validators
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize(
-    "bad_value",
-    [0, -1.0, float("nan"), float("inf"), float("-inf"), True, False, 10 ** 400],
-    ids=["zero", "neg", "nan", "inf", "neg_inf", "bool_true", "bool_false", "overflow_int"],
+    ('validator', 'valid_values'),
+    [
+        (validate_positive_int, (1, 42)),
+        (validate_positive_finite_number, (1, 0.5, 2.5)),
+        (validate_non_negative_int, (0, 1, 42)),
+        (validate_non_negative_finite_number, (0, 0.0, 1, 2.5)),
+    ],
+    ids=[
+        'positive_int',
+        'positive_finite_number',
+        'non_negative_int',
+        'non_negative_finite_number',
+    ],
 )
-def test_validate_positive_finite_number_rejects_invalid_values(bad_value):
-    """validate_positive_finite_number rejects zero, negative, non-finite, bool, and overflowing int values."""
-    with pytest.raises(ValueError, match="limit"):
-        validate_positive_finite_number(bad_value, label="limit")
-
-
-@pytest.mark.parametrize(
-    "bad_value",
-    [0, -10, float("nan"), float("inf"), float("-inf"), True, False, 1.5],
-    ids=["zero", "neg", "nan", "inf", "neg_inf", "bool_true", "bool_false", "float"],
-)
-def test_validate_positive_int_rejects_invalid_values(bad_value):
-    """validate_positive_int rejects zero, negative, non-finite, bool, and float values."""
-    with pytest.raises(ValueError, match="limit"):
-        validate_positive_int(bad_value, label="limit")
+def test_numeric_validators_accept_valid_values(validator, valid_values) -> None:
+    for value in valid_values:
+        validator(value, label='limit')
 
 
 @pytest.mark.parametrize(
-    "good_value",
-    [0, 1, 42],
-    ids=["zero", "one", "positive_int"],
+    ('validator', 'invalid_values'),
+    [
+        (validate_positive_int, BAD_POSITIVE_INTS),
+        (validate_positive_finite_number, BAD_POSITIVE_FLOATS),
+        (validate_non_negative_int, BAD_NON_NEGATIVE_INTS),
+        (validate_non_negative_finite_number, BAD_NON_NEGATIVE_FLOATS),
+    ],
+    ids=[
+        'positive_int',
+        'positive_finite_number',
+        'non_negative_int',
+        'non_negative_finite_number',
+    ],
 )
-def test_validate_non_negative_int_accepts_valid_values(good_value):
-    """validate_non_negative_int accepts zero and positive integers."""
-    validate_non_negative_int(good_value, label="limit")
+def test_numeric_validators_reject_invalid_values(validator, invalid_values) -> None:
+    for bad_value in invalid_values:
+        with pytest.raises(ValueError, match='limit'):
+            validator(bad_value, label='limit')
 
 
-@pytest.mark.parametrize(
-    "bad_value",
-    [-1, -0.01, float("nan"), float("inf"), float("-inf"), True, False, "0", 1.5],
-    ids=["neg_int", "neg_float", "nan", "inf", "neg_inf", "bool_true", "bool_false", "str", "float"],
-)
-def test_validate_non_negative_int_rejects_invalid_values(bad_value):
-    """validate_non_negative_int rejects negative, non-finite, bool, string, and float values."""
-    with pytest.raises(ValueError, match="limit"):
-        validate_non_negative_int(bad_value, label="limit")
-
-
-@pytest.mark.parametrize(
-    "good_value",
-    [0, 0.0, 1, 2.5],
-    ids=["zero_int", "zero_float", "positive_int", "positive_float"],
-)
-def test_validate_non_negative_finite_number_accepts_valid_values(good_value):
-    """validate_non_negative_finite_number accepts zero and positive finite numbers."""
-    validate_non_negative_finite_number(good_value, label="limit")
-
-
-@pytest.mark.parametrize(
-    "bad_value",
-    [-1, -0.01, float("nan"), float("inf"), float("-inf"), True, False, "0", 10 ** 400],
-    ids=["neg_int", "neg_float", "nan", "inf", "neg_inf", "bool_true", "bool_false", "str", "overflow_int"],
-)
-def test_validate_non_negative_finite_number_rejects_invalid_values(bad_value):
-    """validate_non_negative_finite_number rejects negative, non-finite, bool, string, and overflowing int values."""
-    with pytest.raises(ValueError, match="limit"):
-        validate_non_negative_finite_number(bad_value, label="limit")
-
-
-# ---------------------------------------------------------------------------
-# stable_hash
-# ---------------------------------------------------------------------------
-
-def test_hash_falls_back_to_repr_on_incomparable_keys():
+def test_hash_falls_back_to_repr_on_incomparable_keys() -> None:
     """stable_hash falls back to repr() when json.dumps(sort_keys=True) raises TypeError."""
     malformed = {1: 'a', 'b': 2}
     digest = stable_hash(malformed)
@@ -202,12 +167,7 @@ def test_hash_falls_back_to_repr_on_incomparable_keys():
     assert digest == stable_hash({1: 'a', 'b': 2})
 
 
-# ---------------------------------------------------------------------------
-# truncate_text
-# ---------------------------------------------------------------------------
-
-def test_truncate_text_preserves_head_tail_and_exact_removed_count():
-    """When the marker fits, truncate_text keeps head and tail around an exact removed-character count."""
+def test_truncate_text_preserves_head_tail_and_exact_removed_count() -> None:
     text = "HEAD-" + ("x" * 500) + "-TAIL"  # 510 chars
     result = truncate_text(text, 100)
 
@@ -223,8 +183,7 @@ def test_truncate_text_preserves_head_tail_and_exact_removed_count():
     assert boundary == "…[truncated 1995 chars]…Z"
 
 
-def test_truncate_text_returns_unchanged_when_within_budget():
-    """Strings within max_chars are returned unmodified."""
+def test_truncate_text_returns_unchanged_when_within_budget() -> None:
     text = "exact-fit"
     assert truncate_text(text, len(text)) is text
     assert truncate_text(text, len(text) + 10) is text
@@ -241,17 +200,12 @@ def test_truncate_text_returns_unchanged_when_within_budget():
     ("HEAD-" + ("x" * 100) + "-TAIL", 23, ("HEAD-" + ("x" * 100) + "-TAIL")[:23]),
     ("HEAD-" + ("x" * 100) + "-TAIL", 25, "H…[truncated 108 chars]…L"),
 ])
-def test_truncate_text_edge_cases(text: str, max_chars: int, expected: str):
-    """Verify empty inputs, non-positive limits, sub-marker hard-slicing, and minimal head+tail split."""
+def test_truncate_text_edge_cases(text: str, max_chars: int, expected: str) -> None:
     result = truncate_text(text, max_chars)
 
     assert result == expected
     assert len(result) <= max(0, max_chars)
 
-
-# ---------------------------------------------------------------------------
-# get_header_ci
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
     'headers,name,expected',
@@ -276,14 +230,11 @@ def test_truncate_text_edge_cases(text: str, max_chars: int, expected: str):
         'missing_header',
     ],
 )
-def test_get_header_ci_mapping_lookup(headers, name: str, expected):
-    """get_header_ci performs case-insensitive lookup on mappings and preserves falsy non-None values."""
+def test_get_header_ci_mapping_lookup(headers, name: str, expected) -> None:
     assert get_header_ci(headers, name) is expected
 
 
-def test_get_header_ci_non_mapping_objects_and_errors():
-    """get_header_ci supports non-Mapping objects with .get()/.items() and returns None on missing or failing lookups."""
-
+def test_get_header_ci_non_mapping_objects_and_errors() -> None:
     class _LowerOnlyHeaders:
         def get(self, key: str):
             return '7.5' if key == 'retry-after' else None
@@ -344,8 +295,6 @@ def test_get_header_ci_non_mapping_objects_and_errors():
 
 
 def test_get_header_ci_falls_back_to_items_when_get_raises(caplog: pytest.LogCaptureFixture) -> None:
-    """get_header_ci falls back to .items() and logs at DEBUG when .get() raises."""
-
     class _BrokenGetHeaders:
         def get(self, key: str) -> str | None:
             raise RuntimeError(f'broken get for {key}')

@@ -5,7 +5,7 @@ Demonstrates:
   1. Local semantic verification via Ollama /v1/systemone (aminroudaki/decisio-gemma) wrapped in an
      async PostconditionSpec(name="decisio_gemma_check", timeout_seconds=15.0) — composed on top of
      (or usable instead of) the fast synchronous deterministic check make_grounded_numbers_postcondition()
-     from examples/04_nl2sql_and_zero_pii_trace.py.
+     mirroring examples/04_nl2sql_and_zero_pii_trace.py.
   2. Uses the core httpx2.AsyncClient dependency declared in pyproject.toml (no undeclared httpx).
   3. Pre-warms the local model with keep_alive before the run and sizes PostconditionSpec.timeout_seconds
      and BudgetLimits.max_seconds for local inference so cold weight loading (> 5.0s) does not abort
@@ -236,7 +236,7 @@ def build_sql_tools(
 
 
 def make_grounded_numbers_postcondition(observed_numbers: set[str]) -> Postcondition:
-    """Fast synchronous check from Example 04 ensuring every cited decimal amount came from SQL output."""
+    """Fast synchronous check mirroring Example 04 ensuring every cited decimal amount came from SQL output."""
 
     def _verify(answer: str) -> tuple[bool, str]:
         if not observed_numbers:

@@ -8,6 +8,9 @@ def validate_openai_client(client: AsyncOpenAI) -> None:
     """
     Require ``max_retries=0`` and disabled read/write/pool timeouts so the model request owns deadlines.
 
+    Accepts ``timeout=None`` or an ``httpx2.Timeout`` with ``read=None``, ``write=None``, ``pool=None``, and
+    ``connect`` set to a positive finite number or ``None``.
+
     WARNING: a default ``AsyncOpenAI(max_retries=0)`` does NOT pass this check because of the SDK's built-in timeout -
     pass ``timeout=None`` or ``httpx2.Timeout(None, connect=...)`` explicitly (note: ``httpx2``, not ``httpx``).
     """
@@ -28,7 +31,7 @@ def validate_openai_client(client: AsyncOpenAI) -> None:
     if not timeout_valid:
         timeout_type = f'{type(timeout).__module__}.{type(timeout).__qualname__}'
         raise ValueError(
-            f"client.timeout must be None or httpx2.Timeout(None, connect=<positive finite float>), "
+            f"client.timeout must be None or httpx2.Timeout(None, connect=<positive finite float | None>), "
             f"got {timeout!r} (type {timeout_type}); "
             "read/write/pool timeouts must be disabled so asyncio.timeout on the model request remains the sole "
             "request timeout enforcer."

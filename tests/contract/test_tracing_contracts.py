@@ -1,4 +1,4 @@
-"""Contract tests for Zero-PII tracing, best-effort trace resilience, and finish consistency."""
+"""Contract tests for Zero-PII tracing and best-effort trace resilience."""
 from pathlib import Path
 from typing import Any
 
@@ -9,20 +9,13 @@ from contract._driver import ScriptStep, assert_zero_pii, run_contract_scenario
 import det_spine
 from det_spine import (
     TRACE_SCHEMA_VERSION,
-    Budget,
-    BudgetLimits,
     Finalization,
-    PydanticAgentRunner,
     TerminationReason,
     Tool,
     Trace,
-    TraceWriter,
 )
 from det_spine._utils import stable_hash
 
-# ---------------------------------------------------------------------------
-# Comprehensive Zero-PII audit across all trace event types
-# ---------------------------------------------------------------------------
 
 async def test_comprehensive_zero_pii_audit_across_all_events(
         tmp_path: Path,
@@ -122,10 +115,6 @@ async def test_comprehensive_zero_pii_audit_across_all_events(
     assert finish_rec['seconds'] == res.seconds
 
 
-# ---------------------------------------------------------------------------
-# Trace resilience: Trace.step() / Trace.finalize() failure and finish consistency
-# ---------------------------------------------------------------------------
-
 async def test_trace_step_failure_is_best_effort_without_retry_or_double_billing(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -190,41 +179,3 @@ async def test_trace_finalize_failure_is_best_effort_without_losing_answer_or_re
     assert res.steps == 1
     assert res.tokens == 130
     assert spy.call_count == 2
-
-
-def test_runner_finish_samples_elapsed_once_for_result_and_trace_consistency(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """PydanticAgentRunner._finish() shares one elapsed sample across AgentResult, Trace.finish(), and budget.snapshot()."""
-    samples = iter([1.24, 1.26, 9.99])
-    monkeypatch.setattr(Budget, 'elapsed', lambda self: next(samples))
-
-    budget = Budget(
-        limits=BudgetLimits(max_steps=5, max_seconds=30.0, max_tokens=10_000, max_cost=0.5),
-        steps=2,
-        tokens=150,
-        cost=0.0023456,
-    )
-
-    with TraceWriter(tmp_path / 'runs_finish_consistency') as writer:
-        with Trace(writer, agent_name='ag') as trace:
-            result = PydanticAgentRunner._finish(
-                trace=trace,
-                budget=budget,
-                reason=TerminationReason.DONE,
-                answer='ok',
-                history_len=2,
-            )
-        assert writer.flush()
-        records = trace.records()
-
-    assert [r['t'] for r in records] == ['start', 'finish']
-    assert all(r['schema_version'] == TRACE_SCHEMA_VERSION for r in records)
-    finish_rec = records[1]
-    assert result.seconds == 1.24
-    assert finish_rec['seconds'] == 1.24
-    assert finish_rec['budget']['seconds'] == '1.2/30.0'
-    assert finish_rec['steps'] == result.steps == 2
-    assert finish_rec['tokens'] == result.tokens == 150
-    assert finish_rec['cost'] == result.cost == round(0.0023456, 6)
-    assert next(samples) == 1.26

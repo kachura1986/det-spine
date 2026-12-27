@@ -1,20 +1,24 @@
-"""Tests for AgentService pre-slot validation, attachment byte limits, and input snapshotting."""
+"""Tests for AgentService.__init__ fail-fast validation, pre-slot input checks, attachment byte limits, and snapshotting."""
 import asyncio
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import pytest
 from _testing import (
+    BAD_BLANK_STRS,
+    BAD_POSITIVE_FLOATS,
+    BAD_POSITIVE_INTS,
     FakeRunner,
     assert_free_slots,
     async_verifier,
     make_agent_config,
     make_budget_limits,
     make_mutable_binary_content,
+    make_pydantic_runner,
     make_text_model,
+    spy_to_thread,
     user_msg,
 )
-from pydantic import ValidationError
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
@@ -24,7 +28,7 @@ import det_spine.domain.task as task_mod
 import det_spine.runtime.runner as runner_mod
 import det_spine.service as service_mod
 from det_spine import (
-    AgentPolicy,
+    DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
     ContextLimits,
     MessageContent,
     Task,
@@ -33,9 +37,7 @@ from det_spine import (
     build_agent_services,
 )
 from det_spine.domain import PostconditionSpec
-from det_spine.runtime import build_pydantic_runner
 from det_spine.service import AgentService
-from det_spine.tools import ToolRegistry
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,138 @@ class _MultimodalMessage:
 
     role: Literal["user", "assistant"]
     content: MessageContent
+
+
+# ---------------------------------------------------------------------------
+# AgentService.__init__ fail-fast validation
+# ---------------------------------------------------------------------------
+
+def test_system_prompt_and_agent_name_validation_in_init_fails_fast(service_kwargs):
+    """AgentService.__init__ allows empty system_prompt, rejects non-str system_prompt with TypeError, and rejects invalid agent_name with ValueError."""
+    for valid_prompt in ("", "   "):
+        svc = AgentService(
+            **{**service_kwargs, "system_prompt": valid_prompt},
+            semaphore=asyncio.Semaphore(1),
+        )
+        assert svc._system_prompt == valid_prompt
+
+    for bad_prompt in (None, 123, ["sys"], b"sys"):
+        with pytest.raises(TypeError, match="system_prompt must be a str"):
+            AgentService(
+                **{**service_kwargs, "system_prompt": bad_prompt},
+                semaphore=asyncio.Semaphore(1),
+            )
+
+    for bad_agent_name in (*BAD_BLANK_STRS, 123, ["agent"]):
+        with pytest.raises(ValueError, match="agent_name"):
+            AgentService(
+                **service_kwargs,
+                semaphore=asyncio.Semaphore(1),
+                agent_name=bad_agent_name,  # type: ignore[arg-type]
+            )
+
+
+def test_queue_timeout_seconds_validation_in_init_fails_fast(service_kwargs):
+    """AgentService.__init__ accepts None or positive finite queue_timeout_seconds and rejects invalid values."""
+    for valid_timeout in (None, 1, 0.25):
+        svc = AgentService(
+            **service_kwargs,
+            semaphore=asyncio.Semaphore(1),
+            queue_timeout_seconds=valid_timeout,
+        )
+        assert svc._queue_timeout_seconds == valid_timeout
+
+    for bad_timeout in BAD_POSITIVE_FLOATS:
+        with pytest.raises(ValueError, match="queue_timeout_seconds"):
+            AgentService(
+                **service_kwargs,
+                semaphore=asyncio.Semaphore(1),
+                queue_timeout_seconds=bad_timeout,  # type: ignore[arg-type]
+            )
+
+
+def test_invalid_postcondition_name_in_init_fails_fast(service_kwargs):
+    """Invalid, orphan, or conflicting postcondition_name fails fast in AgentService.__init__."""
+    runner = FakeRunner()
+
+    with pytest.raises(ValueError, match="postcondition is None"):
+        AgentService(
+            **{**service_kwargs, "runner": runner},
+            semaphore=asyncio.Semaphore(1),
+            postcondition=None,
+            postcondition_name="orphan_rule",
+        )
+
+    with pytest.raises(ValueError, match="postcondition_name"):
+        AgentService(
+            **{**service_kwargs, "runner": runner},
+            semaphore=asyncio.Semaphore(1),
+            postcondition=lambda _a: (True, "ok"),
+            postcondition_name="   ",
+        )
+
+    with pytest.raises(ValueError, match="conflicts with external name 'other_rule'"):
+        AgentService(
+            **{**service_kwargs, "runner": runner},
+            semaphore=asyncio.Semaphore(1),
+            postcondition=PostconditionSpec(fn=async_verifier, name="spec_rule"),
+            postcondition_name="other_rule",
+        )
+
+
+def test_agent_semaphore_same_instance_as_global_fails_fast(service_kwargs):
+    """Passing the same Semaphore instance to both semaphore and agent_semaphore raises ValueError."""
+    shared = asyncio.Semaphore(2)
+    with pytest.raises(ValueError, match="agent_semaphore"):
+        AgentService(**service_kwargs, semaphore=shared, agent_semaphore=shared)
+
+
+@pytest.mark.parametrize("bad_timeout", BAD_POSITIVE_FLOATS)
+def test_service_validates_sink_timeout_seconds_and_runner_timeout_fail_fast(
+        service_kwargs,
+        bad_timeout: Any,
+):
+    """AgentService.__init__ validates sink_timeout_seconds and inherited runner.sink_timeout_seconds fail-fast."""
+    with pytest.raises(ValueError, match="sink_timeout_seconds"):
+        AgentService(**service_kwargs, semaphore=asyncio.Semaphore(1), sink_timeout_seconds=bad_timeout)
+
+    class _BadTimeoutRunner(FakeRunner):
+        sink_timeout_seconds = bad_timeout
+
+    with pytest.raises(ValueError, match="runner.sink_timeout_seconds"):
+        AgentService(
+            **{**service_kwargs, "runner": _BadTimeoutRunner()},
+            semaphore=asyncio.Semaphore(1),
+        )
+
+
+def test_service_inherits_runner_sink_timeout_seconds_and_allows_explicit_override(service_kwargs):
+    """AgentService defaults to runner.sink_timeout_seconds when present, else DEFAULT_EVENT_SINK_TIMEOUT_SECONDS, and allows explicit override including None."""
+    plain_svc = AgentService(**service_kwargs, semaphore=asyncio.Semaphore(1))
+    assert plain_svc._sink_timeout_seconds == DEFAULT_EVENT_SINK_TIMEOUT_SECONDS
+
+    runner_with_custom = make_pydantic_runner(sink_timeout_seconds=1.25)
+    assert runner_with_custom.sink_timeout_seconds == 1.25
+
+    inherited_svc = AgentService(
+        **{**service_kwargs, "runner": runner_with_custom},
+        semaphore=asyncio.Semaphore(1),
+    )
+    assert inherited_svc._sink_timeout_seconds == 1.25
+
+    overridden_none = AgentService(
+        **{**service_kwargs, "runner": runner_with_custom},
+        semaphore=asyncio.Semaphore(1),
+        sink_timeout_seconds=None,
+    )
+    assert overridden_none._sink_timeout_seconds is None
+
+    overridden_val = AgentService(
+        **{**service_kwargs, "runner": runner_with_custom},
+        semaphore=asyncio.Semaphore(1),
+        sink_timeout_seconds=0.5,
+    )
+    assert overridden_val._sink_timeout_seconds == 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +277,7 @@ async def test_service_max_attachment_bytes_validation_and_pre_semaphore_rejecti
         trace_writer,
 ):
     """max_attachment_bytes is validated in __init__ and enforced in run() BEFORE semaphore acquisition and Trace creation."""
-    for bad_limit in (0, -1, True, False, 1.5):
+    for bad_limit in BAD_POSITIVE_INTS:
         with pytest.raises(ValueError, match="max_attachment_bytes"):
             AgentService(
                 **service_kwargs,
@@ -200,12 +334,8 @@ async def test_runner_preflight_and_builder_enforce_context_max_attachment_bytes
             usage=RequestUsage(input_tokens=10, output_tokens=5),
         )
 
-    runner = build_pydantic_runner(
+    runner = make_pydantic_runner(
         model=FunctionModel(_counting_handler, model_name="fake-preflight"),
-        tools=[],
-        registry=ToolRegistry([]),
-        policy=AgentPolicy(empty_limit=1, repeat_limit=1),
-        max_steps=1,
         context_limits=ContextLimits(max_attachment_bytes=8),
     )
     assert runner.max_attachment_bytes == 8
@@ -267,12 +397,8 @@ async def test_service_and_runner_enforce_unified_stricter_max_attachment_bytes_
         should_reject: bool,
 ) -> None:
     """AgentService combines its own max_attachment_bytes with runner.max_attachment_bytes via min() before semaphore acquisition."""
-    runner = build_pydantic_runner(
+    runner = make_pydantic_runner(
         model=make_text_model("ok"),
-        tools=[],
-        registry=ToolRegistry([]),
-        policy=AgentPolicy(empty_limit=1, repeat_limit=1),
-        max_steps=1,
         context_limits=ContextLimits(max_attachment_bytes=runner_limit),
     )
     semaphore = asyncio.Semaphore(1)
@@ -310,15 +436,7 @@ async def test_service_run_offloads_large_mutable_bytearray_to_thread(
         monkeypatch: pytest.MonkeyPatch,
 ):
     """AgentService.run() offloads materialization of large mutable bytearray attachments to asyncio.to_thread."""
-    to_thread_calls: int = 0
-    real_to_thread = snapshot_mod.asyncio.to_thread
-
-    async def _spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
-        nonlocal to_thread_calls
-        to_thread_calls += 1
-        return await real_to_thread(func, *args, **kwargs)
-
-    monkeypatch.setattr(snapshot_mod.asyncio, "to_thread", _spy_to_thread)
+    to_thread_spy = spy_to_thread(monkeypatch, snapshot_mod)
 
     large_buf = bytearray(b"x" * task_mod.LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES)
     large_bin = make_mutable_binary_content(large_buf)
@@ -329,7 +447,7 @@ async def test_service_run_offloads_large_mutable_bytearray_to_thread(
     res = await service.run([_MultimodalMessage(role="user", content=[large_bin])])
 
     assert res.answer == "ok"
-    assert to_thread_calls == 1
+    assert to_thread_spy.calls == 1
     captured_item = runner.calls[0]["task"].initial_messages[0]["content"][0]
     assert isinstance(captured_item, BinaryContent)
     assert type(captured_item.data) is bytes
@@ -378,29 +496,21 @@ async def test_service_run_snapshots_initial_messages_once_across_service_task_a
         service_kwargs,
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AgentService.run() runs snapshot_initial_messages_async and _deep_snapshot once (not in Task._from_validated or adapt_initial_messages) and accepts covariant Message subtypes."""
+    """AgentService.run() runs snapshot_initial_messages_async once without redundant validate_initial_messages(snapshot=True) passes and accepts covariant Message subtypes."""
     image_part: dict[str, Any] = {
         "type": "image_url",
         "image_url": {"url": "https://example.test/single-pass.png"},
     }
     snapshot_calls = 0
     validate_snapshot_calls = 0
-    in_snapshot_pass = False
-    image_part_snapshots = 0
-    post_validate_snapshots: list[Any] = []
 
     real_snapshot_async = task_mod.snapshot_initial_messages_async
     real_validate = task_mod.validate_initial_messages
-    real_deep_snapshot = snapshot_mod._deep_snapshot
 
     async def _spy_snapshot_async(messages: Any, **kwargs: Any) -> list[dict[str, Any]]:
-        nonlocal snapshot_calls, in_snapshot_pass
+        nonlocal snapshot_calls
         snapshot_calls += 1
-        in_snapshot_pass = True
-        try:
-            return await real_snapshot_async(messages, **kwargs)
-        finally:
-            in_snapshot_pass = False
+        return await real_snapshot_async(messages, **kwargs)
 
     def _spy_validate(messages: Any, *, snapshot: bool = True, **kwargs: Any) -> list[dict[str, Any]] | None:
         nonlocal validate_snapshot_calls
@@ -408,24 +518,12 @@ async def test_service_run_snapshots_initial_messages_once_across_service_task_a
             validate_snapshot_calls += 1
         return real_validate(messages, snapshot=snapshot, **kwargs)
 
-    def _spy_deep_snapshot(value: Any, **kwargs: Any) -> Any:
-        nonlocal image_part_snapshots
-        if value == image_part:
-            image_part_snapshots += 1
-        if not in_snapshot_pass:
-            post_validate_snapshots.append(value)
-        return real_deep_snapshot(value, **kwargs)
-
     monkeypatch.setattr(service_mod, "snapshot_initial_messages_async", _spy_snapshot_async)
     monkeypatch.setattr(task_mod, "validate_initial_messages", _spy_validate)
-    monkeypatch.setattr(snapshot_mod, "_deep_snapshot", _spy_deep_snapshot)
+    monkeypatch.setattr(runner_mod, "validate_initial_messages", _spy_validate)
 
-    runner = build_pydantic_runner(
+    runner = make_pydantic_runner(
         model=make_text_model("single-pass-ok", model_name="fake-single-pass", repeat_last=True),
-        tools=[],
-        registry=ToolRegistry([]),
-        policy=AgentPolicy(empty_limit=1, repeat_limit=1),
-        max_steps=1,
     )
     service = AgentService(**{**service_kwargs, "runner": runner}, semaphore=asyncio.Semaphore(1))
 
@@ -435,30 +533,11 @@ async def test_service_run_snapshots_initial_messages_once_across_service_task_a
     assert result.answer == "single-pass-ok"
     assert snapshot_calls == 1
     assert validate_snapshot_calls == 0
-    assert image_part_snapshots == 1
-    assert post_validate_snapshots == []
 
     # Narrow covariant Message subtype (role: Literal['user'], content: str) passes statically without # type: ignore
     str_result = await service.run([_StrMessage(role="user", content="plain")])
     assert str_result.reason is TerminationReason.DONE_UNVERIFIED
     assert str_result.answer == "single-pass-ok"
-
-    # Task._from_validated still preserves frozen=True and remaining Task validators.
-    prevalidated_task = Task._from_validated(
-        system_prompt="sys",
-        initial_messages=[{"role": "user", "content": "hi"}],
-        budget_limits=service_kwargs["budget_limits"],
-    )
-    with pytest.raises(ValidationError):
-        prevalidated_task.system_prompt = "mutated"  # type: ignore[misc]
-    with pytest.raises(ValidationError, match="postcondition_name"):
-        Task._from_validated(
-            system_prompt="sys",
-            initial_messages=[{"role": "user", "content": "hi"}],
-            postcondition=None,
-            postcondition_name="orphan",
-            budget_limits=service_kwargs["budget_limits"],
-        )
 
 
 async def test_service_metadata_snapshots_before_semaphore(service_kwargs):

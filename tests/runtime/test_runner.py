@@ -1,19 +1,26 @@
-"""Unit tests for exception group priority, tariff/timeout validation, and UsageLimits in det_spine.runtime.runner."""
+"""Unit tests for exception group priority, tariff/timeout validation, UsageLimits, and execution contracts in det_spine.runtime.runner."""
 import asyncio
 import math
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from _testing import make_budget_limits, make_task, make_text_model
+from _testing import assert_no_resource_warnings, make_budget_limits, make_task, make_text_model
 from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.exceptions import AgentRunError, ModelHTTPError
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.usage import RequestUsage
 
 from det_spine import (
+    TRACE_SCHEMA_VERSION,
     AgentPolicy,
     Budget,
+    BudgetLimits,
     RetrySettings,
+    StreamingAgentRunner,
     TariffRates,
     TerminationReason,
     Trace,
@@ -142,6 +149,13 @@ def test_extract_expected_from_group_returns_none_for_unknown_exceptions() -> No
 # ---------------------------------------------------------------------------
 # Fail-fast tariff, strict_usage & request_timeout_seconds validation on Runner & LLMRunConfig
 # ---------------------------------------------------------------------------
+
+def test_pydantic_agent_runner_implements_streaming_agent_runner() -> None:
+    """PydanticAgentRunner satisfies the runtime-checkable StreamingAgentRunner protocol."""
+    agent: Agent[Any, str] = Agent(make_text_model('ok', repeat_last=True), output_type=str)
+    runner = PydanticAgentRunner(agent)
+    assert isinstance(runner, StreamingAgentRunner) is True
+
 
 @pytest.mark.parametrize(
     'bad_tariff',
@@ -281,8 +295,144 @@ def test_pydantic_runner_model_name_handles_none_str_wrappers_and_cycles() -> No
 
 
 # ---------------------------------------------------------------------------
-# PydanticAgentRunner.run: end-to-end BaseExceptionGroup priority, timeout & UsageLimits
+# PydanticAgentRunner.run & _finish: model=None, fallback cost, isolation, groups, timeout & UsageLimits
 # ---------------------------------------------------------------------------
+
+async def test_direct_pydantic_runner_rejects_model_none() -> None:
+    """Direct PydanticAgentRunner fails fast with RuntimeError when the wrapped Agent has model=None."""
+    modelless_agent: Agent[Any, str] = Agent(model=None, output_type=str)
+    modelless_runner = PydanticAgentRunner(modelless_agent, policy=AgentPolicy(empty_limit=2, repeat_limit=2))
+    task = make_task(
+        system_prompt='EXTERNAL-SYS',
+        initial_messages=[{'role': 'user', 'content': 'ping'}],
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000, max_cost=1.0),
+    )
+
+    with Trace(None) as trace:
+        with pytest.raises(RuntimeError, match='requires an Agent configured with a model'):
+            await modelless_runner.run(task, trace=trace)
+
+
+async def test_direct_pydantic_runner_uses_fallback_cost_when_tariff_is_none(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct PydanticAgentRunner falls back to ModelResponse.cost() when explicit tariff is None."""
+    monkeypatch.setattr(
+        ModelResponse,
+        'cost',
+        lambda self: SimpleNamespace(total_price=0.012345),
+    )
+
+    cost_agent: Agent[Any, str] = Agent(make_text_model('priced answer', model_name='ext-priced'), output_type=str)
+    cost_runner = PydanticAgentRunner(
+        cost_agent,
+        policy=AgentPolicy(empty_limit=2, repeat_limit=2),
+        tariff=None,
+    )
+    task = make_task(
+        system_prompt='EXTERNAL-SYS',
+        initial_messages=[{'role': 'user', 'content': 'ping'}],
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000, max_cost=1.0),
+    )
+
+    with Trace(None) as trace:
+        cost_res = await cost_runner.run(task, trace=trace)
+
+    assert cost_res.reason is TerminationReason.DONE_UNVERIFIED
+    assert cost_res.answer == 'priced answer'
+    assert cost_res.cost == pytest.approx(0.012345)
+
+
+async def test_direct_pydantic_runner_stays_concurrent_safe_on_shared_external_agent(tmp_path: Path) -> None:
+    """Concurrent runs on a single external Agent remain isolated in answers, tokens, and postconditions."""
+    default_budget = make_budget_limits(max_steps=3, max_tokens=5000, max_cost=1.0)
+
+    async def _concurrent_handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        prompt = ''
+        for msg in messages:
+            if isinstance(msg, ModelRequest):
+                for part in msg.parts:
+                    if isinstance(part, UserPromptPart):
+                        prompt = str(part.content)
+        tag = prompt.split(':', 1)[1]
+        idx = int(tag)
+        await asyncio.sleep(0.01 * (4 - idx))
+        return ModelResponse(
+            parts=[TextPart(content=f'EXT-ANS:{tag}')],
+            usage=RequestUsage(input_tokens=10 * (idx + 1), output_tokens=5 * (idx + 1)),
+        )
+
+    shared_agent: Agent[Any, str] = Agent(FunctionModel(_concurrent_handler, model_name='ext-shared'), output_type=str)
+    shared_runner = PydanticAgentRunner(
+        shared_agent,
+        policy=AgentPolicy(empty_limit=2, repeat_limit=2),
+        tariff=TariffRates(
+            input_cost_per_million=0.0,
+            output_cost_per_million=0.0,
+        ),
+    )
+
+    with assert_no_resource_warnings():
+        with TraceWriter(tmp_path / 'ext_concurrent') as writer:
+            async def _run_one(idx: int):
+                task = make_task(
+                    system_prompt=f'SYS-{idx}',
+                    initial_messages=[{'role': 'user', 'content': f'id:{idx}'}],
+                    postcondition=(lambda ans, expected=idx: (ans == f'EXT-ANS:{expected}', f'want {expected}')),
+                    postcondition_name=f'ext_rule_{idx}',
+                    budget_limits=default_budget,
+                )
+                with Trace(writer, agent_name=f'ext_{idx}') as tr:
+                    return await shared_runner.run(task, trace=tr)
+
+            results = await asyncio.gather(*(_run_one(i) for i in range(4)))
+            assert writer.flush()
+
+    for idx, res in enumerate(results):
+        assert res.reason is TerminationReason.DONE
+        assert res.answer == f'EXT-ANS:{idx}'
+        assert res.steps == 1
+        assert res.tokens == 15 * (idx + 1)
+
+
+def test_runner_finish_samples_elapsed_once_for_result_and_trace_consistency(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PydanticAgentRunner._finish() shares one elapsed sample across AgentResult, Trace.finish(), and budget.snapshot()."""
+    samples = iter([1.24, 1.26, 9.99])
+    monkeypatch.setattr(Budget, 'elapsed', lambda self: next(samples))
+
+    budget = Budget(
+        limits=BudgetLimits(max_steps=5, max_seconds=30.0, max_tokens=10_000, max_cost=0.5),
+        steps=2,
+        tokens=150,
+        cost=0.0023456,
+    )
+
+    with TraceWriter(tmp_path / 'runs_finish_consistency') as writer:
+        with Trace(writer, agent_name='ag') as trace:
+            result = PydanticAgentRunner._finish(
+                trace=trace,
+                budget=budget,
+                reason=TerminationReason.DONE,
+                answer='ok',
+                history_len=2,
+            )
+        assert writer.flush()
+        records = trace.records()
+
+    assert [r['t'] for r in records] == ['start', 'finish']
+    assert all(r['schema_version'] == TRACE_SCHEMA_VERSION for r in records)
+    finish_rec = records[1]
+    assert result.seconds == 1.24
+    assert finish_rec['seconds'] == 1.24
+    assert finish_rec['budget']['seconds'] == '1.2/30.0'
+    assert finish_rec['steps'] == result.steps == 2
+    assert finish_rec['tokens'] == result.tokens == 150
+    assert finish_rec['cost'] == result.cost == round(0.0023456, 6)
+    assert next(samples) == 1.26
+
 
 async def test_pydantic_runner_unwraps_higher_priority_abort_from_exception_group(
         monkeypatch: pytest.MonkeyPatch,

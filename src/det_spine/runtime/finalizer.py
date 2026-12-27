@@ -1,3 +1,9 @@
+"""Post-``max_steps`` synthesis and deterministic fallback helpers for ``det_spine.runtime``.
+
+INTERNAL: this module is not part of the public ``det_spine`` API and is excluded from
+backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+"""
+
 import logging
 import math
 from collections.abc import Sequence
@@ -194,6 +200,7 @@ async def finalize_after_max_steps(
             warning=FINALIZE_ANCHOR,
             limits=llm.context_limits,
             binary_hash_cache=deps.binary_hash_cache,
+            tool_trim_cache=deps.tool_trim_cache,
         )
     except ContextOverflow as exc:
         logger.info(

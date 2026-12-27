@@ -1,8 +1,9 @@
 """Unit tests for RetrySettings validation and shared retry execution in det_spine.runtime.retry."""
 import asyncio
 import math
+import warnings
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx2
 import openai
@@ -50,11 +51,10 @@ def _make_budget(*, max_steps: int = 5, max_seconds: float = 100.0, max_tokens: 
     ids=['zero_retries_zero_backoff', 'defaults', 'max_retries_2'],
 )
 def test_retry_settings_accepts_valid_boundaries(kwargs: dict[str, Any]) -> None:
-    """RetrySettings accepts max_retries in 0..2, backoff_seconds >= 0, and min_timeout_seconds > 0."""
-    settings = RetrySettings(**kwargs)
-    assert settings.max_retries == kwargs['max_retries']
-    assert settings.backoff_seconds == kwargs['backoff_seconds']
-    assert settings.min_timeout_seconds == kwargs['min_timeout_seconds']
+    retry_settings = RetrySettings(**kwargs)
+    assert retry_settings.max_retries == kwargs['max_retries']
+    assert retry_settings.backoff_seconds == kwargs['backoff_seconds']
+    assert retry_settings.min_timeout_seconds == kwargs['min_timeout_seconds']
 
 
 @pytest.mark.parametrize(
@@ -87,7 +87,6 @@ def test_retry_settings_accepts_valid_boundaries(kwargs: dict[str, Any]) -> None
     ],
 )
 def test_retry_settings_rejects_invalid_bounds(field: str, bad_value: int | float) -> None:
-    """RetrySettings rejects out-of-range and non-finite parameter values."""
     with pytest.raises(ValidationError, match=field):
         RetrySettings(**{field: bad_value})  # type: ignore[arg-type]
 
@@ -107,12 +106,10 @@ def test_retry_settings_rejects_invalid_bounds(field: str, bad_value: int | floa
     ids=['zero', 'quarter_cap', 'exact_cap_boundary', 'large_remaining'],
 )
 def test_retry_backoff_caps_at_quarter_remaining_or_default(remaining_seconds: float, expected: float) -> None:
-    """retry_backoff returns min(settings.backoff_seconds, remaining_seconds / 4)."""
     assert retry_backoff(remaining_seconds) == pytest.approx(expected)
 
 
 def test_retry_backoff_honors_custom_settings() -> None:
-    """retry_backoff respects custom RetrySettings including zero backoff."""
     assert retry_backoff(10.0, RetrySettings(backoff_seconds=0.0)) == 0.0
     assert retry_backoff(10.0, RetrySettings(backoff_seconds=0.25)) == pytest.approx(0.25)
     assert retry_backoff(0.4, RetrySettings(backoff_seconds=0.25)) == pytest.approx(0.1)
@@ -149,7 +146,6 @@ def test_has_retry_budget_boundaries(
         remaining_tokens: int,
         expected: bool,
 ) -> None:
-    """has_retry_budget enforces strict time (remaining > backoff + min_timeout) and token (>= MIN_EXPECTED_TOKENS) bounds."""
     budget = _make_budget(max_steps=1)
     # Exhausted step limit is intentionally ignored by has_retry_budget (finalize_after_max_steps runs out-of-steps).
     budget.steps = 1
@@ -161,7 +157,6 @@ def test_has_retry_budget_boundaries(
 
 
 def test_has_retry_budget_honors_custom_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """has_retry_budget evaluates wall-clock thresholds against the supplied RetrySettings."""
     budget = _make_budget()
     custom = RetrySettings(backoff_seconds=0.0, min_timeout_seconds=0.5)
 
@@ -176,6 +171,127 @@ def test_has_retry_budget_honors_custom_settings(monkeypatch: pytest.MonkeyPatch
 # execute_with_retry: isolated execution contract
 # ---------------------------------------------------------------------------
 
+async def test_execute_with_retry_deprecated_two_arg_operation_warns_and_passes_timeout() -> None:
+    observed: list[tuple[Any, float]] = []
+
+    async def _legacy_op(settings: Any, timeout: float) -> str:
+        observed.append((settings, timeout))
+        return 'legacy-ok'
+
+    with pytest.warns(DeprecationWarning, match=r'2-argument operation\(settings, timeout\)'):
+        outcome = await execute_with_retry(
+            _legacy_op,
+            model=make_text_model('ok', model_name='dummy', repeat_last=True),
+            base_settings=None,
+            budget=_make_budget(max_seconds=100.0),
+            retry_settings=RetrySettings(max_retries=1, backoff_seconds=0.0, min_timeout_seconds=0.01),
+            request_timeout_seconds=7.5,
+            provider='openai',
+            log_prefix='Legacy call',
+        )
+
+    assert isinstance(outcome, RetrySuccess)
+    assert outcome.value == 'legacy-ok'
+    assert len(observed) == 1
+    effective_settings, passed_timeout = observed[0]
+    assert passed_timeout == pytest.approx(7.5)
+    assert effective_settings['timeout'] == pytest.approx(7.5)
+
+
+@pytest.mark.parametrize(
+    'case_kind',
+    [
+        'optional_second_positional',
+        'lambda_default_capture',
+        'varargs',
+        'keyword_only',
+        'async_mock',
+    ],
+)
+async def test_execute_with_retry_non_legacy_operation_signatures_do_not_warn_or_pass_timeout(
+        case_kind: str,
+) -> None:
+    """1-arg callbacks with optional/default/varargs/keyword-only params and AsyncMock emit no DeprecationWarning and receive only settings."""
+    observed: list[tuple[Any, ...]] = []
+    mock_op: AsyncMock | None = None
+
+    async def _default_arg_op(settings: Any, retries: int = 0) -> str:
+        observed.append((settings, retries))
+        return 'default-arg-ok'
+
+    async def _capture_helper(settings: Any, bound: str) -> str:
+        observed.append((settings, bound))
+        return 'lambda-capture-ok'
+
+    async def _varargs_op(settings: Any, *args: Any) -> str:
+        observed.append((settings, args))
+        return 'varargs-ok'
+
+    async def _kwonly_op(settings: Any, *, timeout: float = 1.0) -> str:
+        observed.append((settings, timeout))
+        return 'kwonly-ok'
+
+    def _build_operation() -> Any:
+        nonlocal mock_op
+        if case_kind == 'optional_second_positional':
+            return _default_arg_op
+        if case_kind == 'lambda_default_capture':
+            return lambda settings, _bound='captured': _capture_helper(settings, _bound)
+        if case_kind == 'varargs':
+            return _varargs_op
+        if case_kind == 'keyword_only':
+            return _kwonly_op
+        mock_op = AsyncMock(return_value='async-mock-ok')
+        return mock_op
+
+    operation = _build_operation()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        outcome = await execute_with_retry(
+            operation,
+            model=make_text_model('ok', model_name='dummy', repeat_last=True),
+            base_settings=None,
+            budget=_make_budget(max_seconds=100.0),
+            retry_settings=RetrySettings(max_retries=1, backoff_seconds=0.0, min_timeout_seconds=0.01),
+            request_timeout_seconds=7.5,
+            provider='openai',
+            log_prefix='Modern call',
+        )
+
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert isinstance(outcome, RetrySuccess)
+
+    if case_kind == 'optional_second_positional':
+        assert outcome.value == 'default-arg-ok'
+        assert len(observed) == 1
+        assert observed[0][0]['timeout'] == pytest.approx(7.5)
+        assert observed[0][1] == 0
+    elif case_kind == 'lambda_default_capture':
+        assert outcome.value == 'lambda-capture-ok'
+        assert len(observed) == 1
+        assert observed[0][0]['timeout'] == pytest.approx(7.5)
+        assert observed[0][1] == 'captured'
+    elif case_kind == 'varargs':
+        assert outcome.value == 'varargs-ok'
+        assert len(observed) == 1
+        assert observed[0][0]['timeout'] == pytest.approx(7.5)
+        assert observed[0][1] == ()
+    elif case_kind == 'keyword_only':
+        assert outcome.value == 'kwonly-ok'
+        assert len(observed) == 1
+        assert observed[0][0]['timeout'] == pytest.approx(7.5)
+        assert observed[0][1] == 1.0
+    else:
+        assert mock_op is not None
+        assert outcome.value == 'async-mock-ok'
+        mock_op.assert_awaited_once()
+        assert mock_op.call_args is not None
+        assert len(mock_op.call_args.args) == 1
+        assert mock_op.call_args.args[0]['timeout'] == pytest.approx(7.5)
+        assert mock_op.call_args.kwargs == {}
+
+
 @pytest.mark.parametrize(
     'transient_exc',
     [
@@ -185,7 +301,6 @@ def test_has_retry_budget_honors_custom_settings(monkeypatch: pytest.MonkeyPatch
     ids=['http_429', 'connect_timeout'],
 )
 async def test_execute_with_retry_max_retries_zero_disables_retry(transient_exc: Exception) -> None:
-    """max_retries=0 disables retries even on 429 or ConnectTimeout and never calls on_retry."""
     attempts = 0
     on_retry_calls: list[Exception] = []
 
@@ -214,7 +329,6 @@ async def test_execute_with_retry_max_retries_zero_disables_retry(transient_exc:
 
 
 async def test_execute_with_retry_max_retries_two_recovers_on_third_and_stops_after_third_failure() -> None:
-    """max_retries=2 recovers on the 3rd attempt after 2 transient failures and stops after 3 consecutive failures."""
     retry_cfg = RetrySettings(max_retries=2, backoff_seconds=0.0, min_timeout_seconds=0.01)
 
     # (A) Two 429s followed by success on attempt 3
@@ -283,7 +397,6 @@ async def test_execute_with_retry_max_retries_two_recovers_on_third_and_stops_af
 async def test_execute_with_retry_budget_exhausted_before_attempt_and_during_backoff(
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """remaining_seconds() <= 0 before attempt start (or after backoff sleep) returns budget_exhausted without calling before_attempt."""
     # (A) Already expired before attempt 0
     budget_zero = _make_budget()
     monkeypatch.setattr(Budget, 'remaining_seconds', lambda self: 0.0)
@@ -346,10 +459,76 @@ async def test_execute_with_retry_budget_exhausted_before_attempt_and_during_bac
     assert before_calls == 1
 
 
+@pytest.mark.parametrize(
+    'transient_exc',
+    [
+        ModelHTTPError(status_code=429, model_name='dummy', body='rate limited'),
+        httpx2.ConnectError('connect failed'),
+    ],
+    ids=['http_429', 'connect_error'],
+)
+async def test_execute_with_retry_cancellation_during_backoff_sleep_propagates_without_second_attempt(
+        monkeypatch: pytest.MonkeyPatch,
+        transient_exc: Exception,
+) -> None:
+    backoff_entered = asyncio.Event()
+    observed_delays: list[float] = []
+    attempts = 0
+    on_retry_calls = 0
+
+    async def _blocking_backoff_sleep(delay: float) -> None:
+        observed_delays.append(delay)
+        backoff_entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr('det_spine.runtime.retry.asyncio.sleep', _blocking_backoff_sleep)
+
+    budget = Budget(limits=make_budget_limits(max_steps=4))
+    model = make_text_model('ok', model_name='dummy', repeat_last=True)
+
+    def _before_attempt() -> None:
+        nonlocal attempts
+        attempts += 1
+        budget.steps += 1
+
+    def _on_retry(_exc: Exception, _latency_ms: int) -> None:
+        nonlocal on_retry_calls
+        on_retry_calls += 1
+
+    async def _op(_settings: Any) -> str:
+        raise transient_exc
+
+    task = asyncio.create_task(
+        execute_with_retry(
+            _op,
+            model=model,
+            base_settings=None,
+            budget=budget,
+            retry_settings=RetrySettings(max_retries=2, backoff_seconds=1.0, min_timeout_seconds=1.0),
+            request_timeout_seconds=10.0,
+            provider='openai',
+            log_prefix='Cancel backoff test',
+            before_attempt=_before_attempt,
+            can_retry_extra=budget.can_start_step,
+            on_retry=_on_retry,
+        )
+    )
+
+    await asyncio.wait_for(backoff_entered.wait(), timeout=2.0)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert attempts == 1
+    assert budget.steps == 1
+    assert on_retry_calls == 1
+    assert len(observed_delays) == 1 and observed_delays[0] > 0.0
+
+
 async def test_execute_with_retry_returns_budget_time_when_budget_expires_during_operation(
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When budget.remaining_seconds() drops to 0 while operation executes, returns RetryFailure(kind='budget_time')."""
     remaining_state = {'seconds': 5.0}
     monkeypatch.setattr(Budget, 'remaining_seconds', lambda self: remaining_state['seconds'])
 
@@ -429,7 +608,6 @@ async def test_execute_with_retry_uses_budget_cm_expired_when_clock_has_not_tick
 async def test_execute_with_retry_returns_llm_timeout_without_retry_when_budget_remains(
         timeout_exc: Exception,
 ) -> None:
-    """Non-connect request/transport timeouts return RetryFailure(kind='llm_timeout') immediately without retrying."""
     attempts = 0
     on_retry_calls: list[Exception] = []
 
@@ -458,7 +636,6 @@ async def test_execute_with_retry_returns_llm_timeout_without_retry_when_budget_
 
 
 async def test_execute_with_retry_can_retry_extra_false_blocks_retry() -> None:
-    """Returning False from can_retry_extra blocks retry even when time and token budgets are ample."""
     attempts = 0
     on_retry_called = False
 
@@ -491,7 +668,6 @@ async def test_execute_with_retry_can_retry_extra_false_blocks_retry() -> None:
 
 
 async def test_execute_with_retry_propagates_runner_abort_without_retrying() -> None:
-    """_RunnerAbort subclasses propagate immediately without being swallowed or retried."""
     attempts = 0
 
     async def _abort_op(_settings: Any) -> str:
@@ -537,7 +713,6 @@ def test_property_retry_backoff_and_has_retry_budget_invariants(
         delta_remaining: float,
         remaining_tokens: int,
 ) -> None:
-    """retry_backoff stays bounded and monotonic; has_retry_budget enforces min_timeout_seconds and MIN_EXPECTED_TOKENS."""
     retry_cfg = RetrySettings(
         max_retries=max_retries,
         backoff_seconds=backoff_seconds,
@@ -604,8 +779,6 @@ def test_property_execute_with_retry_attempt_bounds_and_error_classification(
         outcomes: list[str],
         expire_on_backoff: bool,
 ) -> None:
-    """execute_with_retry never burns a step at remaining<=0, bounds attempts to max_retries+1, and never retries llm_timeout/llm_error."""
-
     async def _run() -> None:
         max_seconds = 30.0
         clock = {'elapsed': max_seconds - initial_remaining}

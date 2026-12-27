@@ -44,9 +44,11 @@ class ModelSettings(BaseModel):
 
     CONTRACT: ``provider`` is not normalized (``.strip()`` / ``.lower()`` are not applied) and is not validated
     against supported providers — per-agent ``provider`` takes precedence over the global ``provider`` passed to
-    :func:`~det_spine.builder.build_agent_services`, and any value other than ``'openai'`` disables HTTP 429
-    retries (see :func:`~det_spine.builder.build_agent_services` for startup warning behavior and
-    :func:`~det_spine.runtime.output.extract_response_usage` for ``strict_usage`` fail-closed semantics).
+    :func:`~det_spine.builder.build_agent_services`, and any explicit non-``None`` value other than ``'openai'``
+    disables HTTP 429 retries (when ``provider=None``, the agent inherits the global ``provider`` or falls back to
+    :func:`~det_spine.runtime.models.infer_provider`; see :func:`~det_spine.builder.build_agent_services` for startup
+    warning behavior and :func:`~det_spine.runtime.output.extract_response_usage` for ``strict_usage`` fail-closed
+    semantics).
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -78,8 +80,8 @@ class ModelSettings(BaseModel):
     max_tokens: int = Field(
         gt=0,
         description=(
-            "Per-call max_output_tokens for a single LLM call. "
-            "NOT the run-wide BudgetLimits.max_tokens — that one caps the whole run."
+            "Per-call output token limit (including reasoning tokens) for a single LLM request across Responses "
+            "and Chat Completions APIs. NOT the run-wide BudgetLimits.max_tokens — that one caps the whole run."
         ),
     )
     tariff: TariffRates = Field(
@@ -87,10 +89,7 @@ class ModelSettings(BaseModel):
     )
     strict_usage: bool = Field(
         default=False,
-        description=(
-            "When True, fail closed if the model or gateway omits valid token usage statistics "
-            "(see :func:`~det_spine.runtime.output.extract_response_usage`)."
-        ),
+        description="When True, fail closed if the model or gateway omits valid token usage statistics.",
     )
     request_timeout_seconds: float = Field(
         default=DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -135,8 +134,8 @@ class ToolSettings(BaseModel):
     temporary_failure_log_level: TemporaryFailureLogLevel = Field(
         default='warning',
         description=(
-            "Standard logging level for controlled ToolErrorCode.TEMPORARY_FAILURE tool errors "
-            "(see :func:`~det_spine.tools.errors.domain_refusal_result`). Does not affect uncaught exceptions."
+            "Standard logging level ('warning', 'info', or 'debug') for controlled ToolErrorCode.TEMPORARY_FAILURE "
+            "tool errors (raised/returned ToolDomainError or returned ToolError). Does not affect uncaught exceptions."
         ),
     )
 

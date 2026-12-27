@@ -173,7 +173,12 @@ def strip_reasoning_tags(text: str) -> str:
 
 
 def truncate_text(text: str, max_chars: int) -> str:
-    """Cap plain-text output to ``max_chars`` with a 2/3 head and 1/3 tail around a truncation marker."""
+    """
+    Cap plain-text output to ``max_chars`` with a 2/3 head and 1/3 tail around a truncation marker.
+
+    Returns ``''`` when ``max_chars <= 0``, and falls back to ``text[:max_chars]`` if ``max_chars`` is too
+    small to fit even the truncation marker.
+    """
     if max_chars <= 0:
         return ''
     if len(text) <= max_chars:

@@ -6,7 +6,9 @@ Demonstrates:
      examples/10_consilium.yaml via build_agent_services_from_yaml().
   2. Prefix-based model routing (`<route>::<model>`) inside model_factory using
      create_openai_chat_model(..., profile=...) while omitting `provider` in YAML so
-     infer_provider() recognizes OpenAIChatModel as 'openai' and preserves HTTP 429 retries.
+     infer_provider() recognizes OpenAIChatModel as 'openai' and preserves HTTP 429 retries
+     (the model suffix after `<route>::` in YAML is illustrative and is overridden in
+     model_factory by MODEL_NAME / SECONDARY_MODEL_NAME / ARBITER_MODEL_NAME).
   3. Per-family concurrency isolation via `agent_semaphores` (distinct from global `semaphore`),
      fail-closed token accounting (`strict_usage=True`), and RUB-denominated TariffRates / BudgetLimits.
   4. Deterministic convergence scoring and traffic-light routing:
@@ -21,7 +23,8 @@ Environment variables:
   SECONDARY_MODEL_NAME          - optional dedicated model for the secondary family route
   SECONDARY_API_KEY             - optional dedicated API key for the secondary family route
   SECONDARY_BASE_URL            - optional dedicated base URL for the secondary family route
-  SECONDARY_LEGACY_MAX_TOKENS   - optional ('1'/'true') to send legacy max_tokens via OpenAIModelProfile
+  SECONDARY_LEGACY_MAX_TOKENS   - optional ('1'/'true'/'yes') to send legacy max_tokens via OpenAIModelProfile
+                                  (also enabled automatically whenever SECONDARY_BASE_URL is set)
   ARBITER_MODEL_NAME            - optional dedicated model for the arbiter route
   ARBITER_API_KEY               - optional dedicated API key for the arbiter route
   ARBITER_BASE_URL              - optional dedicated base URL for the arbiter route
@@ -146,7 +149,12 @@ def check_strict_spec_json(answer: str) -> tuple[bool, str]:
 
 
 def parse_model_route(prefixed_model_name: str) -> tuple[str, str]:
-    """Split '<route>::<default_model>' from 10_consilium.yaml into (route_key, default_wire_model)."""
+    """
+    Split '<route>::<model>' from 10_consilium.yaml into (route_key, model_suffix).
+
+    The model suffix after '<route>::' in YAML is illustrative and is overridden in model_factory
+    by MODEL_NAME / SECONDARY_MODEL_NAME / ARBITER_MODEL_NAME.
+    """
     if "::" not in prefixed_model_name:
         raise ValueError(
             f"Expected prefixed model_name '<route>::<model>' in 10_consilium.yaml, got {prefixed_model_name!r}."

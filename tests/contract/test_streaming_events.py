@@ -1,15 +1,13 @@
-"""Contract tests for push-based lifecycle streaming in PydanticAgentRunner, AgentService.stream(), and ASGI SSE disconnect cleanup."""
+"""Contract tests for push-based lifecycle streaming in PydanticAgentRunner and AgentService.stream()."""
 import asyncio
-import contextlib
-import json
 import logging
-from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _testing import (
     EchoArgs,
+    HangingEventSink,
     RecordingEventSink,
     SyncEventSink,
     SyncReturningCoroEventSink,
@@ -21,20 +19,15 @@ from _testing import (
     read_jsonl,
     user_msg,
 )
-from contract._driver import (
-    EngineSpy,
-    ScriptStep,
-    _make_scripted_pydantic_model,
-    extract_user_prompts,
-    parse_sse_frames,
-)
+from contract._driver import EngineSpy, ScriptStep, make_scripted_pydantic_model
+from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelHTTPError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.models.function import FunctionModel
 
 from det_spine import (
+    EVENT_SCHEMA_VERSION,
     AgentEvent,
+    AgentResult,
     AgentService,
     BudgetLimits,
     Finalization,
@@ -75,7 +68,7 @@ async def test_streaming_full_lifecycle_events_order_and_zero_pii(tmp_path: Path
     secret_tool = Tool(name='echo', description='Echo', fn=_secret_echo, args_model=EchoArgs)
     cfg = make_agent_config(
         budget={'max_steps': 5, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
-        retry=_FAST_RETRY.model_dump(),
+        retry=_FAST_RETRY,
         tools=['echo'],
     )
 
@@ -90,11 +83,67 @@ async def test_streaming_full_lifecycle_events_order_and_zero_pii(tmp_path: Path
         ScriptStep(text='OK:SECRET-FINAL-ANSWER'),
     ]
 
+    def _assert_lifecycle(res: AgentResult, events: list[AgentEvent]) -> None:
+        assert res.reason is TerminationReason.DONE
+        assert res.verified is True
+        assert res.answer == 'OK:SECRET-FINAL-ANSWER'
+
+        assert [ev.kind for ev in events] == [
+            'run_started',
+            'step_started',
+            'tool_started',
+            'tool_finished',
+            'step_started',
+            'postcondition_checked',
+            'step_started',
+            'postcondition_checked',
+            'finished',
+        ]
+        assert all(ev.schema_version == EVENT_SCHEMA_VERSION for ev in events)
+        assert all(ev.run_id == res.run_id and ev.agent_name == 'agent' for ev in events)
+        assert [ev.step for ev in events if isinstance(ev, StepStartedEvent)] == [1, 2, 3]
+
+        tool_start = next(ev for ev in events if isinstance(ev, ToolStartedEvent))
+        tool_end = next(ev for ev in events if isinstance(ev, ToolFinishedEvent))
+        assert tool_start.step == 1 and tool_start.tool_call_id == 'c1' and tool_start.tool_name == 'echo'
+        assert tool_end.step == 1 and tool_end.tool_call_id == 'c1' and tool_end.tool_name == 'echo'
+        assert tool_end.status == 'ok'
+        assert tool_end.duration_ms >= 0
+        assert tool_end.error_code is None
+        assert tool_end.retryable is None
+        assert tool_end.truncated is False
+
+        pc_events = [ev for ev in events if isinstance(ev, PostconditionCheckedEvent)]
+        assert [(e.step, e.rule, e.status, e.attempt, e.retries, e.remaining_retries) for e in pc_events] == [
+            (2, 'ok_prefix_rule', 'failed', 1, 0, 3),
+            (3, 'ok_prefix_rule', 'passed', 2, 1, 2),
+        ]
+        assert all(e.duration_ms >= 0 for e in pc_events)
+
+        finished = events[-1]
+        assert isinstance(finished, FinishedEvent)
+        assert finished.status == 'completed'
+        assert finished.result == res
+        assert finished.error_code is None
+
+        # Non-Finished lifecycle events must never carry raw prompts, tool args/outputs, or postcondition notes.
+        non_finished_dump = repr(events[:-1])
+        for secret in (
+                'SECRET-USER-PROMPT',
+                'SECRET-ARG-1',
+                'SECRET-TOOL-OUT',
+                'SECRET-DRAFT-ANSWER',
+                'SECRET-FINAL-ANSWER',
+                'SECRET-PC-PASS-NOTE',
+                'SECRET-PC-FAIL-NOTE',
+        ):
+            assert secret not in non_finished_dump
+
     with assert_no_resource_warnings():
         with TraceWriter(tmp_path / 'runs_stream_full') as writer:
             services = build_agent_services(
                 {'agent': cfg},
-                model_factory=lambda s: _make_scripted_pydantic_model(s, steps, spy=EngineSpy()),
+                model_factory=lambda s: make_scripted_pydantic_model(s, [*steps, *steps], spy=EngineSpy()),
                 provider='openai',
                 trace_writer=writer,
                 tools=[secret_tool],
@@ -111,72 +160,28 @@ async def test_streaming_full_lifecycle_events_order_and_zero_pii(tmp_path: Path
                 async for ev in stream:
                     streamed.append(ev)
 
+            sink = RecordingEventSink()
+            run_res = await svc.run(
+                [user_msg('SECRET-USER-PROMPT')],
+                postcondition=_verifier,
+                postcondition_name='ok_prefix_rule',
+                event_sink=sink,
+            )
+
             assert writer.flush()
 
     assert stream.closed is True
     assert stream.result is not None
-    res = stream.result
-    assert res.reason is TerminationReason.DONE
-    assert res.verified is True
-    assert res.answer == 'OK:SECRET-FINAL-ANSWER'
-
-    assert [ev.kind for ev in streamed] == [
-        'run_started',
-        'step_started',
-        'tool_started',
-        'tool_finished',
-        'step_started',
-        'postcondition_checked',
-        'step_started',
-        'postcondition_checked',
-        'finished',
-    ]
-    assert all(ev.run_id == res.run_id and ev.agent_name == 'agent' for ev in streamed)
-
-    assert [ev.step for ev in streamed if isinstance(ev, StepStartedEvent)] == [1, 2, 3]
-
-    tool_start = next(ev for ev in streamed if isinstance(ev, ToolStartedEvent))
-    tool_end = next(ev for ev in streamed if isinstance(ev, ToolFinishedEvent))
-    assert tool_start.step == 1 and tool_start.tool_call_id == 'c1' and tool_start.tool_name == 'echo'
-    assert tool_end.step == 1 and tool_end.tool_call_id == 'c1' and tool_end.tool_name == 'echo'
-    assert tool_end.status == 'ok'
-    assert tool_end.duration_ms >= 0
-    assert tool_end.error_code is None
-    assert tool_end.retryable is None
-    assert tool_end.truncated is False
-
-    pc_events = [ev for ev in streamed if isinstance(ev, PostconditionCheckedEvent)]
-    assert [(e.step, e.rule, e.status, e.attempt, e.retries, e.remaining_retries) for e in pc_events] == [
-        (2, 'ok_prefix_rule', 'failed', 1, 0, 3),
-        (3, 'ok_prefix_rule', 'passed', 2, 1, 2),
-    ]
-    assert all(e.duration_ms >= 0 for e in pc_events)
-
-    finished = streamed[-1]
-    assert isinstance(finished, FinishedEvent)
-    assert finished.status == 'completed'
-    assert finished.result == res
-    assert finished.error_code is None
-
-    # Non-Finished lifecycle events must never carry raw prompts, tool args/outputs, or postcondition notes.
-    non_finished_dump = repr(streamed[:-1])
-    for secret in (
-            'SECRET-USER-PROMPT',
-            'SECRET-ARG-1',
-            'SECRET-TOOL-OUT',
-            'SECRET-DRAFT-ANSWER',
-            'SECRET-FINAL-ANSWER',
-            'SECRET-PC-PASS-NOTE',
-            'SECRET-PC-FAIL-NOTE',
-    ):
-        assert secret not in non_finished_dump
+    assert run_res.run_id != stream.result.run_id
+    _assert_lifecycle(stream.result, streamed)
+    _assert_lifecycle(run_res, sink.events)
 
 
 async def test_streaming_step_started_tracks_transient_llm_retries() -> None:
     """StepStartedEvent uses 1-based budget.steps indexing including transient HTTP 429 retries."""
     cfg = make_agent_config(
         budget={'max_steps': 4, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
-        retry=_FAST_RETRY.model_dump(),
+        retry=_FAST_RETRY,
         tools=[],
     )
     steps = [
@@ -185,7 +190,7 @@ async def test_streaming_step_started_tracks_transient_llm_retries() -> None:
     ]
     services = build_agent_services(
         {'agent': cfg},
-        model_factory=lambda s: _make_scripted_pydantic_model(s, steps, spy=EngineSpy()),
+        model_factory=lambda s: make_scripted_pydantic_model(s, steps, spy=EngineSpy()),
         provider='openai',
         trace_writer=None,
         tools=[],
@@ -218,7 +223,7 @@ async def test_streaming_postcondition_error_spec_timeout_and_budget_time() -> N
     # (A) Sync verifier exception -> PostconditionCheckedEvent(status='error')
     services_exc = build_agent_services(
         {'agent': cfg_long},
-        model_factory=lambda s: _make_scripted_pydantic_model(s, [ScriptStep(text='cand')], spy=EngineSpy()),
+        model_factory=lambda s: make_scripted_pydantic_model(s, [ScriptStep(text='cand')], spy=EngineSpy()),
         trace_writer=None,
         tools=[],
         max_concurrent_runs=1,
@@ -240,7 +245,7 @@ async def test_streaming_postcondition_error_spec_timeout_and_budget_time() -> N
     # (B) Async PostconditionSpec.timeout_seconds expires -> PostconditionCheckedEvent(status='error')
     services_spec = build_agent_services(
         {'agent': cfg_long},
-        model_factory=lambda s: _make_scripted_pydantic_model(s, [ScriptStep(text='cand')], spy=EngineSpy()),
+        model_factory=lambda s: make_scripted_pydantic_model(s, [ScriptStep(text='cand')], spy=EngineSpy()),
         trace_writer=None,
         tools=[],
         max_concurrent_runs=1,
@@ -264,7 +269,7 @@ async def test_streaming_postcondition_error_spec_timeout_and_budget_time() -> N
     )
     services_budget = build_agent_services(
         {'agent': cfg_short},
-        model_factory=lambda s: _make_scripted_pydantic_model(s, [ScriptStep(text='cand')], spy=EngineSpy()),
+        model_factory=lambda s: make_scripted_pydantic_model(s, [ScriptStep(text='cand')], spy=EngineSpy()),
         trace_writer=None,
         tools=[],
         max_concurrent_runs=1,
@@ -338,7 +343,7 @@ async def test_streaming_tool_pairing_across_parallel_failed_actions_and_unmanag
 
     services = build_agent_services(
         {'agent': cfg},
-        model_factory=lambda s: _make_scripted_pydantic_model(s, steps, spy=EngineSpy()),
+        model_factory=lambda s: make_scripted_pydantic_model(s, steps, spy=EngineSpy()),
         trace_writer=None,
         tools=[safe_tool, fail_tool],
         max_concurrent_runs=1,
@@ -398,7 +403,7 @@ async def test_streaming_tool_pairing_on_mid_tool_budget_time() -> None:
 
     services = build_agent_services(
         {'agent': cfg},
-        model_factory=lambda s: _make_scripted_pydantic_model(
+        model_factory=lambda s: make_scripted_pydantic_model(
             s,
             [ScriptStep(tool_calls=[{'id': 'slow_1', 'name': 'slow', 'arguments': {'value': 'x'}}])],
             spy=EngineSpy(),
@@ -465,7 +470,7 @@ async def test_streaming_tool_pairing_on_parallel_batch_repeated_action_abort() 
     ]
     services = build_agent_services(
         {'agent': cfg},
-        model_factory=lambda s: _make_scripted_pydantic_model(s, steps, spy=EngineSpy()),
+        model_factory=lambda s: make_scripted_pydantic_model(s, steps, spy=EngineSpy()),
         trace_writer=None,
         tools=[safe_tool],
         max_concurrent_runs=1,
@@ -520,12 +525,12 @@ async def test_streaming_emits_finalizing_event_on_budget_steps(
     cfg = make_agent_config(
         budget={'max_steps': 1, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
         policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
-        retry=_FAST_RETRY.model_dump(),
+        retry=_FAST_RETRY,
         tools=['echo'],
     )
     services = build_agent_services(
         {'agent': cfg},
-        model_factory=lambda s: _make_scripted_pydantic_model(
+        model_factory=lambda s: make_scripted_pydantic_model(
             s,
             [ScriptStep(tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': {'value': 'saved'}}])],
             finalize_steps=[finalize_step],
@@ -561,7 +566,7 @@ async def test_streaming_preflight_context_overflow_emits_started_and_finished_o
     )
     services = build_agent_services(
         {'agent': cfg},
-        model_factory=lambda s: _make_scripted_pydantic_model(s, [ScriptStep(text='never')], spy=EngineSpy()),
+        model_factory=lambda s: make_scripted_pydantic_model(s, [ScriptStep(text='never')], spy=EngineSpy()),
         trace_writer=None,
         tools=[],
         max_concurrent_runs=1,
@@ -577,9 +582,7 @@ async def test_streaming_preflight_context_overflow_emits_started_and_finished_o
     assert sink.events[-1].result == res
 
 
-async def test_direct_pydantic_runner_run_streaming_validation_failure_and_cancellation(
-        monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_direct_pydantic_runner_run_streaming_validation_failure_and_cancellation() -> None:
     """Direct PydanticAgentRunner.run_streaming validates event_sink and emits failed/cancelled FinishedEvent."""
     cfg = make_agent_config(tools=[])
     started = asyncio.Event()
@@ -630,47 +633,43 @@ async def test_direct_pydantic_runner_run_streaming_validation_failure_and_cance
     assert cancel_sink.events[-1].error_code is None
 
     # (C) Unhandled runtime exception emits FinishedEvent(status='failed', error_code=type(exc).__name__) without raw message
-    monkeypatch.setattr(
-        PydanticAgentRunner,
-        '_resolve_base_model',
-        lambda _self: (_ for _ in ()).throw(RuntimeError('SECRET-INTERNAL-CRASH')),
-    )
+    modelless_runner = PydanticAgentRunner(Agent(model=None, output_type=str))
     fail_sink = RecordingEventSink()
     with Trace(None) as trace_fail:
-        with pytest.raises(RuntimeError, match='SECRET-INTERNAL-CRASH'):
-            await runner.run_streaming(task, trace=trace_fail, event_sink=fail_sink)
+        with pytest.raises(RuntimeError, match='requires an Agent configured with a model'):
+            await modelless_runner.run_streaming(task, trace=trace_fail, event_sink=fail_sink)
 
     assert [ev.kind for ev in fail_sink.events] == ['run_started', 'finished']
     assert isinstance(fail_sink.events[-1], FinishedEvent)
     assert fail_sink.events[-1].status == 'failed'
     assert fail_sink.events[-1].result is None
     assert fail_sink.events[-1].error_code == 'RuntimeError'
-    assert 'SECRET-INTERNAL-CRASH' not in repr(fail_sink.events)
+    assert 'requires an Agent configured with a model' not in repr(fail_sink.events)
 
 
 # ---------------------------------------------------------------------------
-# Hanging EventSink protection under sink_timeout_seconds (boundary & in-loop events)
+# Hanging EventSink protection under sink_timeout_seconds (boundary, in-loop, and all events)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
     'hang_on_kind',
-    ['run_started', 'step_started', 'tool_started', 'finalizing', 'finished'],
+    ['run_started', 'step_started', 'tool_started', 'finalizing', 'finished', 'all'],
 )
 async def test_streaming_hanging_event_sink_on_boundary_and_in_loop_events_is_fail_open(
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
         hang_on_kind: str,
 ) -> None:
-    """Hanging custom EventSink on boundary or in-loop events times out fail-open, returning AgentResult and releasing semaphores and Trace."""
+    """Hanging custom EventSink on boundary, in-loop, or all events times out fail-open with anti-spam, full Trace, and free semaphores."""
     cfg = make_agent_config(
         budget={'max_steps': 1, 'max_seconds': 30.0, 'max_tokens': 10_000, 'max_cost': 0.5},
         policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
-        retry=_FAST_RETRY.model_dump(),
+        retry=_FAST_RETRY,
         tools=['echo'],
     )
     tool = echo_tool()
     registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
-    model = _make_scripted_pydantic_model(
+    model = make_scripted_pydantic_model(
         cfg.model,
         [ScriptStep(tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': {'value': 'saved'}}])],
         finalize_steps=[ScriptStep(text='Synthesized final answer')],
@@ -687,14 +686,7 @@ async def test_streaming_hanging_event_sink_on_boundary_and_in_loop_events_is_fa
         sink_timeout_seconds=0.03,
     )
 
-    delivered_kinds: list[str] = []
-
-    class _SelectiveHangingSink:
-        async def on_event(self, event: AgentEvent) -> None:
-            if event.kind == hang_on_kind:
-                await asyncio.Event().wait()
-            delivered_kinds.append(event.kind)
-
+    sink = HangingEventSink(only_kinds=None if hang_on_kind == 'all' else {hang_on_kind})
     global_sem = asyncio.Semaphore(1)
     agent_sem = asyncio.Semaphore(1)
 
@@ -711,96 +703,6 @@ async def test_streaming_hanging_event_sink_on_boundary_and_in_loop_events_is_fa
             )
             with caplog.at_level(logging.WARNING, logger='det_spine.domain.events'):
                 res = await asyncio.wait_for(
-                    service.run([user_msg('go')], event_sink=_SelectiveHangingSink()),
-                    timeout=2.0,
-                )
-
-            assert writer.flush()
-            assert not writer._active_runs
-            assert res.trace_path is not None
-            records = read_jsonl(res.trace_path)
-
-    assert res.reason is TerminationReason.BUDGET_STEPS
-    assert res.finalization is Finalization.LLM
-    assert res.answer == 'Synthesized final answer'
-    assert get_current_run_id() is None
-    await assert_free_slots(agent_sem, 1)
-    await assert_free_slots(global_sem, 1)
-    assert [r['t'] for r in records] == ['start', 'step', 'tool', 'finalize', 'finish']
-
-    expected_remaining = [
-        kind
-        for kind in ('run_started', 'step_started', 'tool_started', 'tool_finished', 'finalizing', 'finished')
-        if kind != hang_on_kind
-    ]
-    assert delivered_kinds == expected_remaining
-
-    sink_errors = [r for r in caplog.records if getattr(r, 'error_code', None) == 'event_sink_error']
-    suppressed = [r for r in caplog.records if getattr(r, 'error_code', None) == 'event_sink_errors_suppressed']
-    assert len(sink_errors) == 1
-    assert sink_errors[0].event_kind == hang_on_kind
-    assert sink_errors[0].exc_info is not None
-    assert sink_errors[0].exc_info[0] is not None
-    assert issubclass(sink_errors[0].exc_info[0], TimeoutError)
-    assert suppressed == []
-
-
-async def test_streaming_permanently_hanging_event_sink_completes_fail_open_with_antispam(
-        tmp_path: Path,
-        caplog: pytest.LogCaptureFixture,
-) -> None:
-    """An EventSink hanging on every event completes fail-open with one traceback, one summary warning, full Trace, and free semaphores."""
-    cfg = make_agent_config(
-        budget={'max_steps': 1, 'max_seconds': 30.0, 'max_tokens': 10_000, 'max_cost': 0.5},
-        policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
-        retry=_FAST_RETRY.model_dump(),
-        tools=['echo'],
-    )
-    tool = echo_tool()
-    registry = ToolRegistry([tool], default_timeout_seconds=5.0, max_output_chars=1000)
-    model = _make_scripted_pydantic_model(
-        cfg.model,
-        [ScriptStep(tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': {'value': 'saved'}}])],
-        finalize_steps=[ScriptStep(text='Synthesized despite hanging sink')],
-        spy=EngineSpy(),
-    )
-    runner = build_pydantic_runner(
-        model=model,
-        tools=[tool],
-        registry=registry,
-        policy=cfg.policy,
-        max_steps=cfg.budget.max_steps,
-        tariff=cfg.model.tariff,
-        retry_settings=cfg.retry,
-        sink_timeout_seconds=0.03,
-    )
-
-    class _AlwaysHangingSink:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def on_event(self, event: AgentEvent) -> None:
-            del event
-            self.calls += 1
-            await asyncio.Event().wait()
-
-    sink = _AlwaysHangingSink()
-    global_sem = asyncio.Semaphore(1)
-    agent_sem = asyncio.Semaphore(1)
-
-    with assert_no_resource_warnings():
-        with TraceWriter(tmp_path / 'runs_hang_all') as writer:
-            service = AgentService(
-                runner=runner,
-                system_prompt=cfg.system_prompt,
-                trace_writer=writer,
-                budget_limits=cfg.budget,
-                semaphore=global_sem,
-                agent_semaphore=agent_sem,
-                agent_name='hang_all_agent',
-            )
-            with caplog.at_level(logging.WARNING, logger='det_spine.domain.events'):
-                res = await asyncio.wait_for(
                     service.run([user_msg('go')], event_sink=sink),
                     timeout=3.0,
                 )
@@ -812,161 +714,29 @@ async def test_streaming_permanently_hanging_event_sink_completes_fail_open_with
 
     assert res.reason is TerminationReason.BUDGET_STEPS
     assert res.finalization is Finalization.LLM
-    assert res.answer == 'Synthesized despite hanging sink'
+    assert res.answer == 'Synthesized final answer'
     assert sink.calls == 6  # run_started, step_started, tool_started, tool_finished, finalizing, finished
     assert get_current_run_id() is None
     await assert_free_slots(agent_sem, 1)
     await assert_free_slots(global_sem, 1)
     assert [r['t'] for r in records] == ['start', 'step', 'tool', 'finalize', 'finish']
 
+    all_kinds = ('run_started', 'step_started', 'tool_started', 'tool_finished', 'finalizing', 'finished')
     sink_errors = [r for r in caplog.records if getattr(r, 'error_code', None) == 'event_sink_error']
     suppressed = [r for r in caplog.records if getattr(r, 'error_code', None) == 'event_sink_errors_suppressed']
     assert len(sink_errors) == 1
-    assert sink_errors[0].event_kind == 'run_started'
     assert sink_errors[0].exc_info is not None
     assert sink_errors[0].exc_info[0] is not None
     assert issubclass(sink_errors[0].exc_info[0], TimeoutError)
-    assert len(suppressed) == 1
-    assert suppressed[0].exc_info is None
-    assert suppressed[0].suppressed_count == 5
-    assert suppressed[0].agent == 'hang_all_agent'
 
-
-# ---------------------------------------------------------------------------
-# Pure ASGI SSE client-disconnect cancellation
-# ---------------------------------------------------------------------------
-
-async def test_sse_stream_client_disconnect_cancels_runner_and_releases_semaphores_and_trace(
-        tmp_path: Path,
-) -> None:
-    """Aborting an SSE stream mid-generation closes the SSE generator, cancels the runner, and frees both semaphores and Trace."""
-    generation_started = asyncio.Event()
-    runner_cancelled = asyncio.Event()
-    generator_closed = asyncio.Event()
-    active_run_ids: list[str | None] = []
-
-    def _model_factory(settings: ModelSettings) -> FunctionModel:
-        async def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            del info
-            prompts = extract_user_prompts(messages)
-            prompt = prompts[-1] if prompts else ''
-
-            if prompt == 'hang':
-                active_run_ids.append(get_current_run_id())
-                generation_started.set()
-                try:
-                    await asyncio.Event().wait()
-                except asyncio.CancelledError:
-                    runner_cancelled.set()
-                    raise
-
-            return ModelResponse(
-                parts=[TextPart(content='healthy-after-disconnect')],
-                usage=RequestUsage(input_tokens=10, output_tokens=5),
-            )
-
-        return FunctionModel(_handler, model_name=settings.model_name)
-
-    global_sem = asyncio.Semaphore(1)
-    agent_sem = asyncio.Semaphore(1)
-    cfg = make_agent_config(
-        budget={'max_steps': 4, 'max_seconds': 30.0, 'max_tokens': 10_000, 'max_cost': 0.5},
-        tools=[],
-    )
-
-    with assert_no_resource_warnings():
-        with TraceWriter(tmp_path / 'runs_sse_disconnect') as writer:
-            services = build_agent_services(
-                {'assistant': cfg},
-                model_factory=_model_factory,
-                trace_writer=writer,
-                tools=[],
-                semaphore=global_sem,
-                agent_semaphores={'assistant': agent_sem},
-            )
-            agent_service = services['assistant']
-
-            async def _sse_generator(prompt: str) -> AsyncIterator[str]:
-                try:
-                    async with agent_service.stream([user_msg(prompt)]) as events:
-                        async for event in events:
-                            payload = {'kind': event.kind, 'run_id': event.run_id}
-                            yield f'event: {event.kind}\ndata: {json.dumps(payload)}\n\n'
-                finally:
-                    generator_closed.set()
-
-            receive_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-            send_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-
-            async def _asgi_sse_endpoint() -> None:
-                await send_q.put({'type': 'http.response.start', 'status': 200})
-
-                async def _stream_body() -> None:
-                    async with contextlib.aclosing(_sse_generator('hang')) as body_iter:
-                        async for chunk in body_iter:
-                            await send_q.put({
-                                'type': 'http.response.body',
-                                'body': chunk.encode('utf-8'),
-                                'more_body': True,
-                            })
-
-                async def _watch_disconnect() -> None:
-                    while True:
-                        msg = await receive_q.get()
-                        if msg['type'] == 'http.disconnect':
-                            return
-
-                stream_task = asyncio.create_task(_stream_body())
-                disconnect_task = asyncio.create_task(_watch_disconnect())
-                done, pending = await asyncio.wait(
-                    {stream_task, disconnect_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-                for task in done:
-                    if not task.cancelled():
-                        exc = task.exception()
-                        if exc is not None:
-                            raise exc
-
-            endpoint_task = asyncio.create_task(_asgi_sse_endpoint())
-            start_msg = await asyncio.wait_for(send_q.get(), timeout=2.0)
-            assert start_msg['status'] == 200
-
-            first_chunk = await asyncio.wait_for(send_q.get(), timeout=2.0)
-            second_chunk = await asyncio.wait_for(send_q.get(), timeout=2.0)
-            await asyncio.wait_for(generation_started.wait(), timeout=2.0)
-
-            frames = parse_sse_frames([first_chunk['body'], second_chunk['body']])
-            assert [name for name, _ in frames] == ['run_started', 'step_started']
-            assert agent_sem.locked() is True
-            assert global_sem.locked() is True
-            assert len(writer._active_runs) == 1
-
-            # Client aborts the SSE connection mid-generation
-            await receive_q.put({'type': 'http.disconnect'})
-            await asyncio.wait_for(endpoint_task, timeout=2.0)
-
-            assert generator_closed.is_set() is True
-            assert runner_cancelled.is_set() is True
-            assert get_current_run_id() is None
-            await assert_free_slots(agent_sem, 1)
-            await assert_free_slots(global_sem, 1)
-
-            assert writer.flush()
-            assert not writer._active_runs
-            assert len(active_run_ids) == 1 and active_run_ids[0] is not None
-            aborted_trace_path = writer.runs_dir / f'{active_run_ids[0]}.jsonl'
-            aborted_records = read_jsonl(aborted_trace_path)
-            assert any(
-                r.get('t') == 'unexpected_error' and r.get('kind') == 'CancelledError'
-                for r in aborted_records
-            )
-
-            # Service remains healthy for subsequent runs after disconnect
-            follow_up = await agent_service.run([user_msg('follow-up')])
-            assert follow_up.reason is TerminationReason.DONE_UNVERIFIED
-            assert follow_up.answer == 'healthy-after-disconnect'
-            assert writer.flush()
+    if hang_on_kind == 'all':
+        assert sink.delivered_kinds == []
+        assert sink_errors[0].event_kind == 'run_started'
+        assert len(suppressed) == 1
+        assert suppressed[0].exc_info is None
+        assert suppressed[0].suppressed_count == 5
+        assert suppressed[0].agent == 'hang_boundary_agent'
+    else:
+        assert sink.delivered_kinds == [kind for kind in all_kinds if kind != hang_on_kind]
+        assert sink_errors[0].event_kind == hang_on_kind
+        assert suppressed == []

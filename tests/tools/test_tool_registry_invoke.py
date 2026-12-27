@@ -21,7 +21,6 @@ from det_spine.tools import (
     ToolErrorCode,
     ToolOutput,
     ToolRegistry,
-    ToolResult,
     ToolStatus,
 )
 
@@ -175,86 +174,8 @@ async def test_tool_registry_unpacks_tool_output_with_truncation() -> None:
     assert res.activated_tools == ('tool_a', 'tool_b')
 
 
-@pytest.mark.parametrize(
-    'bad_container',
-    [
-        'my_tool',
-        '',
-        b'my_tool',
-        bytearray(b'my_tool'),
-        memoryview(b'my_tool'),
-        {'my_tool': True},
-        None,
-        123,
-        object(),
-    ],
-    ids=[
-        'str',
-        'empty_str',
-        'bytes',
-        'bytearray',
-        'memoryview',
-        'dict',
-        'none',
-        'int',
-        'object',
-    ],
-)
-def test_tool_output_rejects_string_bytes_mapping_and_non_iterable_activate_tools(
-        bad_container: Any,
-) -> None:
-    """ToolOutput.__post_init__ rejects str, bytes-like, Mapping, and non-iterable activate_tools with TypeError."""
-    with pytest.raises(TypeError, match='ToolOutput.activate_tools'):
-        ToolOutput(content='ok', activate_tools=bad_container)
-
-
-@pytest.mark.parametrize(
-    ('bad_items', 'expected_exc'),
-    [
-        ((123,), TypeError),
-        (['tool_a', None], TypeError),
-        ([True], TypeError),
-        (('',), ValueError),
-        (['   '], ValueError),
-        (['tool_a', '\n\t '], ValueError),
-    ],
-    ids=[
-        'int_item',
-        'none_item',
-        'bool_item',
-        'empty_str_item',
-        'spaces_str_item',
-        'whitespace_str_item',
-    ],
-)
-def test_tool_output_rejects_invalid_activate_tools_items(
-        bad_items: Any,
-        expected_exc: type[Exception],
-) -> None:
-    """ToolOutput.__post_init__ rejects non-string items with TypeError and blank strings with ValueError."""
-    with pytest.raises(expected_exc, match='ToolOutput.activate_tools items'):
-        ToolOutput(content='ok', activate_tools=bad_items)
-
-
-async def test_tool_output_normalizes_valid_iterables_and_registry_handles_string_mistake() -> None:
-    """Valid iterables normalize to hashable tuple[str, ...]; returning str activate_tools fails as EXECUTION_FAILED."""
-    from_list = ToolOutput(content='ok', activate_tools=['tool_a', 'tool_b'])  # type: ignore[arg-type]
-    assert from_list.activate_tools == ('tool_a', 'tool_b')
-    assert type(from_list.activate_tools) is tuple
-    assert isinstance(hash(from_list), int)
-
-    from_gen = ToolOutput(
-        content='ok',
-        activate_tools=(name for name in ('tool_x', 'tool_y')),  # type: ignore[arg-type]
-    )
-    assert from_gen.activate_tools == ('tool_x', 'tool_y')
-    assert type(from_gen.activate_tools) is tuple
-
-    from_frozenset = ToolOutput(
-        content='ok',
-        activate_tools=frozenset({'only_tool'}),  # type: ignore[arg-type]
-    )
-    assert from_frozenset.activate_tools == ('only_tool',)
+async def test_invoke_handles_tool_output_list_and_string_activate_tools_mistake() -> None:
+    """Returning ToolOutput with list[str] succeeds; constructing ToolOutput with bare str fails as EXECUTION_FAILED."""
 
     async def _list_discover(value: str = 'ok') -> ToolOutput:
         return ToolOutput(content=value, activate_tools=['tool_a', 'tool_b'])  # type: ignore[arg-type]
@@ -394,13 +315,6 @@ async def test_invoke_returned_execution_and_temporary_tool_errors_log_warning_a
     assert secret_msg not in json.dumps(record)
 
 
-@pytest.mark.parametrize('bad_level', ['error', 'WARNING', '', None, 10])
-def test_registry_rejects_invalid_temporary_failure_log_level(bad_level: Any) -> None:
-    """ToolRegistry.__init__ validates temporary_failure_log_level fail-fast."""
-    with pytest.raises(ValueError, match='temporary_failure_log_level'):
-        ToolRegistry([], temporary_failure_log_level=bad_level)
-
-
 @pytest.mark.parametrize(
     ('level_name', 'expected_levelno'),
     [
@@ -481,7 +395,7 @@ async def test_invoke_rejects_returned_unknown_tool_error_as_execution_failed(
 
 async def _slow_fn(**kwargs):
     await asyncio.Event().wait()
-    return 'unreachable'  # pragma: no cover
+    return 'unreachable'
 
 
 def _single_tool_registry(tool_fn, *, name='echo', timeout_seconds=None):
@@ -614,16 +528,6 @@ async def test_trace_tool_does_not_leak_raw_field_names_via_hint(trace):
     serialized = json.dumps(record)
     assert 'api_token' not in serialized
     assert 'secret-value' not in serialized
-
-
-def test_tool_result_is_hashable():
-    """A ``list`` would break ``hash(ToolResult(...))`` despite ``frozen=True``; ``tuple`` keeps it hashable."""
-    assert isinstance(hash(ToolResult(status=ToolStatus.OK)), int)
-    assert isinstance(hash(ToolResult(status=ToolStatus.OK, args_keys=('q', 'r'))), int)
-    # Same args_keys ⇒ equal hash (tuple equality).
-    assert hash(ToolResult(status=ToolStatus.OK, args_keys=('q',))) == hash(
-        ToolResult(status=ToolStatus.OK, args_keys=('q',))
-    )
 
 
 # ---------------------------------------------------------------------------

@@ -45,10 +45,15 @@ private workarounds:
      composition time (`build_pydantic_runner`) and shared safely across
      concurrent runs.
    - All mutable per-run state (budget, trace, progress counters, tool gate,
-     per-fingerprint locks, event sink, and per-run binary hash cache) lives in
-     a fresh `PydanticRunDeps` instance passed via `deps=...`, while per-step
-     budgeting, retries, and tracing run inside a per-run
-     `InstrumentedModel(WrapperModel)`.
+     per-fingerprint locks, event sink, per-run binary hash cache, and per-run
+     `tool_trim_cache`) lives in a fresh `PydanticRunDeps` instance passed via
+     `deps=...`, while per-step budgeting, retries, and tracing run inside a
+     per-run `InstrumentedModel(WrapperModel)`. Because `pydantic_ai` retains
+     untrimmed `ModelMessage` history across steps inside `Agent.run()`,
+     `tool_trim_cache` memoizes oversized string `ToolReturnPart` truncation
+     results per run (keyed by `(id(raw_str), limit)` with strong-reference
+     identity checks) so subsequent steps reuse the trimmed payload in O(1)
+     without re-running `json.loads`.
    - System instructions are attached to the latest `ModelRequest` via
      `ensure_system_instructions(..., force=True)` without mutating
      `system_hash` on regular steps (the one-shot 80% `soft_warning()` is
@@ -112,6 +117,14 @@ private workarounds:
        `det_spine/runtime/history/adaptation.py` and
        `det_spine/runtime/output.py` to force `output_validator` retry on
        empty/incomplete/fan-out responses and block sentinel leaks).
+     - `RunContext.messages`: inspected in `validate_output()`
+       (`det_spine/runtime/output.py`) under the assumption that `ctx.messages`
+       is non-empty during output validation and that `ctx.messages[-1]` is the
+       just-received `ModelResponse` checked via `is_discarded_model_response()`
+       for `discarded_response_leak`. When `ctx.messages` is absent or empty,
+       the guard degrades best-effort fail-open (covered by
+       `test_run_context_messages_latest_response_in_output_validator_canary`
+       in `tests/runtime/test_external_agent.py`).
      - `RetryFeedbackPart` and `RetryInfo` (`pydantic_ai.messages`, used in
        `det_spine/runtime/finalizer.py` to attach pending postcondition
        observations to the trailing active turn and in
@@ -137,12 +150,15 @@ private workarounds:
        `pydantic_ai.messages.ImageUrl` / `BinaryContent` instances and
        OpenAI-style mappings.
    - **Two-layer canary defense:**
-     - **Unit canary tests** in `tests/runtime/test_external_agent.py`
+     - **Unit canary tests** across `tests/runtime/test_external_agent.py`
        (`test_private_agent_attrs_contract`,
-       `test_private_wrapper_model_settings_contract`,
-       `test_tool_definition_strict_canary_and_make_tool_prepare_contract`, and
-       `test_spine_dynamic_toolset_wrapper_contract_with_validate_external_agent`)
-       and in `tests/runtime/test_errors.py`
+       `test_spine_dynamic_toolset_wrapper_contract_with_validate_external_agent`,
+       and `test_run_context_messages_latest_response_in_output_validator_canary`),
+       `tests/runtime/test_models.py`
+       (`test_private_wrapper_model_settings_contract`),
+       `tests/runtime/test_toolset.py`
+       (`test_tool_definition_strict_canary_and_make_tool_prepare_contract`),
+       and `tests/runtime/test_errors.py`
        (`test_pydantic_exception_contracts_canary`, verifying
        `ModelConnectionError`, `ModelQuotaExceededError`, and
        `ModelRateLimitError` inheritance, constructor parameters, and attributes
@@ -178,5 +194,6 @@ private workarounds:
 - **Explicit maintenance surface:** Any upgrade of `pydantic-ai-slim` that
   touches the listed private attributes requires updating the adapter in
   `det_spine/runtime/` and keeping all canary tests in
-  `tests/runtime/test_external_agent.py` and `tests/runtime/test_errors.py`
-  green until the upstream-PR plan retires those workarounds.
+  `tests/runtime/test_external_agent.py`, `tests/runtime/test_models.py`,
+  `tests/runtime/test_toolset.py`, and `tests/runtime/test_errors.py` green
+  until the upstream-PR plan retires those workarounds.

@@ -1,8 +1,13 @@
 import json
-import math
 from typing import Any
 
 import pytest
+from _testing import (
+    BAD_BLANK_STRS,
+    BAD_NON_NEGATIVE_INTS,
+    BAD_POSITIVE_FLOATS,
+    BAD_POSITIVE_INTS,
+)
 from pydantic import ValidationError
 
 from det_spine.context.context_window import (
@@ -26,12 +31,10 @@ SYSTEM = "You are a helpful agent."
 # ---------------------------------------------------------------------------
 
 def test_default_context_limits_matches_default_constructor():
-    """DEFAULT_CONTEXT_LIMITS equals a default-constructed ContextLimits instance."""
     assert DEFAULT_CONTEXT_LIMITS == ContextLimits()
 
 
 def test_agent_context_window_defaults_telemetry_chars_to_zero():
-    """AgentContextWindow defaults dropped_msgs, window_chars, and tool_schema_chars to 0."""
     window = AgentContextWindow(system=SYSTEM, messages=[])
     assert window.dropped_msgs == 0
     assert window.window_chars == 0
@@ -48,13 +51,11 @@ def test_agent_context_window_defaults_telemetry_chars_to_zero():
 ])
 @pytest.mark.parametrize("bad_value", [0, -1], ids=["zero", "negative"])
 def test_context_limits_rejects_non_positive_fields(field_name: str, bad_value: int):
-    """All ContextLimits fields enforce strict positivity (gt=0)."""
     with pytest.raises(ValidationError, match=field_name):
         ContextLimits(**{field_name: bad_value})
 
 
 def test_context_limits_chars_per_token_accepts_floats_and_rejects_bool_or_non_finite():
-    """chars_per_token defaults to 4.0, accepts positive int/float values, and rejects bool, negative, or non-finite values."""
     assert DEFAULT_CONTEXT_LIMITS.chars_per_token == 4.0
     assert isinstance(DEFAULT_CONTEXT_LIMITS.chars_per_token, float)
 
@@ -63,19 +64,19 @@ def test_context_limits_chars_per_token_accepts_floats_and_rejects_bool_or_non_f
         assert limits.chars_per_token == float(valid_value)
         assert isinstance(limits.chars_per_token, float)
 
-    for bad_value in (-0.5, math.nan, math.inf, -math.inf, True, False):
+    # Non-strict Pydantic float field coerces numeric strings like '1.0'
+    for bad_value in (v for v in BAD_POSITIVE_FLOATS if not isinstance(v, str)):
         with pytest.raises(ValidationError, match="chars_per_token"):
             ContextLimits(chars_per_token=bad_value)  # type: ignore[arg-type]
 
 
 def test_context_limits_max_attachment_bytes_default_none_and_validation():
-    """max_attachment_bytes defaults to 20 MiB, allows None or positive int, and rejects 0, negatives, bools, floats, and strings."""
     assert DEFAULT_MAX_ATTACHMENT_BYTES == 20 * 1024 * 1024
     assert DEFAULT_CONTEXT_LIMITS.max_attachment_bytes == DEFAULT_MAX_ATTACHMENT_BYTES
     assert ContextLimits(max_attachment_bytes=None).max_attachment_bytes is None
     assert ContextLimits(max_attachment_bytes=1024).max_attachment_bytes == 1024
 
-    for bad_value in (0, -1, True, False, 1.0, 1.5, "1024"):
+    for bad_value in (*BAD_POSITIVE_INTS, 1.0):
         with pytest.raises(ValidationError, match="max_attachment_bytes"):
             ContextLimits(max_attachment_bytes=bad_value)  # type: ignore[arg-type]
 
@@ -92,7 +93,6 @@ def test_context_limits_requires_max_estimated_chars_gt_reserved_output_chars(
         max_estimated_chars: int,
         reserved_output_chars: int,
 ):
-    """ContextLimits rejects configurations with no headroom above reserved_output_chars."""
     with pytest.raises(ValidationError, match="max_estimated_chars"):
         ContextLimits(
             max_estimated_chars=max_estimated_chars,
@@ -113,15 +113,22 @@ def test_prepare_context_without_warning():
 
 
 def test_prepare_context_appends_warning_and_strips_whitespace():
-    """A warning is appended after a blank line, surrounding whitespace is stripped, and budget reflects both."""
     effective, budget = prepare_context("  sys  ", "  WARNING: budget  ")
 
     assert effective == "sys\n\nWARNING: budget"
     assert budget == MAX_ESTIMATED_CHARS - RESERVED_OUTPUT_CHARS - len(effective)
 
 
+@pytest.mark.parametrize("blank_warning", BAD_BLANK_STRS)
+def test_prepare_context_ignores_blank_warning(blank_warning: str):
+    """A blank or whitespace-only warning leaves effective_system unchanged without appending a separator."""
+    effective, budget = prepare_context(f"  {SYSTEM}  ", blank_warning)
+
+    assert effective == SYSTEM
+    assert budget == MAX_ESTIMATED_CHARS - RESERVED_OUTPUT_CHARS - len(SYSTEM)
+
+
 def test_prepare_context_uses_custom_limits():
-    """prepare_context computes history_budget_chars from custom ContextLimits."""
     limits = ContextLimits(max_estimated_chars=1_000, reserved_output_chars=250)
     effective, budget = prepare_context(SYSTEM, None, limits=limits)
 
@@ -152,7 +159,6 @@ def test_prepare_context_raises_on_system_overflow(
 
 
 def test_prepare_context_accounts_for_tool_schema_chars_and_preserves_overflow_priority():
-    """prepare_context subtracts tool_schema_chars, raises tool_schemas_too_large when exhausted, and prioritizes system_prompt_too_large."""
     limits = ContextLimits(max_estimated_chars=1_000, reserved_output_chars=200)
     after_system = 1_000 - 200 - len(SYSTEM)
 
@@ -176,13 +182,8 @@ def test_prepare_context_accounts_for_tool_schema_chars_and_preserves_overflow_p
     assert exc_sys.value.code == "system_prompt_too_large"
 
 
-@pytest.mark.parametrize(
-    "bad_value",
-    [-1, True, False, 1.5, "10", None],
-    ids=["neg", "bool_true", "bool_false", "float", "str", "none"],
-)
+@pytest.mark.parametrize("bad_value", (*BAD_NON_NEGATIVE_INTS, None))
 def test_prepare_context_rejects_invalid_tool_schema_chars(bad_value: Any):
-    """prepare_context rejects negative, bool, or non-int tool_schema_chars fail-fast with ValueError."""
     with pytest.raises(ValueError, match="tool_schema_chars"):
         prepare_context(SYSTEM, None, tool_schema_chars=bad_value)
 
@@ -205,12 +206,10 @@ def test_prepare_context_rejects_invalid_tool_schema_chars(bad_value: Any):
     ([{"type": "text", "text": "hi"}, "raw-string-part"], 2),
 ])
 def test_estimate_message_size(content: Any, expected: int):
-    """Estimate character length for plain text and multimodal list content."""
     assert estimate_message_size({"role": "user", "content": content}) == expected
 
 
 def test_estimate_message_size_uses_custom_multimodal_part_weight():
-    """estimate_message_size applies limits.multimodal_part_weight to non-text parts."""
     limits = ContextLimits(multimodal_part_weight=250)
     message = {
         "role": "user",
@@ -225,7 +224,6 @@ def test_estimate_message_size_uses_custom_multimodal_part_weight():
 
 
 def test_estimate_message_size_counts_tool_calls_names_and_arguments():
-    """estimate_message_size includes tool_calls names and JSON/raw arguments additively alongside content."""
     # (A) content=None + canonical tool_calls with Unicode dict arguments (compact JSON, no \uXXXX inflation)
     cyrillic_args = {"query": "привет мир", "limit": 5}
     expected_cyrillic_json = json.dumps(cyrillic_args, ensure_ascii=False, separators=(",", ":"))
@@ -285,7 +283,6 @@ def test_estimate_message_size_counts_tool_calls_names_and_arguments():
 @pytest.mark.parametrize("code",
                          ["system_prompt_too_large", "tool_schemas_too_large", "pinned_turns_too_many", "code_123"])
 def test_context_overflow_stores_code_and_message(code: str):
-    """Valid snake_case codes are stored on ``code`` while human-readable text stays in ``str(exc)``."""
     exc = ContextOverflow(code, "human-readable detail")
 
     assert exc.code == code
@@ -294,6 +291,5 @@ def test_context_overflow_stores_code_and_message(code: str):
 
 @pytest.mark.parametrize("bad_code", ["", "System_Prompt", "pinned-turns", "has space"])
 def test_context_overflow_rejects_invalid_code(bad_code: str):
-    """Codes outside ``[a-z0-9_]+`` are rejected fail-fast with ValueError."""
     with pytest.raises(ValueError, match=r"\[a-z0-9_\]\+"):
         ContextOverflow(bad_code, "detail")

@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 from _testing import make_budget_limits
-from tracing.conftest import emit_all_trace_events
+from tracing._io_faults import emit_all_trace_events, measure_trace_record_bytes
 
 import det_spine.tracing.recorder as recorder_mod
 from det_spine import (
@@ -19,6 +19,12 @@ from det_spine import (
 from det_spine._utils import stable_hash
 from det_spine.tools import ToolError, ToolErrorCode, ToolResult, ToolStatus
 from det_spine.tools.tool import _MAX_ERROR_MESSAGE_CHARS
+
+
+def _emit_probe_tool(trace: Trace, name: str = 'probe') -> None:
+    """Emit a deterministic public tool record with invariant serialized byte length."""
+    trace.tool(1, {'name': name, 'arguments': {}}, ToolResult(status=ToolStatus.OK), 0)
+
 
 # ---------------------------------------------------------------------------
 # Trace.tool: schema, redaction, hashing, and error fields
@@ -37,7 +43,7 @@ def test_trace_tool_writes_args_keys_and_never_records_raw_values_or_extra_keys(
     assert len(tool_records) == 1
     record = tool_records[0]
     serialized = json.dumps(record)
-    # `extra_secret` never appears: it was excluded by invoke's intersection.
+    # `extra_secret` never appears because Trace.tool records only the pre-redacted ToolResult.args_keys.
     assert record['args_keys'] == ['q']
     # Raw arguments are still hashed (never written) — invariants preserved.
     assert 'args_hash' in record
@@ -276,11 +282,15 @@ def test_trace_tool_redacts_unknown_tool_name_and_message(trace_writer):
 def test_agent_field_present_on_records(trace_writer, agent_name):
     """Every regular record carries the agent name supplied at construction (or None when omitted) and schema_version."""
     with Trace(trace_writer, agent_name=agent_name) as t:
-        t._write({'t': 'a'})
-        t._write({'t': 'b'})
+        _emit_probe_tool(t, 'a')
+        _emit_probe_tool(t, 'b')
 
     records = t.records()
-    assert [r['t'] for r in records] == ['start', 'a', 'b']
+    assert [(r['t'], r.get('tool')) for r in records] == [
+        ('start', None),
+        ('tool', 'a'),
+        ('tool', 'b'),
+    ]
     assert [r['agent'] for r in records] == [agent_name, agent_name, agent_name]
     assert all(r['schema_version'] == TRACE_SCHEMA_VERSION for r in records)
 
@@ -487,8 +497,9 @@ def test_step_and_finalize_reject_invalid_non_negative_int_params_even_when_inac
     if mode == 'noop':
         t = Trace(None)
     elif mode == 'capped':
-        t = Trace(trace_writer, max_file_bytes=200)
-        t._write({'t': 'overflow', 'pad': 'x' * 250})
+        probe_bytes = measure_trace_record_bytes(_emit_probe_tool)
+        t = Trace(trace_writer, max_file_bytes=probe_bytes - 1)
+        _emit_probe_tool(t)
         assert t._capped is True
     else:
         t = Trace(trace_writer)
@@ -517,8 +528,9 @@ def test_inactive_trace_validates_args_fail_fast_and_skips_heavy_work(
     if mode == 'noop':
         t = Trace(None)
     elif mode == 'capped':
-        t = Trace(trace_writer, max_file_bytes=200)
-        t._write({'t': 'overflow', 'pad': 'x' * 250})
+        probe_bytes = measure_trace_record_bytes(_emit_probe_tool)
+        t = Trace(trace_writer, max_file_bytes=probe_bytes - 1)
+        _emit_probe_tool(t)
         assert t._capped is True
     else:
         t = Trace(trace_writer)

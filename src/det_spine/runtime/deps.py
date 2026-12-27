@@ -1,3 +1,9 @@
+"""Per-run runtime dependency and mutable state containers for ``det_spine.runtime``.
+
+INTERNAL: this module is not part of the public ``det_spine`` API and is excluded from
+backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+"""
+
 import asyncio
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Self
@@ -24,7 +30,7 @@ if TYPE_CHECKING:
 @dataclass(frozen=True, slots=True)
 class LLMRunConfig:
     """
-    Immutable per-run LLM billing, provider, context, timeout, and retry settings.
+    Immutable LLM billing, provider, context, timeout, and retry settings.
 
     CONTRACT: validates ``tariff`` type, ``strict_usage`` type, and ``request_timeout_seconds``
     fail-fast at construction.
@@ -75,7 +81,12 @@ class FingerprintLock:
 
 @dataclass(slots=True)
 class ToolRunState:
-    """Mutable per-run tool execution, deduplication, activation, and concurrency gate state."""
+    """
+    Mutable per-run tool execution, deduplication, activation, and concurrency gate state.
+
+    ``tool_call_order`` maps ``tool_call_id -> (step, call_index)`` in model declaration order, and
+    ``active_tool_calls`` maps ``seq -> (step, tool_call_id, tool_name, monotonic_t0)``.
+    """
 
     gate: 'ToolConcurrencyGate'
     activatable_tools: frozenset[str] = frozenset()
@@ -119,8 +130,9 @@ class PydanticRunDeps:
     Per-run state bundle injected via ``deps`` into a shared PydanticAI ``Agent``.
 
     CONTRACT: created fresh inside ``PydanticAgentRunner.run`` / ``run_streaming`` so a single ``Agent``
-    instance built at composition time remains safe for concurrent runs. Keep ``binary_hash_cache`` strictly
-    per-run (see :func:`~det_spine.runtime.history.messages_to_canonical_history` for strong-reference semantics).
+    instance built at composition time remains safe for concurrent runs. Keep ``binary_hash_cache`` and
+    ``tool_trim_cache`` strictly per-run (see :func:`~det_spine.runtime.history.messages_to_canonical_history`
+    and :func:`~det_spine.runtime.history.prepare_model_history` for strong-reference semantics).
     """
 
     task: Task
@@ -132,6 +144,7 @@ class PydanticRunDeps:
     progress: StepProgressState = field(default_factory=StepProgressState)
     event_sink: EventSink | None = None
     binary_hash_cache: dict[int, tuple[bytes, str]] = field(default_factory=dict)
+    tool_trim_cache: dict[tuple[int, int], tuple[str, str]] = field(default_factory=dict)
 
     @classmethod
     def create(
@@ -147,6 +160,7 @@ class PydanticRunDeps:
             activatable_tools: frozenset[str] = frozenset(),
             event_sink: EventSink | None = None,
             binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
+            tool_trim_cache: dict[tuple[int, int], tuple[str, str]] | None = None,
     ) -> Self:
         """Build a :class:`PydanticRunDeps` with default ``llm``, ``progress``, and policy-sized ``tools``."""
         resolved_tools = (
@@ -164,4 +178,5 @@ class PydanticRunDeps:
             progress=progress if progress is not None else StepProgressState(),
             event_sink=event_sink,
             binary_hash_cache=binary_hash_cache if binary_hash_cache is not None else {},
+            tool_trim_cache=tool_trim_cache if tool_trim_cache is not None else {},
         )

@@ -161,13 +161,8 @@ def is_timeout_error(exc: BaseException) -> bool:
 
 def extract_http_status(exc: BaseException) -> int | None:
     """
-    Extract an integer HTTP status code from ``exc`` or ``exc.response``, if present.
-
-    Args:
-        exc: Exception node to inspect.
-
-    Returns:
-        HTTP status code as an ``int`` (excluding ``bool``), or ``None`` when absent.
+    Delegate to ``extract_http_status_code(exc)`` with ``include_status_attr=False`` (reads only
+    ``exc.status_code`` and ``exc.response.status_code``, excluding ``bool``).
     """
     return extract_http_status_code(exc)
 
@@ -405,6 +400,7 @@ def classify_retry(
         if isinstance(cur, _GLOBAL_VETO_EXCEPTIONS):
             return False
 
+        # 7. Adapter inspection, transport connect signals, and explicit provider rule
         category: ErrorCategory | None = None
         if node_inspector is not None:
             inspected = node_inspector(cur)
@@ -428,6 +424,7 @@ def classify_retry(
             if rule_decision is RetryDecision.RETRY:
                 has_retry_signal = True
 
+        # 8. Walk remaining causal and contextual edges
         if cur.__cause__ is not None:
             queue.append(cur.__cause__)
         if cur.__context__ is not None:

@@ -19,7 +19,12 @@ from _testing import (
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
-from tracing.conftest import _patch_jsonl_open, emit_all_trace_events
+from tracing._io_faults import (
+    _patch_jsonl_open,
+    create_stale_jsonl,
+    emit_all_trace_events,
+    measure_trace_record_bytes,
+)
 
 from det_spine import (
     TRACE_SCHEMA_VERSION,
@@ -34,9 +39,15 @@ from det_spine import (
     get_current_run_id,
     prune_old_runs,
 )
+from det_spine.tools import ToolResult, ToolStatus
 
 _DISK_ERRNOS = (errno.ENOSPC, errno.EIO)
 _DISK_ERRNO_IDS = ('ENOSPC', 'EIO')
+
+
+def _emit_tool(trace: Trace, name: str, *, step: int = 1) -> None:
+    """Emit a deterministic public tool record."""
+    trace.tool(step, {'name': name, 'arguments': {}}, ToolResult(status=ToolStatus.OK), 0)
 
 
 def _assert_logged_errno(record: logging.LogRecord, expected_errno: int) -> None:
@@ -48,67 +59,8 @@ def _assert_logged_errno(record: logging.LogRecord, expected_errno: int) -> None
 
 
 # ---------------------------------------------------------------------------
-# I/O error isolation and recovery
+# Worker shutdown, handle open/close diagnostics & directory self-healing
 # ---------------------------------------------------------------------------
-
-def test_trace_writer_shutdown_flushes_pending_drops_and_isolates_marker_oserror(tmp_path, install_write_gate):
-    """writer.close() flushes pending drops on still-open traces, and OSError on records_dropped does not crash worker."""
-    fail_marker_for: Path | None = None
-
-    def _fail_marker(path: Path, data: str) -> None:
-        if fail_marker_for == path and '"records_dropped"' in data:
-            raise OSError('disk full on drop marker')
-
-    gate = install_write_gate(tmp_path, armed=False, on_write=_fail_marker)
-
-    writer = TraceWriter(tmp_path, max_queue_size=1)
-    bad = Trace(writer)
-    assert writer.flush()
-    open_on_stop = Trace(writer)
-    try:
-        assert writer.flush()
-        fail_marker_for = bad.path
-
-        gate.arm()
-        open_on_stop._write({'t': 's1'})
-        assert gate.entered.wait(timeout=5.0)
-        open_on_stop._write({'t': 's2'})  # fills data slot
-        bad._write({'t': 'dropped_bad'})  # dropped -> _dropped_counts[bad] = 1
-        open_on_stop._write({'t': 'dropped_stop'})  # dropped -> _dropped_counts[open_on_stop] = 1
-
-        gate.disarm()
-        # Flush writes records_dropped on bad (raising OSError and isolating bad) and on open_on_stop
-        assert writer.flush()
-
-        # Subsequent write to failed `bad` is ignored while `open_on_stop` stays healthy
-        bad._write({'t': 'ignored_after_marker_fail'})
-        assert writer.flush()
-        assert bad.records() == []
-
-        gate.arm()
-        open_on_stop._write({'t': 's3'})
-        assert gate.entered.wait(timeout=5.0)
-        open_on_stop._write({'t': 's4'})
-        open_on_stop._write({'t': 'dropped_before_shutdown'})  # flushed during writer.close() finally block
-        gate.disarm()
-
-        assert writer.close()
-        stop_records = open_on_stop.records()
-        assert all(r['schema_version'] == TRACE_SCHEMA_VERSION for r in stop_records)
-        assert [(r['t'], r.get('dropped_count')) for r in stop_records] == [
-            ('s1', None),
-            ('s2', None),
-            ('records_dropped', 1),
-            ('s3', None),
-            ('s4', None),
-            ('records_dropped', 1),
-        ]
-    finally:
-        gate.disarm()
-        bad.close()
-        open_on_stop.close()
-        writer.close()
-
 
 def test_trace_writer_drain_on_shutdown_logs_warning_and_closes_fd_on_unexpected_error(
         tmp_path: Path,
@@ -123,7 +75,7 @@ def test_trace_writer_drain_on_shutdown_logs_warning_and_closes_fd_on_unexpected
         writer = TraceWriter(tmp_path)
         t = Trace(writer, agent_name='drain_err_agent')
         try:
-            t._write({'t': 'evt'})
+            _emit_tool(t, 'evt')
             assert writer.flush() is True
             assert len(faults.open_handles) == 1
             assert t.path is not None
@@ -205,10 +157,18 @@ def test_trace_writer_handle_open_defensive_reopen_and_failed_run_branches(
     assert faults.open_handles == set()
 
 
-def test_trace_writer_close_swallows_handle_close_oserror(tmp_path, monkeypatch, caplog):
-    """A handle close OSError in TraceWriter logs trace_write_failed and keeps the worker alive."""
+def test_trace_writer_close_handle_and_fail_run_handle_log_debug_on_close_error(
+        tmp_path: Path,
+        install_io_fault_injector,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unexpected non-OSError in TraceWriter._close_handle() and secondary close error in TraceWriter._fail_run_handle() emit DEBUG logs without crashing the worker."""
+    # (A) TraceWriter._close_handle(): non-OSError raised by fh.close() emits DEBUG without WARNING
+    close_dir = tmp_path / 'close_handle_debug'
+    close_dir.mkdir()
 
-    class _FailingCloseHandle:
+    class _UnexpectedCloseErrorHandle:
         def __init__(self, inner) -> None:
             self._inner = inner
 
@@ -220,123 +180,90 @@ def test_trace_writer_close_swallows_handle_close_oserror(tmp_path, monkeypatch,
 
         def close(self) -> None:
             self._inner.close()
-            raise OSError('simulated close failure')
+            raise RuntimeError('unexpected close boom')
 
-    _patch_jsonl_open(monkeypatch, tmp_path, lambda fh, _p: _FailingCloseHandle(fh))
+    _patch_jsonl_open(monkeypatch, close_dir, lambda fh, _p: _UnexpectedCloseErrorHandle(fh))
 
-    writer = TraceWriter(tmp_path)
-    try:
-        with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
-            t = Trace(writer)
-            t._write({'t': 'step'})
-            t.close()  # must not raise
-            assert t.closed is True
-            assert t._finalizer.alive is False
-            assert writer.flush()
+    with assert_no_resource_warnings():
+        with TraceWriter(close_dir) as writer_close:
+            t_close = Trace(writer_close, agent_name='close_handle_debug')
+            try:
+                assert writer_close.flush() is True
+                with caplog.at_level(logging.DEBUG, logger='det_spine.tracing'):
+                    t_close.close()
+                    assert writer_close.flush() is True
 
-        assert writer.is_alive() is True
-        warnings_logged = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings_logged) == 1
-        assert warnings_logged[0].error_code == 'trace_write_failed'
-    finally:
-        assert writer.close()
+                assert writer_close.is_alive() is True
+                assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+                close_handle_debug = [
+                    r for r in caplog.records
+                    if r.levelno == logging.DEBUG and r.name == 'det_spine.tracing.writer'
+                ]
+                assert len(close_handle_debug) == 1
+                assert close_handle_debug[0].run_id == t_close.run_id
+                assert close_handle_debug[0].exc_info is not None
+                assert close_handle_debug[0].exc_info[0] is RuntimeError
+            finally:
+                t_close.close()
 
+    # (B) TraceWriter._fail_run_handle(): write fails with ENOSPC, then secondary close raises EIO -> DEBUG log
+    caplog.clear()
+    fail_dir = tmp_path / 'fail_run_handle_debug'
+    fail_dir.mkdir()
+    faults = install_io_fault_injector(fail_dir)
 
-def test_write_swallows_oserror_across_record_methods_and_cap(tmp_path, monkeypatch, caplog):
-    """TraceWriter isolates write OSError (one warning per failed run), while reserved keys still raise in Trace._write."""
-    fail_writes = True
+    with assert_no_resource_warnings():
+        with TraceWriter(fail_dir) as writer_fail:
+            t = Trace(writer_fail, agent_name='fail_close_debug')
+            try:
+                assert writer_fail.flush() is True
+                assert t.path is not None
+                faults.fail_on_write(errno.ENOSPC, on_nth=1, paths={t.path})
+                faults.fail_on_close(errno.EIO, paths={t.path})
 
-    class _FailingWriteHandle:
-        def __init__(self, inner) -> None:
-            self._inner = inner
+                with caplog.at_level(logging.DEBUG, logger='det_spine.tracing'):
+                    _emit_tool(t, 'boom')
+                    assert writer_fail.flush() is True
 
-        def write(self, _data: str) -> int:
-            raise OSError('No space left on device')
+                assert writer_fail.is_alive() is True
+                assert t.path in faults.closed_paths
 
-        def flush(self) -> None:
-            raise OSError('No space left on device')
+                write_warnings = [
+                    r for r in caplog.records
+                    if r.levelno == logging.WARNING and getattr(r, 'error_code', None) == 'trace_write_failed'
+                ]
+                assert len(write_warnings) == 1
+                assert write_warnings[0].run_id == t.run_id
+                _assert_logged_errno(write_warnings[0], errno.ENOSPC)
 
-        def close(self) -> None:
-            self._inner.close()
+                fail_handle_debug = [
+                    r for r in caplog.records
+                    if r.levelno == logging.DEBUG and r.name == 'det_spine.tracing.writer'
+                ]
+                assert len(fail_handle_debug) == 1
+                assert fail_handle_debug[0].run_id == t.run_id
+                _assert_logged_errno(fail_handle_debug[0], errno.EIO)
+            finally:
+                faults.clear()
+                t.close()
 
-    _patch_jsonl_open(monkeypatch, tmp_path, lambda fh, _p: _FailingWriteHandle(fh) if fail_writes else fh)
-
-    writer = TraceWriter(tmp_path)
-    try:
-        t = Trace(writer, max_file_bytes=4096)
-        try:
-            with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
-                # None of the public writers or the size-cap marker branch may raise OSError
-                emit_all_trace_events(t)
-
-                t._write({'t': 'overflow_probe', 'pad': 'x' * 4096})
-
-                # Reserved-field validation runs in memory before enqueueing and still raises ValueError
-                t._capped = False
-                with pytest.raises(ValueError, match='run_id'):
-                    t._write({'t': 'step', 'run_id': 'override'})
-
-                assert writer.flush()
-
-            warnings_logged = [r for r in caplog.records if r.levelno == logging.WARNING]
-            assert len(warnings_logged) == 1
-            assert warnings_logged[0].error_code == 'trace_write_failed'
-        finally:
-            t.close()
-
-        # Worker remains healthy for subsequent traces once storage recovers
-        fail_writes = False
-        with Trace(writer) as recovered:
-            recovered._write({'t': 'ok'})
-        assert [r['t'] for r in recovered.records()] == ['start', 'ok']
-    finally:
-        assert writer.close()
+    assert faults.open_handles == set()
 
 
-def test_trace_writer_recovers_after_open_oserror_and_recreates_deleted_dir(tmp_path, monkeypatch, caplog):
-    """Open OSError isolates only the failing run; deleting runs_dir mid-flight self-heals on the next open."""
+def test_trace_writer_recreates_deleted_dir_on_next_open(tmp_path: Path) -> None:
+    """Deleting runs_dir externally mid-flight self-heals via FileNotFoundError recovery on the next open."""
     runs_dir = tmp_path / 'runs'
-    writer = TraceWriter(runs_dir)
-    try:
-        # 1. Establish initial directory and file
+    with TraceWriter(runs_dir) as writer:
         with Trace(writer) as first:
-            first._write({'t': 'first'})
-        assert [r['t'] for r in first.records()] == ['start', 'first']
+            _emit_tool(first, 'first')
+        assert [(r['t'], r.get('tool')) for r in first.records()] == [('start', None), ('tool', 'first')]
 
-        # 2. Delete runs_dir externally — next Trace must recover from FileNotFoundError and recreate it
         shutil.rmtree(runs_dir)
         assert not runs_dir.exists()
 
         with Trace(writer) as recreated:
-            recreated._write({'t': 'recreated'})
-        assert [r['t'] for r in recreated.records()] == ['start', 'recreated']
-
-        # 3. Transient OSError on open() logs trace_open_failed without killing the worker
-        real_open = Path.open
-        fail_once = True
-
-        def flaky_open(self, mode='r', *args, **kwargs):
-            nonlocal fail_once
-            if fail_once and mode == 'a' and self.parent == runs_dir and self.suffix == '.jsonl':
-                fail_once = False
-                raise PermissionError('simulated open failure')
-            return real_open(self, mode, *args, **kwargs)
-
-        monkeypatch.setattr(Path, 'open', flaky_open)
-
-        with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
-            with Trace(writer) as failed:
-                failed._write({'t': 'lost'})
-            assert writer.flush()
-
-        assert any(getattr(r, 'error_code', None) == 'trace_open_failed' for r in caplog.records)
-        assert failed.records() == []
-
-        with Trace(writer) as healthy:
-            healthy._write({'t': 'healthy'})
-        assert [r['t'] for r in healthy.records()] == ['start', 'healthy']
-    finally:
-        assert writer.close()
+            _emit_tool(recreated, 'recreated')
+        assert [(r['t'], r.get('tool')) for r in recreated.records()] == [('start', None), ('tool', 'recreated')]
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +290,7 @@ def test_fault_injection_open_and_mkdir_fail_open_and_recover(
     with TraceWriter(runs_dir) as writer:
         with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
             with Trace(writer, agent_name='open_fail_agent') as failed:
-                failed._write({'t': 'lost'})
+                _emit_tool(failed, 'lost')
             assert writer.flush()
 
         assert writer.is_alive() is True
@@ -378,9 +305,9 @@ def test_fault_injection_open_and_mkdir_fail_open_and_recover(
         # Storage recovers -> subsequent Trace succeeds cleanly
         faults.clear()
         with Trace(writer, agent_name='recovered_agent') as recovered:
-            recovered._write({'t': 'ok'})
+            _emit_tool(recovered, 'ok')
         assert writer.flush()
-        assert [r['t'] for r in recovered.records()] == ['start', 'ok']
+        assert [(r['t'], r.get('tool')) for r in recovered.records()] == [('start', None), ('tool', 'ok')]
 
     assert faults.open_handles == set()
 
@@ -399,8 +326,8 @@ def test_fault_injection_start_header_flush_isolates_run_without_leaking_fd(
     with TraceWriter(tmp_path) as writer:
         with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
             with Trace(writer, agent_name='start_flush_fail') as failed:
-                failed._write({'t': 'ignored_after_start_flush_fail'})
-                failed._write({'t': 'also_ignored'})
+                _emit_tool(failed, 'ignored_after_start_flush_fail')
+                _emit_tool(failed, 'also_ignored')
             assert writer.flush()
 
         assert writer.is_alive() is True
@@ -414,9 +341,9 @@ def test_fault_injection_start_header_flush_isolates_run_without_leaking_fd(
 
         faults.clear()
         with Trace(writer, agent_name='healthy_after_start_fail') as healthy:
-            healthy._write({'t': 'ok'})
+            _emit_tool(healthy, 'ok')
         assert writer.flush()
-        assert [r['t'] for r in healthy.records()] == ['start', 'ok']
+        assert [(r['t'], r.get('tool')) for r in healthy.records()] == [('start', None), ('tool', 'ok')]
 
     assert faults.open_handles == set()
 
@@ -428,7 +355,7 @@ def test_fault_injection_mid_run_kth_write_isolates_only_failed_run_and_closes_f
         caplog: pytest.LogCaptureFixture,
         err_code: int,
 ) -> None:
-    """ENOSPC/EIO on the k-th write isolates that run_id in failed_runs, closes its FD immediately, and spares sibling runs."""
+    """ENOSPC/EIO on the k-th write isolates only that run, closes its FD, keeps emit_all_trace_events fail-open, and preserves in-memory _RESERVED_FIELDS validation."""
     faults = install_io_fault_injector(tmp_path)
 
     with TraceWriter(tmp_path) as writer:
@@ -442,11 +369,20 @@ def test_fault_injection_mid_run_kth_write_isolates_only_failed_run_and_closes_f
             with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
                 bad.__enter__()
                 sibling.__enter__()
-                bad._write({'t': 'evt', 'n': 1})
-                sibling._write({'t': 'evt', 'n': 1})
-                bad._write({'t': 'evt', 'n': 2})  # triggers ENOSPC/EIO
-                bad._write({'t': 'evt', 'n': 3})  # ignored without extra warning
-                sibling._write({'t': 'evt', 'n': 2})
+                _emit_tool(bad, 'evt', step=1)
+                _emit_tool(sibling, 'evt', step=1)
+                _emit_tool(bad, 'evt', step=2)  # triggers ENOSPC/EIO
+                _emit_tool(bad, 'evt', step=3)  # ignored without extra warning
+                _emit_tool(sibling, 'evt', step=2)
+                assert writer.flush()
+
+                # After disk failure, every public Trace recording method stays fail-open without extra warnings
+                emit_all_trace_events(bad)
+
+                # Reserved-field validation runs in memory before enqueueing and still raises ValueError
+                with pytest.raises(ValueError, match='run_id'):
+                    bad._write({'t': 'step', 'run_id': 'override'})
+
                 assert writer.flush()
 
             # `bad`'s FD must already be closed before bad.close() is even called, while `sibling` stays open and intact
@@ -459,10 +395,10 @@ def test_fault_injection_mid_run_kth_write_isolates_only_failed_run_and_closes_f
             assert write_warnings[0].run_id == bad.run_id
             _assert_logged_errno(write_warnings[0], err_code)
 
-            assert [(r['t'], r.get('n')) for r in sibling.records()] == [
+            assert [(r['t'], r.get('step')) for r in sibling.records()] == [
                 ('start', None),
-                ('evt', 1),
-                ('evt', 2),
+                ('tool', 1),
+                ('tool', 2),
             ]
         finally:
             bad.close()
@@ -481,15 +417,20 @@ def test_fault_injection_marker_write_isolates_failed_run_and_keeps_worker_alive
         err_code: int,
         marker_kind: Literal['records_dropped', 'truncated_at_bytes'],
 ) -> None:
-    """ENOSPC/EIO while emitting records_dropped or truncated_at_bytes isolates only the affected run without leaking FDs."""
+    """ENOSPC/EIO on records_dropped/truncated_at_bytes isolates only the affected run, and writer.close() drains pending drops on still-open traces."""
     gate = install_write_gate(tmp_path, armed=False)
     faults = install_io_fault_injector(tmp_path)
 
-    with TraceWriter(tmp_path, max_queue_size=1) as writer:
-        bad = Trace(writer, max_file_bytes=300 if marker_kind == 'truncated_at_bytes' else 4096)
-        assert writer.flush()
-        healthy = Trace(writer)
-        try:
+    cap_bytes = measure_trace_record_bytes(lambda tr: _emit_tool(tr, 'before_cap'))
+    bad_cap = cap_bytes if marker_kind == 'truncated_at_bytes' else cap_bytes * 20
+
+    bad: Trace | None = None
+    healthy: Trace | None = None
+    try:
+        with TraceWriter(tmp_path, max_queue_size=1) as writer:
+            bad = Trace(writer, max_file_bytes=bad_cap)
+            assert writer.flush()
+            healthy = Trace(writer)
             assert writer.flush()
             assert bad.path is not None and healthy.path is not None
             faults.fail_on_write(err_code, matching=f'"{marker_kind}"', paths={bad.path})
@@ -497,37 +438,67 @@ def test_fault_injection_marker_write_isolates_failed_run_and_keeps_worker_alive
             with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
                 if marker_kind == 'records_dropped':
                     gate.arm()
-                    healthy._write({'t': 'h1'})
+                    _emit_tool(healthy, 'h1')
                     assert gate.entered.wait(timeout=5.0)
-                    healthy._write({'t': 'h2'})  # saturates queue
-                    bad._write({'t': 'dropped_item'})  # increments dropped_counts[bad]
+                    _emit_tool(healthy, 'h2')  # saturates queue
+                    _emit_tool(bad, 'dropped_bad')  # increments dropped_counts[bad]
+                    _emit_tool(healthy, 'dropped_h')  # increments dropped_counts[healthy]
                     gate.disarm()
                     assert writer.flush()
                 else:
-                    bad._write({'t': 'before_cap'})
+                    _emit_tool(bad, 'before_cap')
                     assert writer.flush()
-                    bad._write({'t': 'oversized', 'pad': 'x' * 350})  # triggers truncated_at_bytes
+                    _emit_tool(bad, 'oversized_' + ('x' * 50))  # triggers truncated_at_bytes
                     assert writer.flush()
-                    healthy._write({'t': 'h1'})
+                    _emit_tool(healthy, 'h1')
                     assert writer.flush()
-                    healthy._write({'t': 'h2'})
+                    _emit_tool(healthy, 'h2')
                     assert writer.flush()
 
-                bad._write({'t': 'ignored_after_marker_error'})
+                _emit_tool(bad, 'ignored_after_marker_error')
                 assert writer.flush()
-                healthy._write({'t': 'h3'})
+                _emit_tool(healthy, 'h3')
                 assert writer.flush()
 
-            assert writer.is_alive() is True
-            assert bad.path in faults.closed_paths
-            write_warnings = [r for r in caplog.records if getattr(r, 'error_code', None) == 'trace_write_failed']
-            assert len(write_warnings) == 1
-            assert write_warnings[0].run_id == bad.run_id
-            _assert_logged_errno(write_warnings[0], err_code)
-            assert [r['t'] for r in healthy.records()] == ['h1', 'h2', 'h3']
-        finally:
-            gate.disarm()
+                assert writer.is_alive() is True
+                assert bad.path in faults.closed_paths
+                write_warnings = [r for r in caplog.records if getattr(r, 'error_code', None) == 'trace_write_failed']
+                assert len(write_warnings) == 1
+                assert write_warnings[0].run_id == bad.run_id
+                _assert_logged_errno(write_warnings[0], err_code)
+
+                if marker_kind == 'records_dropped':
+                    # Leave `healthy` open with a pending drop so writer.close() drains it on shutdown
+                    gate.arm()
+                    _emit_tool(healthy, 'h4')
+                    assert gate.entered.wait(timeout=5.0)
+                    _emit_tool(healthy, 'h5')
+                    _emit_tool(healthy, 'dropped_before_shutdown')
+                    gate.disarm()
+
+        healthy_records = healthy.records()
+        assert all(r['schema_version'] == TRACE_SCHEMA_VERSION for r in healthy_records)
+        if marker_kind == 'records_dropped':
+            assert [(r['t'], r.get('tool'), r.get('dropped_count')) for r in healthy_records] == [
+                ('tool', 'h1', None),
+                ('tool', 'h2', None),
+                ('records_dropped', None, 1),
+                ('tool', 'h3', None),
+                ('tool', 'h4', None),
+                ('tool', 'h5', None),
+                ('records_dropped', None, 1),
+            ]
+        else:
+            assert [(r['t'], r.get('tool')) for r in healthy_records] == [
+                ('tool', 'h1'),
+                ('tool', 'h2'),
+                ('tool', 'h3'),
+            ]
+    finally:
+        gate.disarm()
+        if bad is not None:
             bad.close()
+        if healthy is not None:
             healthy.close()
 
     assert faults.open_handles == set()
@@ -542,7 +513,7 @@ def test_fault_injection_writer_flush_and_handle_close_fail_open_and_recover(
         err_code: int,
         phase: Literal['writer_flush', 'handle_close'],
 ) -> None:
-    """ENOSPC/EIO in writer.flush() or fh.close() logs trace_write_failed without blocking or crashing the worker."""
+    """ENOSPC/EIO in writer.flush() or fh.close() logs trace_write_failed, detaches finalizer, and keeps the worker alive."""
     faults = install_io_fault_injector(tmp_path)
 
     with TraceWriter(tmp_path) as writer:
@@ -554,14 +525,16 @@ def test_fault_injection_writer_flush_and_handle_close_fail_open_and_recover(
             faults.fail_on_close(err_code, paths={t.path})
 
         with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
-            t._write({'t': 'evt', 'n': 1})
+            _emit_tool(t, 'evt', step=1)
             if phase == 'writer_flush':
                 assert writer.flush() is True
-                t._write({'t': 'ignored_after_flush_error'})
+                _emit_tool(t, 'ignored_after_flush_error', step=2)
                 t.close()
                 assert writer.flush() is True
             else:
                 t.close()
+                assert t.closed is True
+                assert t._finalizer is not None and t._finalizer.alive is False
                 assert writer.flush() is True
 
         assert writer.is_alive() is True
@@ -573,9 +546,9 @@ def test_fault_injection_writer_flush_and_handle_close_fail_open_and_recover(
 
         faults.clear()
         with Trace(writer) as recovered:
-            recovered._write({'t': 'ok'})
+            _emit_tool(recovered, 'ok')
         assert writer.flush() is True
-        assert [r['t'] for r in recovered.records()] == ['start', 'ok']
+        assert [(r['t'], r.get('tool')) for r in recovered.records()] == [('start', None), ('tool', 'ok')]
 
     assert faults.open_handles == set()
 
@@ -585,19 +558,16 @@ def test_fault_injection_writer_flush_and_handle_close_fail_open_and_recover(
 def test_fault_injection_retention_index_and_prune_old_runs_are_fail_open(
         tmp_path: Path,
         install_io_fault_injector,
+        caplog: pytest.LogCaptureFixture,
         err_code: int,
         retention_fault: Literal['scandir', 'stat', 'unlink'],
 ) -> None:
-    """ENOSPC/EIO on scandir, stat, or unlink inside RetentionIndex and prune_old_runs never crashes writer or cleanup."""
+    """ENOSPC/EIO on scandir, stat, or unlink stays fail-open across RetentionIndex (logging one-shot warning) and prune_old_runs."""
     # (A) RetentionIndex inside TraceWriter (record_open -> _seed / evict_stale, record_close -> evict_stale)
     writer_dir = tmp_path / 'writer_ret'
     writer_dir.mkdir()
-    stale_a = writer_dir / '20240101_000000_aaaa0000.jsonl'
-    stale_b = writer_dir / '20240101_000001_bbbb0000.jsonl'
-    stale_a.write_text('{}\n', encoding='utf-8')
-    stale_b.write_text('{}\n', encoding='utf-8')
-    os.utime(stale_a, (0, 0))
-    os.utime(stale_b, (100, 100))
+    stale_a = create_stale_jsonl(writer_dir / '20240101_000000_aaaa0000.jsonl', mtime=0.0)
+    stale_b = create_stale_jsonl(writer_dir / '20240101_000001_bbbb0000.jsonl', mtime=100.0)
 
     faults_writer = install_io_fault_injector(writer_dir)
     if retention_fault == 'scandir':
@@ -607,37 +577,43 @@ def test_fault_injection_retention_index_and_prune_old_runs_are_fail_open(
     else:
         faults_writer.fail_on_unlink(err_code, paths={stale_a})
 
-    with TraceWriter(writer_dir, max_files=1, ttl_days=7) as writer:
-        with Trace(writer) as first:
-            first._write({'t': 'live_1'})
-        assert writer.flush() is True
-        assert writer.is_alive() is True
-        assert [r['t'] for r in first.records()] == ['start', 'live_1']
+    with caplog.at_level(logging.WARNING, logger='det_spine.tracing'):
+        with TraceWriter(writer_dir, max_files=1, ttl_days=7) as writer:
+            with Trace(writer) as first:
+                _emit_tool(first, 'live_1')
+            assert writer.flush() is True
+            assert writer.is_alive() is True
+            assert [(r['t'], r.get('tool')) for r in first.records()] == [('start', None), ('tool', 'live_1')]
 
-        if retention_fault in ('stat', 'unlink'):
             entries_after_first = set(os.listdir(writer_dir))
-            assert stale_a.name in entries_after_first
-            assert stale_b.name not in entries_after_first
+            if retention_fault == 'scandir':
+                assert stale_a.name in entries_after_first
+                assert stale_b.name in entries_after_first
+            else:
+                assert stale_a.name in entries_after_first
+                assert stale_b.name not in entries_after_first
 
-        # Second run triggers record_open + record_close eviction under the same fault
-        with Trace(writer) as second:
-            second._write({'t': 'live_2'})
-        assert writer.flush() is True
-        assert writer.is_alive() is True
-        assert [r['t'] for r in second.records()] == ['start', 'live_2']
+            # Second run triggers record_open + record_close eviction under the same fault
+            with Trace(writer) as second:
+                _emit_tool(second, 'live_2')
+            assert writer.flush() is True
+            assert writer.is_alive() is True
+            assert [(r['t'], r.get('tool')) for r in second.records()] == [('start', None), ('tool', 'live_2')]
 
+    retention_warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and getattr(r, 'error_code', None) == 'trace_retention_failed'
+    ]
+    assert len(retention_warnings) == 1
+    _assert_logged_errno(retention_warnings[0], err_code)
     assert faults_writer.open_handles == set()
     faults_writer.clear()
 
     # (B) Standalone prune_old_runs()
     prune_dir = tmp_path / 'prune_ret'
     prune_dir.mkdir()
-    p_a = prune_dir / '20240101_000000_cccc0000.jsonl'
-    p_b = prune_dir / '20240101_000001_dddd0000.jsonl'
-    p_a.write_text('{}\n', encoding='utf-8')
-    p_b.write_text('{}\n', encoding='utf-8')
-    os.utime(p_a, (0, 0))
-    os.utime(p_b, (100, 100))
+    p_a = create_stale_jsonl(prune_dir / '20240101_000000_cccc0000.jsonl', mtime=0.0)
+    p_b = create_stale_jsonl(prune_dir / '20240101_000001_dddd0000.jsonl', mtime=100.0)
 
     faults_prune = install_io_fault_injector(prune_dir)
     if retention_fault == 'scandir':
@@ -649,7 +625,10 @@ def test_fault_injection_retention_index_and_prune_old_runs_are_fail_open(
 
     prune_old_runs(prune_dir, max_files=1, ttl_days=7)
     faults_prune.clear()
-    if retention_fault in ('stat', 'unlink'):
+    if retention_fault == 'scandir':
+        assert p_a.exists()
+        assert p_b.exists()
+    else:
         assert p_a.exists()
         assert not p_b.exists()
 

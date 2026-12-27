@@ -1,17 +1,21 @@
 """Integration tests for SSE streaming, disconnect cleanup, and error handling in examples/07_fastapi_integration.py."""
 import asyncio
 import contextlib
-import gc
 import importlib.util
 import json
 import logging
-import warnings
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from _testing import assert_free_slots, make_agent_config
+from _testing import (
+    FakeStreamingRunner,
+    assert_free_slots,
+    assert_no_resource_warnings,
+    make_agent_config,
+    make_budget_limits,
+)
 from contract._driver import extract_user_prompts, parse_sse_frames
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -19,12 +23,14 @@ from pydantic_ai.usage import RequestUsage
 
 from det_spine import (
     EVENT_SCHEMA_VERSION,
+    AgentService,
     ModelSettings,
-    PydanticAgentRunner,
     TraceWriter,
     build_agent_services,
     get_current_run_id,
 )
+
+pytest.importorskip('fastapi')
 
 
 def _load_fastapi_example_module() -> Any:
@@ -63,13 +69,33 @@ def _build_fastapi_stream_scope(body_bytes: bytes) -> dict[str, Any]:
     }
 
 
+async def _run_post(app: Any, body_bytes: bytes) -> list[dict[str, Any]]:
+    """Send a single ASGI POST /chat/stream request to ``app`` and return all sent ASGI messages."""
+    reqs: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    await reqs.put({'type': 'http.request', 'body': body_bytes, 'more_body': False})
+    sent: list[dict[str, Any]] = []
+
+    async def _receive() -> dict[str, Any]:
+        if not reqs.empty():
+            return await reqs.get()
+        await asyncio.Event().wait()
+        return {'type': 'http.disconnect'}
+
+    async def _send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    await asyncio.wait_for(
+        app(_build_fastapi_stream_scope(body_bytes), _receive, _send),
+        timeout=3.0,
+    )
+    return sent
+
+
 async def test_fastapi_example_chat_stream_sse_and_disconnect(
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Integration test for examples/07_fastapi_integration.py POST /chat/stream normal SSE flow, client disconnect (mid-model and inside send() between yields), and zero warnings."""
-    pytest.importorskip('fastapi')
-
     root_logger = logging.getLogger()
     handlers_before = list(root_logger.handlers)
     level_before = root_logger.level
@@ -122,8 +148,7 @@ async def test_fastapi_example_chat_stream_sse_and_disconnect(
         postcondition='non_empty',
     )
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+    with assert_no_resource_warnings(categories=(ResourceWarning, RuntimeWarning)):
         with TraceWriter(tmp_path / 'runs_fastapi_sse') as writer:
             services = build_agent_services(
                 {'assistant': cfg},
@@ -138,23 +163,7 @@ async def test_fastapi_example_chat_stream_sse_and_disconnect(
 
             # (A) Normal POST /chat/stream completion
             ok_body = json.dumps({'messages': [{'role': 'user', 'content': 'hello'}]}).encode('utf-8')
-            ok_reqs: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-            await ok_reqs.put({'type': 'http.request', 'body': ok_body, 'more_body': False})
-            ok_sent: list[dict[str, Any]] = []
-
-            async def _ok_receive() -> dict[str, Any]:
-                if not ok_reqs.empty():
-                    return await ok_reqs.get()
-                await asyncio.Event().wait()
-                return {'type': 'http.disconnect'}
-
-            async def _ok_send(message: dict[str, Any]) -> None:
-                ok_sent.append(message)
-
-            await asyncio.wait_for(
-                mod.app(_build_fastapi_stream_scope(ok_body), _ok_receive, _ok_send),
-                timeout=3.0,
-            )
+            ok_sent = await _run_post(mod.app, ok_body)
             assert ok_sent[0]['type'] == 'http.response.start'
             assert ok_sent[0]['status'] == 200
             ok_frames = parse_sse_frames([
@@ -263,80 +272,34 @@ async def test_fastapi_example_chat_stream_sse_and_disconnect(
             assert writer.flush()
             assert not writer._active_runs
 
-        gc.collect()
-        gc.collect()
-
-    leaked = [w for w in caught if issubclass(w.category, (ResourceWarning, RuntimeWarning))]
-    assert not leaked, f'Unexpected warnings: {[(w.category.__name__, str(w.message)) for w in leaked]}'
-
 
 async def test_fastapi_example_chat_stream_handles_unhandled_exceptions_after_start(
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """POST /chat/stream catches unhandled errors after response start without ASGI RuntimeError or duplicate error frames."""
-    pytest.importorskip('fastapi')
     mod = _load_fastapi_example_module()
-
-    def _model_factory(settings: ModelSettings) -> FunctionModel:
-        return FunctionModel(
-            lambda _msgs, _info: ModelResponse(
-                parts=[TextPart(content='unused')],
-                usage=RequestUsage(input_tokens=5, output_tokens=2),
-            ),
-            model_name=settings.model_name,
-        )
 
     global_sem = asyncio.Semaphore(1)
     agent_sem = asyncio.Semaphore(1)
-    cfg = make_agent_config(
-        budget={'max_steps': 2, 'max_seconds': 30.0, 'max_tokens': 10_000, 'max_cost': 0.5},
-        tools=[],
-    )
+    budget_limits = make_budget_limits(max_steps=2, max_seconds=30.0, max_tokens=10_000, max_cost=0.5)
 
-    async def _run_post(body_bytes: bytes) -> list[dict[str, Any]]:
-        reqs: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-        await reqs.put({'type': 'http.request', 'body': body_bytes, 'more_body': False})
-        sent: list[dict[str, Any]] = []
-
-        async def _receive() -> dict[str, Any]:
-            if not reqs.empty():
-                return await reqs.get()
-            await asyncio.Event().wait()
-            return {'type': 'http.disconnect'}
-
-        async def _send(message: dict[str, Any]) -> None:
-            sent.append(message)
-
-        await asyncio.wait_for(
-            mod.app(_build_fastapi_stream_scope(body_bytes), _receive, _send),
-            timeout=3.0,
-        )
-        return sent
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+    with assert_no_resource_warnings(categories=(ResourceWarning, RuntimeWarning)):
         with TraceWriter(tmp_path / 'runs_fastapi_sse_errors') as writer:
-            services = build_agent_services(
-                {'assistant': cfg},
-                model_factory=_model_factory,
+            agent_service = AgentService(
+                runner=FakeStreamingRunner(fail_with=RuntimeError('SECRET-SSE-CRASH')),
+                system_prompt='You are a test agent.',
                 trace_writer=writer,
-                tools=[],
+                budget_limits=budget_limits,
                 semaphore=global_sem,
-                agent_semaphores={'assistant': agent_sem},
+                agent_semaphore=agent_sem,
+                agent_name='assistant',
             )
-            agent_service = services['assistant']
             mod.app.state.agent_service = agent_service
             req_body = json.dumps({'messages': [{'role': 'user', 'content': 'trigger-error'}]}).encode('utf-8')
 
             # (A) Unhandled exception re-raised after FinishedEvent(status='failed') closes cleanly without extra error frame
-            with monkeypatch.context() as mp:
-                mp.setattr(
-                    PydanticAgentRunner,
-                    '_resolve_base_model',
-                    lambda _self: (_ for _ in ()).throw(RuntimeError('SECRET-SSE-CRASH')),
-                )
-                sent_after_finished = await _run_post(req_body)
+            sent_after_finished = await _run_post(mod.app, req_body)
 
             assert sent_after_finished[0]['type'] == 'http.response.start'
             assert sent_after_finished[0]['status'] == 200
@@ -364,7 +327,7 @@ async def test_fastapi_example_chat_stream_handles_unhandled_exceptions_after_st
                     'stream',
                     lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError('SECRET-PRE-FINISHED-CRASH')),
                 )
-                sent_before_finished = await _run_post(req_body)
+                sent_before_finished = await _run_post(mod.app, req_body)
 
             assert sent_before_finished[0]['type'] == 'http.response.start'
             assert sent_before_finished[0]['status'] == 200
@@ -384,9 +347,3 @@ async def test_fastapi_example_chat_stream_handles_unhandled_exceptions_after_st
                 ),
             ]
             assert 'SECRET-PRE-FINISHED-CRASH' not in repr(frames_before)
-
-        gc.collect()
-        gc.collect()
-
-    leaked = [w for w in caught if issubclass(w.category, (ResourceWarning, RuntimeWarning))]
-    assert not leaked, f'Unexpected warnings: {[(w.category.__name__, str(w.message)) for w in leaked]}'

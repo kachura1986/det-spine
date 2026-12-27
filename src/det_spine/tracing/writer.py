@@ -203,7 +203,7 @@ class TraceWriter:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        """Drain queued commands and block waiting for worker shutdown within the default timeout (5.0s)."""
+        """Drain queued commands and block waiting for worker shutdown within the default :meth:`close` timeout."""
         self.close()
 
     def _enqueue_data(self, cmd: _OpenCmd | _WriteCmd) -> bool:

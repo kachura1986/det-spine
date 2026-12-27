@@ -1,3 +1,11 @@
+"""Managed PydanticAI toolset adapters and concurrency gating for ``det_spine.runtime``.
+
+Public symbols in this module are limited to the explicitly documented :class:`ToolConcurrencyGate`
+primitive (none of this module's other symbols are re-exported in ``det_spine.runtime.__all__``).
+All other classes and helpers in this module are INTERNAL and excluded from backward-compatibility
+guarantees (see ``docs/deprecation-policy.md``).
+"""
+
 import asyncio
 import logging
 import time
@@ -207,7 +215,11 @@ async def _preflight_tool_call(
         tool_name: str,
         fp: str,
 ) -> None:
-    """Phase 1: enforce pre-flight budget, anti-loop ``repeat_limit``, and ``failed_actions`` cache under ``tools.lock``."""
+    """
+    Phase 1: check remaining wall-clock time (``remaining_seconds``) and any already-latched batch
+    ``termination_reason``, enforce anti-loop ``repeat_limit``, and consult the ``failed_actions`` cache under
+    ``tools.lock``.
+    """
     tools = deps.tools
     progress = deps.progress
     cached_failure: tuple[int, ToolResult] | None = None
@@ -539,7 +551,14 @@ class _SpineDynamicToolset(WrapperToolset[PydanticRunDeps]):
                     async with asyncio.timeout(remaining) as budget_cm:
                         async with asyncio.timeout(ts.resolve_timeout_seconds):
                             selected = await ts.resolver(select_ctx)
-                    selected = _validate_resolved_tool_names(selected, toolset_name=ts.name)
+                            selected = _validate_resolved_tool_names(selected, toolset_name=ts.name)
+                            if (
+                                    deps.budget.remaining_seconds() <= 0
+                                    or (time.monotonic() - t0) >= ts.resolve_timeout_seconds
+                            ):
+                                raise TimeoutError(
+                                    f"Toolset '{ts.name}' resolver timed out."
+                                )
                 except Exception as exc:
                     latency_ms = elapsed_ms(t0)
                     log_internal_exception(

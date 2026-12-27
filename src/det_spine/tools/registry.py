@@ -158,9 +158,12 @@ class ToolRegistry:
         Execute a tool call and convert failures into ToolResult errors.
 
         CONTRACT:
-        - Tool execution exceptions never propagate: expected input errors, controlled
-          :class:`ToolDomainError` refusals (raised or returned, as well as returned :class:`ToolError`
-          instances), and unexpected internal failures become structured ``ToolError`` results.
+        - Standard ``Exception`` failures during input validation and ``tool.fn`` execution are caught and
+          converted into structured :class:`ToolResult` errors (expected input errors, controlled
+          :class:`ToolDomainError` refusals raised or returned, returned :class:`ToolError` instances, and
+          unexpected internal failures). ``asyncio.CancelledError`` (and other ``BaseException`` subclasses)
+          as well as caller contract violations (``TypeError``, ``ValueError``, ``RuntimeError`` in ``Raises:``)
+          propagate intentionally.
         - ``takes_context=True`` without ``context`` raises ``ValueError`` (caller invariant violation); a non-awaitable
           return raises ``TypeError`` — otherwise the per-tool timeout and run budget would be silently bypassed.
         - ``_HARD_MAX_OUTPUT_CHARS`` is always enforced on output, even when

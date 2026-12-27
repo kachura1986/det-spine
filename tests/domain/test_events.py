@@ -10,16 +10,15 @@ import pytest
 from _testing import (
     FailingEventSink,
     FakeRunner,
+    FakeStreamingRunner,
+    HangingEventSink,
     RecordingEventSink,
     SyncEventSink,
     SyncReturningCoroEventSink,
     fake_result,
-    make_text_model,
 )
-from pydantic_ai import Agent
 
 import det_spine
-from det_spine import AgentResult, PydanticAgentRunner, Task, Trace
 from det_spine._context import bind_run_id
 from det_spine.domain import (
     DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
@@ -317,16 +316,10 @@ async def test_emit_agent_event_timeout_cuts_off_hanging_sink_fail_open_and_prop
     event = RunStartedEvent(run_id='run-hang-1', agent_name='ag')
     entered = asyncio.Event()
 
-    class _HangingSink:
-        async def on_event(self, ev: AgentEvent) -> None:
-            del ev
-            entered.set()
-            await asyncio.Event().wait()
-
     # (A) Hanging sink is cut off fail-open by timeout_seconds and logs WARNING with TimeoutError exc_info
     with caplog.at_level(logging.WARNING, logger='det_spine.domain.events'):
         await asyncio.wait_for(
-            emit_agent_event(_HangingSink(), event, timeout_seconds=0.03),
+            emit_agent_event(HangingEventSink(entered=entered), event, timeout_seconds=0.03),
             timeout=1.0,
         )
 
@@ -342,7 +335,7 @@ async def test_emit_agent_event_timeout_cuts_off_hanging_sink_fail_open_and_prop
     entered.clear()
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger='det_spine.domain.events'):
-        task = asyncio.create_task(emit_agent_event(_HangingSink(), event, timeout_seconds=5.0))
+        task = asyncio.create_task(emit_agent_event(HangingEventSink(entered=entered), event, timeout_seconds=5.0))
         await asyncio.wait_for(entered.wait(), timeout=1.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -529,13 +522,8 @@ async def test_guard_event_sink_enforces_timeout_and_propagates_cancelled_error(
     """guard_event_sink cuts off hanging sinks fail-open with deduplication and never catches CancelledError."""
 
     # (A) Timeout on two consecutive events -> 1 event_sink_error + 1 summary(suppressed_count=1)
-    class _HangingSink:
-        async def on_event(self, ev: AgentEvent) -> None:
-            del ev
-            await asyncio.Event().wait()
-
     with caplog.at_level(logging.WARNING, logger='det_spine.domain.events'):
-        with guard_event_sink(_HangingSink(), run_id='run-to', agent_name='ag', timeout_seconds=0.03) as guarded:
+        with guard_event_sink(HangingEventSink(), run_id='run-to', agent_name='ag', timeout_seconds=0.03) as guarded:
             await asyncio.wait_for(
                 emit_agent_event(guarded, RunStartedEvent(run_id='run-to', agent_name='ag')),
                 timeout=1.0,
@@ -580,20 +568,6 @@ async def test_guard_event_sink_enforces_timeout_and_propagates_cancelled_error(
 # ---------------------------------------------------------------------------
 
 def test_streaming_agent_runner_runtime_checkable_distinguishes_plain_and_streaming_runners() -> None:
-    """isinstance(..., StreamingAgentRunner) is False for FakeRunner and True for PydanticAgentRunner and streaming runners."""
+    """isinstance(..., StreamingAgentRunner) is False for FakeRunner and True for FakeStreamingRunner."""
     assert isinstance(FakeRunner(), StreamingAgentRunner) is False
-
-    agent: Agent[Any, str] = Agent(make_text_model('ok', repeat_last=True), output_type=str)
-    pydantic_runner = PydanticAgentRunner(agent)
-    assert isinstance(pydantic_runner, StreamingAgentRunner) is True
-
-    class _CustomStreamingRunner:
-        async def run(self, task: Task, *, trace: Trace) -> AgentResult:
-            del task, trace
-            return fake_result()
-
-        async def run_streaming(self, task: Task, *, trace: Trace, event_sink: Any) -> AgentResult:
-            del task, trace, event_sink
-            return fake_result()
-
-    assert isinstance(_CustomStreamingRunner(), StreamingAgentRunner) is True
+    assert isinstance(FakeStreamingRunner(), StreamingAgentRunner) is True

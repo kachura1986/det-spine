@@ -1,8 +1,21 @@
+"""PydanticAI exception classification adapter for ``det_spine.runtime``.
+
+INTERNAL: this module is not part of the public ``det_spine`` API and is excluded from
+backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+"""
+
 from collections.abc import Mapping
 
-from pydantic_ai.exceptions import ModelConnectionError, ModelQuotaExceededError, ModelRateLimitError
-
 from det_spine.providers import ErrorCategory, ProviderRetryRule, RetryDecision, classify_retry
+
+try:
+    from pydantic_ai.exceptions import ModelConnectionError, ModelQuotaExceededError, ModelRateLimitError
+except ImportError as exc:
+    raise ImportError(
+        'det_spine requires pydantic-ai-slim[openai]>=2.73.0,<3.0.0 exposing '
+        'ModelConnectionError, ModelQuotaExceededError, and ModelRateLimitError '
+        '(see docs/adr/0005-pydantic-ai-integration-contract.md).'
+    ) from exc
 
 __all__ = ['classify_pydantic_llm_error']
 

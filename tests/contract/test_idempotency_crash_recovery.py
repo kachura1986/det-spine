@@ -1,7 +1,6 @@
 """Subprocess crash-recovery integration test for SQLite-backed idempotent side effects and tenant isolation."""
 import contextlib
 import json
-import os
 import sqlite3
 import subprocess
 import sys
@@ -9,8 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from _testing import read_jsonl
-from test_architecture import SUBPROCESS_ENV_ALLOWLIST
+from _testing import build_clean_subprocess_env, read_jsonl
 
 import det_spine
 from det_spine import TRACE_SCHEMA_VERSION
@@ -321,23 +319,6 @@ if __name__ == '__main__':
 """
 
 
-def _build_clean_subprocess_env() -> dict[str, str]:
-    """Build a minimal cross-platform environment allowlist mirroring architecture tests."""
-    clean_env = {
-        k: v
-        for k, v in os.environ.items()
-        if k.upper() in SUBPROCESS_ENV_ALLOWLIST
-    }
-    clean_env['PYTHONIOENCODING'] = 'utf-8'
-    existing_pythonpath = os.environ.get('PYTHONPATH')
-    clean_env['PYTHONPATH'] = (
-        f'{_SOURCE_ROOT}{os.pathsep}{existing_pythonpath}'
-        if existing_pythonpath
-        else str(_SOURCE_ROOT)
-    )
-    return clean_env
-
-
 def _init_gateway_db(db_path: Path) -> None:
     """Initialize durable SQLite receipts and mutations_log tables in ``db_path``."""
     with contextlib.closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
@@ -408,7 +389,7 @@ def _run_worker_subprocess(
     proc = subprocess.Popen(
         [sys.executable, '-c', _WORKER_SCRIPT, *args],
         cwd=cwd,
-        env=_build_clean_subprocess_env(),
+        env=build_clean_subprocess_env(_SOURCE_ROOT),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

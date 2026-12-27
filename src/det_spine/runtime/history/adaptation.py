@@ -48,7 +48,12 @@ def _retry_part_content(part: Any) -> str:
 
 
 def _has_output_validation_retry(message: ModelMessage) -> bool:
-    """Return True if ``message`` is a ``ModelRequest`` carrying an output-validation retry part."""
+    """
+    Return True if ``message`` is a ``ModelRequest`` carrying an output-validation retry part.
+
+    Filtering by ``not getattr(part, 'tool_name', None)`` excludes tool-argument retries (which set
+    ``tool_name``), leaving only final-answer retries emitted by ``output_validator``.
+    """
     if not isinstance(message, ModelRequest):
         return False
 
@@ -180,7 +185,13 @@ def _extract_tool_call_args(part: ToolCallPart) -> Any:
 
 
 def tool_call_from_part(part: ToolCallPart) -> ToolCall:
-    """Convert a PydanticAI ``ToolCallPart`` into a canonical ``ToolCall`` dict."""
+    """
+    Convert a PydanticAI ``ToolCallPart`` into a canonical ``ToolCall`` dict.
+
+    Coerces non-string ``tool_call_id`` / ``tool_name`` values to ``''`` so ``Reply`` construction does not
+    fail with ``ValidationError`` and ``_audit_unmanaged_tool_calls()`` can cleanly terminate the run with
+    ``TerminationReason.LLM_ERROR`` (``malformed_tool_call``).
+    """
     return {
         'id': part.tool_call_id if isinstance(part.tool_call_id, str) else '',
         'name': part.tool_name if isinstance(part.tool_name, str) else '',

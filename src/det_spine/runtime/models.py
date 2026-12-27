@@ -1,3 +1,11 @@
+"""OpenAI model factories and model-inspection helpers for ``det_spine.runtime``.
+
+Public symbols in this module are limited to those re-exported in ``det_spine.runtime.__all__``
+(:func:`create_openai_chat_model` and :func:`create_openai_responses_model`). All other helpers in
+this module are INTERNAL and excluded from backward-compatibility guarantees
+(see ``docs/deprecation-policy.md``).
+"""
+
 from collections.abc import Iterator, Mapping
 from typing import Any, cast
 
@@ -68,7 +76,8 @@ def resolve_model_settings(model: Model) -> PydanticModelSettings | None:
 
     CONTRACT: reads ``getattr(current, '_settings', None)`` on ``WrapperModel`` layers rather than
     ``current.settings`` because ``WrapperModel.settings`` delegates recursively to ``self.wrapped.settings``
-    without cycle detection (slot-safe; guarded by the private-wrapper settings contract test).
+    without cycle detection (slot-safe; guarded by
+    ``tests/runtime/test_models.py::test_private_wrapper_model_settings_contract``).
     """
     for current in iter_model_chain(model):
         if isinstance(current, WrapperModel):
@@ -106,7 +115,13 @@ def build_effective_model_settings(
         timeout: float,
         base_settings: PydanticModelSettings | None = None,
 ) -> PydanticModelSettings:
-    """Build per-call ``ModelSettings`` clamping ``max_tokens`` to ``budget.remaining_tokens()``."""
+    """
+    Copy ``base_settings``, set per-call ``'timeout'``, and bound ``'max_tokens'`` by remaining token budget.
+
+    When ``budget.remaining_tokens() > 0``, sets ``'max_tokens'`` to ``min(configured_max, remaining_tokens)``
+    if a positive integer ``max_tokens`` is configured on ``base_settings`` / ``model``, or to
+    ``remaining_tokens`` when none is configured.
+    """
     raw_settings: dict[str, Any] = dict(base_settings) if base_settings else {}
     raw_settings['timeout'] = timeout
 

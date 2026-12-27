@@ -1,3 +1,9 @@
+"""Per-run ``WrapperModel`` instrumentation and external-agent validation for ``det_spine.runtime``.
+
+INTERNAL: this module is not part of the public ``det_spine`` API and is excluded from
+backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+"""
+
 import json
 import logging
 import math
@@ -202,6 +208,7 @@ class InstrumentedModel(WrapperModel):
                 limits=deps.llm.context_limits,
                 tool_schema_chars=tool_schema_chars,
                 binary_hash_cache=deps.binary_hash_cache,
+                tool_trim_cache=deps.tool_trim_cache,
             )
         except ContextOverflow as exc:
             logger.info(
@@ -335,6 +342,8 @@ class InstrumentedModel(WrapperModel):
         )
 
         if isinstance(outcome, RetryFailure):
+            # budget_exhausted: wall-clock expired before attempt start / during backoff (step unstarted, budget.steps
+            # not incremented, so skip trace.error); budget_time: expired after step start (records trace.error below)
             if outcome.kind == 'budget_exhausted':
                 raise _TerminationAbort(TerminationReason.BUDGET_TIME)
 

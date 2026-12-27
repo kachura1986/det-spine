@@ -33,6 +33,11 @@ _SKIP_NO_HTTPX = pytest.mark.skipif(httpx is None, reason='httpx is not installe
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _with_attr(exc: Exception, attr: str, value: Any) -> Exception:
+    setattr(exc, attr, value)
+    return exc
+
+
 def _raised_httpx2_connect_timeout() -> httpx2.ConnectTimeout:
     """Build a realistic ``httpx2.ConnectTimeout`` chained via ``raise ... from TimeoutError``."""
     try:
@@ -252,37 +257,62 @@ def test_broad_base_connection_and_transport_classes_do_not_retry_without_confir
 # APITimeoutError deferred verdict
 # ---------------------------------------------------------------------------
 
-def test_api_timeout_error_requires_confirmed_connect_timeout_cause() -> None:
+@pytest.mark.parametrize(
+    ('exc_factory', 'expected'),
+    [
+        (_api_timeout_error, False),
+        (lambda: with_cause(_api_timeout_error(), _raised_httpx2_connect_timeout()), True),
+        (lambda: with_context(_api_timeout_error(), httpx2.ConnectTimeout('slow')), True),
+        (lambda: with_cause(_api_timeout_error(), httpx2.ReadTimeout('slow')), False),
+        (lambda: with_cause(_api_timeout_error(), httpx2.WriteTimeout('slow')), False),
+        (lambda: with_cause(_api_timeout_error(), httpx2.PoolTimeout('slow')), False),
+        pytest.param(
+            lambda: with_cause(_api_timeout_error(), _raised_httpx_connect_timeout()),
+            True,
+            marks=_SKIP_NO_HTTPX,
+        ),
+        pytest.param(
+            lambda: with_cause(_api_timeout_error(), httpx.ReadTimeout('slow')),
+            False,
+            marks=_SKIP_NO_HTTPX,
+        ),
+    ],
+    ids=[
+        'bare_api_timeout',
+        'httpx2_connect_timeout_cause',
+        'httpx2_connect_timeout_context',
+        'httpx2_read_timeout_cause',
+        'httpx2_write_timeout_cause',
+        'httpx2_pool_timeout_cause',
+        'httpx_connect_timeout_cause',
+        'httpx_read_timeout_cause',
+    ],
+)
+def test_api_timeout_error_requires_confirmed_connect_timeout_cause(exc_factory, expected: bool) -> None:
     """APITimeoutError allows retry only when ConnectTimeout is confirmed; bare or read/write/pool causes return False."""
-    bare = _api_timeout_error()
-    assert bare.__cause__ is None
-    assert classify_retry(bare, provider='openai') is False
-
-    assert classify_retry(with_cause(_api_timeout_error(), _raised_httpx2_connect_timeout()),
-                          provider='openai') is True
-    assert classify_retry(with_context(_api_timeout_error(), httpx2.ConnectTimeout('slow')), provider='openai') is True
-
-    assert classify_retry(with_cause(_api_timeout_error(), httpx2.ReadTimeout('slow')), provider='openai') is False
-    assert classify_retry(with_cause(_api_timeout_error(), httpx2.WriteTimeout('slow')), provider='openai') is False
-    assert classify_retry(with_cause(_api_timeout_error(), httpx2.PoolTimeout('slow')), provider='openai') is False
-    if httpx is not None:
-        assert classify_retry(with_cause(_api_timeout_error(), _raised_httpx_connect_timeout()),
-                              provider='openai') is True
-        assert classify_retry(with_cause(_api_timeout_error(), httpx.ReadTimeout('slow')), provider='openai') is False
+    exc = exc_factory()
+    if exc_factory is _api_timeout_error:
+        assert exc.__cause__ is None
+    assert classify_retry(exc, provider='openai') is expected
 
 
 # ---------------------------------------------------------------------------
 # HTTP statuses, quota/billing 429s, retry hints, 500, and 502/503/504
 # ---------------------------------------------------------------------------
 
-def test_openai_429_rate_limit_is_retryable_across_sdk_and_http_wrappers() -> None:
+@pytest.mark.parametrize(
+    'exc_factory',
+    [
+        lambda: _FakeAPIStatusError(429),
+        lambda: _api_status_error(429, body={'error': {'code': 'rate_limit_exceeded'}}),
+        lambda: _httpx2_status_error(429),
+        pytest.param(lambda: _httpx_status_error(429), marks=_SKIP_NO_HTTPX),
+    ],
+    ids=['fake_api_status', 'openai_api_status', 'httpx2_status', 'httpx_status'],
+)
+def test_openai_429_rate_limit_is_retryable_across_sdk_and_http_wrappers(exc_factory) -> None:
     """Ordinary 429 rate-limit errors allow retry for provider='openai' across SDK, httpx, and httpx2."""
-    assert classify_retry(_FakeAPIStatusError(429), provider='openai') is True
-    assert classify_retry(_api_status_error(429, body={'error': {'code': 'rate_limit_exceeded'}}),
-                          provider='openai') is True
-    assert classify_retry(_httpx2_status_error(429), provider='openai') is True
-    if httpx is not None:
-        assert classify_retry(_httpx_status_error(429), provider='openai') is True
+    assert classify_retry(exc_factory(), provider='openai') is True
 
 
 @pytest.mark.parametrize('quota_code', sorted(NON_RETRYABLE_QUOTA_CODES))
@@ -313,7 +343,7 @@ def test_429_quota_check_reads_content_only_when_stream_consumed_true() -> None:
             return quota_bytes
 
     exc_consumed = _FakeAPIStatusError(429)
-    exc_consumed.response = _ConsumedResponse()  # type: ignore[attr-defined]
+    exc_consumed.response = _ConsumedResponse()
     assert classify_retry(exc_consumed, provider='openai') is False
     assert consumed_reads == 1
 
@@ -331,7 +361,7 @@ def test_429_quota_check_reads_content_only_when_stream_consumed_true() -> None:
                 raise AssertionError('must not access response.content when is_stream_consumed is not True')
 
         exc_unread = _FakeAPIStatusError(429)
-        exc_unread.response = _UnreadResponse()  # type: ignore[attr-defined]
+        exc_unread.response = _UnreadResponse()
         assert classify_retry(exc_unread, provider='openai') is True
         assert unread_reads == 0
 
@@ -345,7 +375,7 @@ def test_429_quota_check_reads_content_only_when_stream_consumed_true() -> None:
             raise AssertionError('must not access response.content when is_stream_consumed is False')
 
     exc_fb_unread = _FakeAPIStatusError(429)
-    exc_fb_unread.response = _FallbackUnreadResponse()  # type: ignore[attr-defined]
+    exc_fb_unread.response = _FallbackUnreadResponse()
     assert classify_retry(exc_fb_unread, provider='openai') is False
 
     class _RaisingContentResponse:
@@ -357,46 +387,52 @@ def test_429_quota_check_reads_content_only_when_stream_consumed_true() -> None:
             raise RuntimeError('content getter failed')
 
     exc_fb_raising = _FakeAPIStatusError(429)
-    exc_fb_raising.response = _RaisingContentResponse()  # type: ignore[attr-defined]
+    exc_fb_raising.response = _RaisingContentResponse()
     assert classify_retry(exc_fb_raising, provider='openai') is False
 
 
-def test_provider_retry_hint_false_and_should_retry_header_false_veto_every_error() -> None:
+@pytest.mark.parametrize(
+    'exc_factory',
+    [
+        lambda: _with_attr(_FakeAPIStatusError(429), 'provider_retry_hint', False),
+        lambda: _with_attr(_raised_httpx2_connect_timeout(), 'provider_retry_hint', False),
+        lambda: _api_status_error(429, response_headers={'x-should-retry': 'false'}),
+        pytest.param(
+            lambda: _httpx_status_error(429, response_headers={'X-Should-Retry': 'False'}),
+            marks=_SKIP_NO_HTTPX,
+        ),
+        lambda: _with_attr(_raised_httpx2_connect_timeout(), 'headers', {'x-should-retry': 'false'}),
+    ],
+    ids=[
+        'provider_retry_hint_429',
+        'provider_retry_hint_connect_timeout',
+        'api_status_x_should_retry_false',
+        'httpx_x_should_retry_false_mixed_case',
+        'connect_timeout_x_should_retry_false',
+    ],
+)
+def test_provider_retry_hint_false_and_should_retry_header_false_veto_every_error(exc_factory) -> None:
     """provider_retry_hint=False and x-should-retry: false veto 429, ConnectError, and ConnectTimeout."""
-    hint_429 = _FakeAPIStatusError(429)
-    hint_429.provider_retry_hint = False  # type: ignore[attr-defined]
-    assert classify_retry(hint_429, provider='openai') is False
-
-    hint_ct = _raised_httpx2_connect_timeout()
-    hint_ct.provider_retry_hint = False  # type: ignore[attr-defined]
-    assert classify_retry(hint_ct, provider='openai') is False
-
-    header_429 = _api_status_error(429, response_headers={'x-should-retry': 'false'})
-    assert classify_retry(header_429, provider='openai') is False
-
-    if httpx is not None:
-        header_429_upper = _httpx_status_error(429, response_headers={'X-Should-Retry': 'False'})
-        assert classify_retry(header_429_upper, provider='openai') is False
-
-    header_ct = _raised_httpx2_connect_timeout()
-    header_ct.headers = {'x-should-retry': 'false'}  # type: ignore[attr-defined]
-    assert classify_retry(header_ct, provider='openai') is False
+    assert classify_retry(exc_factory(), provider='openai') is False
 
 
+@pytest.mark.parametrize(
+    'wrapper_factory',
+    [
+        lambda code: _FakeAPIStatusError(code),
+        lambda code: _httpx2_status_error(code),
+        pytest.param(lambda code: _httpx_status_error(code), marks=_SKIP_NO_HTTPX),
+        lambda code: _api_status_error(code, request_headers={'Idempotency-Key': 'idem-key-123'}),
+    ],
+    ids=['fake_api_status', 'httpx2_status', 'httpx_status', 'api_status_with_idempotency_key'],
+)
 @pytest.mark.parametrize(
     'status_code',
     [400, 401, 403, 404, 408, 422, 500, 502, 503, 504, 599, 600],
 )
-def test_non_429_http_statuses_do_not_retry_even_with_idempotency_key(status_code: int) -> None:
+def test_non_429_http_statuses_do_not_retry_even_with_idempotency_key(wrapper_factory, status_code: int) -> None:
     """4xx, 500, and 502/503/504 return False for provider='openai', even when Idempotency-Key is sent."""
-    assert classify_retry(_FakeAPIStatusError(status_code), provider='openai') is False
-    assert classify_retry(_httpx2_status_error(status_code), provider='openai') is False
-    if httpx is not None:
-        assert classify_retry(_httpx_status_error(status_code), provider='openai') is False
-    assert classify_retry(
-        _api_status_error(status_code, request_headers={'Idempotency-Key': 'idem-key-123'}),
-        provider='openai',
-    ) is False
+    assert classify_retry(wrapper_factory(status_code), provider='openai') is False
 
 
 @pytest.mark.parametrize('bad_status', ['429', True, False, None])

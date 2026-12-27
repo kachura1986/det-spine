@@ -1,10 +1,12 @@
 import asyncio
 import gc
 import json
+import os
 import warnings
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -13,6 +15,7 @@ from det_spine import AgentEvent, ToolFinishedEvent, ToolStartedEvent
 if TYPE_CHECKING:
     import httpx2
     import openai
+    from pydantic_ai.messages import ModelMessage
 
 EXPECTED_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset({
     'datetime',
@@ -25,11 +28,144 @@ EXPECTED_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset({
     'unix_timestamp',
 })
 
+SUBPROCESS_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset({
+    'PATH',
+    'SYSTEMROOT',
+    'WINDIR',
+    'COMSPEC',
+    'TEMP',
+    'TMP',
+    'TMPDIR',
+    'LD_LIBRARY_PATH',
+    'DYLD_LIBRARY_PATH',
+})
+
+BAD_POSITIVE_FLOATS: Final[tuple[Any, ...]] = (
+    0,
+    -1.0,
+    True,
+    False,
+    float('nan'),
+    float('inf'),
+    float('-inf'),
+    '1.0',
+    10 ** 400,
+)
+
+BAD_POSITIVE_INTS: Final[tuple[Any, ...]] = (
+    0,
+    -1,
+    True,
+    False,
+    1.5,
+    float('nan'),
+    float('inf'),
+    float('-inf'),
+    '1',
+)
+
+BAD_NON_NEGATIVE_FLOATS: Final[tuple[Any, ...]] = (
+    -1,
+    -0.01,
+    True,
+    False,
+    float('nan'),
+    float('inf'),
+    float('-inf'),
+    '0',
+    10 ** 400,
+)
+
+BAD_NON_NEGATIVE_INTS: Final[tuple[Any, ...]] = (
+    -1,
+    -0.01,
+    True,
+    False,
+    1.5,
+    float('nan'),
+    float('inf'),
+    float('-inf'),
+    '0',
+)
+
+BAD_BLANK_STRS: Final[tuple[str, ...]] = ('', '   ', '\n\t ')
+
+BAD_TEMP_LOG_LEVELS: Final[tuple[Any, ...]] = ('error', 'WARNING', '', None, 10)
+
 
 def read_jsonl(path: Path | str) -> list[dict[str, Any]]:
     """Read non-empty JSONL lines from ``path`` into a list of dicts."""
     raw = Path(path).read_text(encoding='utf-8')
     return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+
+def percentile(sorted_values: Sequence[float], pct: float) -> float:
+    """Compute a deterministic nearest-rank percentile from a non-empty sorted sequence."""
+    idx = min(len(sorted_values) - 1, int(len(sorted_values) * pct))
+    return sorted_values[idx]
+
+
+def build_clean_subprocess_env(source_root: Path) -> dict[str, str]:
+    """Build a minimal cross-platform subprocess environment with ``source_root`` prepended to ``PYTHONPATH``."""
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() in SUBPROCESS_ENV_ALLOWLIST
+    }
+    clean_env['PYTHONIOENCODING'] = 'utf-8'
+    existing_pythonpath = os.environ.get('PYTHONPATH')
+    clean_env['PYTHONPATH'] = (
+        f'{source_root}{os.pathsep}{existing_pythonpath}'
+        if existing_pythonpath
+        else str(source_root)
+    )
+    return clean_env
+
+
+def collect_tool_ids(messages: Sequence['ModelMessage']) -> tuple[set[str], set[str]]:
+    """Return ``(call_ids, response_ids)`` for non-empty ``tool_call_id`` entries across ``messages``."""
+    from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
+
+    call_ids: set[str] = set()
+    response_ids: set[str] = set()
+    for msg in messages:
+        if isinstance(msg, ModelResponse):
+            for part in msg.parts:
+                if isinstance(part, ToolCallPart) and part.tool_call_id:
+                    call_ids.add(part.tool_call_id)
+        elif isinstance(msg, ModelRequest):
+            for part in msg.parts:
+                if isinstance(part, ToolReturnPart) and part.tool_call_id:
+                    response_ids.add(part.tool_call_id)
+    return call_ids, response_ids
+
+
+@dataclass(slots=True)
+class ToThreadSpy:
+    """Call counter returned by :func:`spy_to_thread`."""
+
+    calls: int = 0
+
+
+def spy_to_thread(
+        monkeypatch: Any,
+        target_module: Any,
+        *,
+        on_call: Callable[[], None] | None = None,
+) -> ToThreadSpy:
+    """Patch ``asyncio.to_thread`` on ``target_module`` and return a :class:`ToThreadSpy` counter."""
+    target_asyncio = getattr(target_module, 'asyncio', target_module)
+    real_to_thread = target_asyncio.to_thread
+    spy = ToThreadSpy()
+
+    async def _spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        spy.calls += 1
+        if on_call is not None:
+            on_call()
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(target_asyncio, 'to_thread', _spy_to_thread)
+    return spy
 
 
 @asynccontextmanager
@@ -98,13 +234,17 @@ def assert_tool_events_paired(events: Sequence[AgentEvent]) -> None:
 
 
 @contextmanager
-def assert_no_resource_warnings() -> Iterator[None]:
-    """Assert that the wrapped block (and subsequent GC) emits no ``ResourceWarning``."""
+def assert_no_resource_warnings(
+        categories: tuple[type[Warning], ...] = (ResourceWarning,),
+) -> Iterator[None]:
+    """Assert that the wrapped block (and subsequent GC) emits no warnings matching ``categories``."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         yield
         gc.collect()
         gc.collect()
 
-    leaked = [w for w in caught if issubclass(w.category, ResourceWarning)]
-    assert not leaked, f'Unexpected ResourceWarning: {[str(w.message) for w in leaked]}'
+    leaked = [w for w in caught if issubclass(w.category, categories)]
+    assert not leaked, (
+        f'Unexpected warnings: {[(w.category.__name__, str(w.message)) for w in leaked]}'
+    )

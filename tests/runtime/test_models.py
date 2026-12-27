@@ -1,14 +1,15 @@
 """Unit tests for provider inference, OpenAI model construction, and adaptive model settings in det_spine.runtime.models."""
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import openai
 import pytest
 from _testing import make_budget_limits, make_text_model, model_dict
+from pydantic_ai.models import Model
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles.openai import OpenAIModelProfile
-from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.settings import ModelSettings as PydanticModelSettings
 
 import det_spine.runtime.models as runtime_models_mod
 from det_spine import (
@@ -22,41 +23,32 @@ from det_spine.runtime.models import (
     infer_provider,
     resolve_configured_max_tokens,
     resolve_model_name,
+    resolve_model_settings,
 )
 
 # ---------------------------------------------------------------------------
 # infer_provider & resolve_model_name: direct models, WrapperModel unwrapping, and cycle safety
 # ---------------------------------------------------------------------------
 
-async def test_infer_provider_recognizes_direct_and_wrapped_openai_responses_model() -> None:
-    """OpenAIResponsesModel returns 'openai' directly and through single or nested WrapperModel layers."""
+
+@pytest.mark.parametrize(
+    'model_factory',
+    [create_openai_responses_model, create_openai_chat_model],
+    ids=['responses', 'chat'],
+)
+async def test_infer_provider_recognizes_direct_and_wrapped_openai_models(
+        model_factory: Callable[..., Model],
+) -> None:
+    """OpenAIResponsesModel and OpenAIChatModel return 'openai' directly and through nested WrapperModel layers."""
     settings = ModelSettings.model_validate(model_dict(model_name='gpt-4o-mini'))
-    client = openai.AsyncOpenAI(api_key='test-key', timeout=None, max_retries=0)
-    try:
-        base_model = create_openai_responses_model(settings, client=client)
+    async with openai.AsyncOpenAI(api_key='test-key', timeout=None, max_retries=0) as client:
+        base_model = model_factory(settings, client=client)
         single_wrapped = WrapperModel(base_model)
         nested_wrapped = WrapperModel(WrapperModel(single_wrapped))
 
         assert infer_provider(base_model) == 'openai'
         assert infer_provider(single_wrapped) == 'openai'
         assert infer_provider(nested_wrapped) == 'openai'
-    finally:
-        await client.close()
-
-
-async def test_infer_provider_recognizes_direct_and_wrapped_openai_chat_model() -> None:
-    """OpenAIChatModel returns 'openai' directly and through single or nested WrapperModel layers."""
-    client = openai.AsyncOpenAI(api_key='test-key', timeout=None, max_retries=0)
-    try:
-        chat_model = OpenAIChatModel('gpt-4o-mini', provider=OpenAIProvider(openai_client=client))
-        single_wrapped = WrapperModel(chat_model)
-        nested_wrapped = WrapperModel(WrapperModel(single_wrapped))
-
-        assert infer_provider(chat_model) == 'openai'
-        assert infer_provider(single_wrapped) == 'openai'
-        assert infer_provider(nested_wrapped) == 'openai'
-    finally:
-        await client.close()
 
 
 def test_infer_provider_returns_none_for_unknown_and_wrapped_unknown_models() -> None:
@@ -103,21 +95,41 @@ def test_resolve_model_name_unwraps_wrappers_and_terminates_cleanly_on_cyclic_wr
     assert resolve_model_name(wrapper_a) is None
 
 
+def test_private_wrapper_model_settings_contract() -> None:
+    """Canary: verify WrapperModel exposes _settings and wrapped as relied on by resolve_model_settings."""
+    base = make_text_model('ok', model_name='canary-base', repeat_last=True, settings={'max_tokens': 654})
+    wrapper = WrapperModel(base)
+
+    assert hasattr(wrapper, '_settings'), (
+        'pydantic_ai.models.wrapper.WrapperModel is missing private attribute _settings relied on by '
+        'resolve_model_settings in det_spine/runtime/models.py.'
+    )
+    assert hasattr(wrapper, 'wrapped'), (
+        'pydantic_ai.models.wrapper.WrapperModel is missing wrapped attribute relied on by '
+        'resolve_model_settings in det_spine/runtime/models.py.'
+    )
+    assert wrapper._settings is None
+    assert resolve_model_settings(wrapper) == {'max_tokens': 654}
+
+    class _OverrideWrapperModel(WrapperModel):
+        def __init__(self, wrapped_model: Model, override_settings: PydanticModelSettings) -> None:
+            super().__init__(wrapped_model)
+            self._settings = override_settings
+
+    overridden = _OverrideWrapperModel(base, {'max_tokens': 321})
+    assert resolve_model_settings(overridden) == {'max_tokens': 321}
+
+
 # ---------------------------------------------------------------------------
 # create_openai_responses_model & create_openai_chat_model: client validation and settings
 # ---------------------------------------------------------------------------
 
-async def test_create_openai_responses_model_delegates_to_validate_openai_client() -> None:
-    """create_openai_responses_model rejects a misconfigured AsyncOpenAI client via validate_openai_client."""
-    settings = ModelSettings.model_validate(model_dict(model_name='gpt-6-luna'))
-    client = openai.AsyncOpenAI(api_key='test-key', timeout=None, max_retries=1)
-    try:
-        with pytest.raises(ValueError, match='max_retries'):
-            create_openai_responses_model(settings, client=client)
-    finally:
-        await client.close()
 
-
+@pytest.mark.parametrize(
+    'model_factory',
+    [create_openai_responses_model, create_openai_chat_model],
+    ids=['responses', 'chat'],
+)
 @pytest.mark.parametrize(
     ('client_kwargs', 'expected_match'),
     [
@@ -126,26 +138,23 @@ async def test_create_openai_responses_model_delegates_to_validate_openai_client
     ],
     ids=['max_retries_1', 'default_timeout'],
 )
-async def test_create_openai_chat_model_delegates_to_validate_openai_client(
+async def test_create_openai_models_delegate_to_validate_openai_client(
+        model_factory: Callable[..., Model],
         client_kwargs: dict[str, Any],
         expected_match: str,
 ) -> None:
-    """create_openai_chat_model rejects misconfigured AsyncOpenAI clients via validate_openai_client."""
+    """OpenAI model factories reject misconfigured AsyncOpenAI clients via validate_openai_client."""
     settings = ModelSettings.model_validate(model_dict(model_name='gpt-6-luna'))
-    client = openai.AsyncOpenAI(api_key='test-key', **client_kwargs)
-    try:
+    async with openai.AsyncOpenAI(api_key='test-key', **client_kwargs) as client:
         with pytest.raises(ValueError, match=expected_match):
-            create_openai_chat_model(settings, client=client)
-    finally:
-        await client.close()
+            model_factory(settings, client=client)
 
 
 async def test_create_openai_chat_model_maps_settings_profile_and_lazy_export() -> None:
     """create_openai_chat_model maps ModelSettings without openai_store, forwards profile, and matches lazy export."""
     assert create_openai_chat_model is runtime_models_mod.create_openai_chat_model
 
-    client = openai.AsyncOpenAI(api_key='test-key', timeout=None, max_retries=0)
-    try:
+    async with openai.AsyncOpenAI(api_key='test-key', timeout=None, max_retries=0) as client:
         full_settings = ModelSettings.model_validate(
             model_dict(
                 model_name='gpt-6-luna',
@@ -188,13 +197,12 @@ async def test_create_openai_chat_model_maps_settings_profile_and_lazy_export() 
         assert 'temperature' not in minimal_model.settings
         assert 'openai_reasoning_effort' not in minimal_model.settings
         assert 'openai_store' not in minimal_model.settings
-    finally:
-        await client.close()
 
 
 # ---------------------------------------------------------------------------
 # Adaptive per-call max_tokens clamping
 # ---------------------------------------------------------------------------
+
 
 def test_resolve_configured_max_tokens_unwraps_wrappers_and_stays_cycle_safe() -> None:
     """resolve_configured_max_tokens prefers request_settings, unwraps WrapperModel, and terminates on cycles."""

@@ -1,9 +1,6 @@
 """Validation and canary contract tests for externally constructed pydantic_ai.Agent instances in PydanticAgentRunner."""
-import asyncio
-import dataclasses
 import gc
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -15,21 +12,15 @@ from _testing import (
     make_tool,
     read_jsonl,
 )
-from pydantic import BaseModel, ConfigDict
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
-from pydantic_ai.models import Model
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.wrapper import WrapperModel
-from pydantic_ai.settings import ModelSettings as PydanticModelSettings
-from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset, WrapperToolset
 from pydantic_ai.usage import RequestUsage
 
 from det_spine import (
     AgentPolicy,
-    TariffRates,
     TerminationReason,
     ToolRegistry,
     Toolset,
@@ -38,13 +29,14 @@ from det_spine import (
 )
 from det_spine._utils import stable_hash
 from det_spine.runtime.deps import PydanticRunDeps
-from det_spine.runtime.models import resolve_model_settings
+from det_spine.runtime.instrumentation import InstrumentedModel
 from det_spine.runtime.runner import PydanticAgentRunner
-from det_spine.runtime.toolset import _make_tool_prepare, _SpineDynamicToolset, build_registry_toolset
+from det_spine.runtime.toolset import _SpineDynamicToolset, build_registry_toolset
 
 # ---------------------------------------------------------------------------
 # Direct PydanticAgentRunner(external_agent) construction, hooks, and canary contracts
 # ---------------------------------------------------------------------------
+
 
 async def test_direct_pydantic_runner_external_agent_configuration_is_idempotent(tmp_path: Path) -> None:
     """Wrapping an externally constructed Agent twice attaches det_spine hooks once and executes normally."""
@@ -246,63 +238,6 @@ def test_private_agent_attrs_contract() -> None:
     )
 
 
-def test_private_wrapper_model_settings_contract() -> None:
-    """Canary: verify WrapperModel exposes _settings and wrapped as relied on by resolve_model_settings."""
-    base = make_text_model('ok', model_name='canary-base', repeat_last=True, settings={'max_tokens': 654})
-    wrapper = WrapperModel(base)
-
-    assert hasattr(wrapper, '_settings'), (
-        'pydantic_ai.models.wrapper.WrapperModel is missing private attribute _settings relied on by '
-        'resolve_model_settings in det_spine/runtime/models.py.'
-    )
-    assert hasattr(wrapper, 'wrapped'), (
-        'pydantic_ai.models.wrapper.WrapperModel is missing wrapped attribute relied on by '
-        'resolve_model_settings in det_spine/runtime/models.py.'
-    )
-    assert wrapper._settings is None
-    assert resolve_model_settings(wrapper) == {'max_tokens': 654}
-
-    class _OverrideWrapperModel(WrapperModel):
-        def __init__(self, wrapped_model: Model, override_settings: PydanticModelSettings) -> None:
-            super().__init__(wrapped_model)
-            self._settings = override_settings
-
-    overridden = _OverrideWrapperModel(base, {'max_tokens': 321})
-    assert resolve_model_settings(overridden) == {'max_tokens': 321}
-
-
-async def test_tool_definition_strict_canary_and_make_tool_prepare_contract() -> None:
-    """Canary: verify ToolDefinition.strict exists and _make_tool_prepare forwards strict and normalizes empty schemas."""
-    field_names = {f.name for f in dataclasses.fields(ToolDefinition)}
-    assert 'strict' in field_names, (
-        'pydantic_ai.tools.ToolDefinition is missing dataclass field "strict" relied on by '
-        '_make_tool_prepare in det_spine/runtime/toolset.py.'
-    )
-
-    class _EmptyStrictArgs(BaseModel):
-        model_config = ConfigDict(extra='forbid')
-
-    raw_empty_schema = _EmptyStrictArgs.model_json_schema()
-    assert 'required' not in raw_empty_schema
-
-    base_def = ToolDefinition(name='get_schema', description='Inspect schema')
-    dummy_ctx: Any = SimpleNamespace()
-
-    prepared_strict = await _make_tool_prepare(raw_empty_schema, strict=True)(dummy_ctx, base_def)
-    assert prepared_strict.strict is True
-    assert prepared_strict.parameters_json_schema['additionalProperties'] is False
-    assert prepared_strict.parameters_json_schema['required'] == []
-    # Original input schema must not be mutated in place
-    assert 'required' not in raw_empty_schema
-
-    prepared_false = await _make_tool_prepare(raw_empty_schema, strict=False)(dummy_ctx, base_def)
-    assert prepared_false.strict is False
-    assert 'required' not in prepared_false.parameters_json_schema
-
-    prepared_none = await _make_tool_prepare(raw_empty_schema, strict=None)(dummy_ctx, base_def)
-    assert prepared_none.strict is None
-
-
 def test_spine_dynamic_toolset_wrapper_contract_with_validate_external_agent() -> None:
     """Canary: _SpineDynamicToolset(WrapperToolset) passes _validate_external_agent while unmanaged WrapperToolset fails."""
     t_a = make_tool('alpha')
@@ -331,21 +266,85 @@ def test_spine_dynamic_toolset_wrapper_contract_with_validate_external_agent() -
         PydanticAgentRunner(unmanaged_agent)
 
 
-async def test_direct_pydantic_runner_leaves_trace_open_on_unhandled_exception(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+async def test_run_context_messages_latest_response_in_output_validator_canary(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PydanticAgentRunner.run() leaves Trace open on unhandled errors so caller's ``with trace:`` records unexpected_error."""
-    secret_msg = 'SECRET-PYDANTIC-RUNNER-FAILURE'
-
-    def _crash_pydantic(self: PydanticAgentRunner) -> Any:
-        raise RuntimeError(secret_msg)
-
-    monkeypatch.setattr(PydanticAgentRunner, '_resolve_base_model', _crash_pydantic)
-
-    external_agent: Agent[Any, str] = Agent(
-        make_text_model('unused', model_name='ext-err', repeat_last=True),
+    """Canary: RunContext.messages[-1] holds the latest ModelResponse in output_validator and catches discarded_response_leak."""
+    emitted_response = ModelResponse(
+        parts=[TextPart(content='canary-ok')],
+        usage=RequestUsage(input_tokens=10, output_tokens=5),
+    )
+    probe_agent: Agent[None, str] = Agent(
+        FunctionModel(lambda _msgs, _info: emitted_response, model_name='canary-ctx-messages'),
         output_type=str,
     )
+    observed_messages: list[list[ModelMessage]] = []
+
+    @probe_agent.output_validator
+    async def _inspect_ctx_messages(ctx: RunContext[None], output: str) -> str:
+        observed_messages.append(list(ctx.messages))
+        return output
+
+    probe_result = await probe_agent.run('hello')
+    assert probe_result.output == 'canary-ok'
+    assert len(observed_messages) == 1
+    assert observed_messages[0], (
+        'pydantic_ai RunContext.messages is empty inside output_validator; '
+        'discarded_response_leak guard in det_spine/runtime/output.py relies on ctx.messages[-1].'
+    )
+    latest = observed_messages[0][-1]
+    assert isinstance(latest, ModelResponse)
+    assert latest.parts == emitted_response.parts
+
+    # Artificially clearing pending_retry_observation on a discarded response must trip discarded_response_leak
+    real_handle_no_progress = InstrumentedModel._handle_no_progress
+
+    def _drop_pending_observation(
+            self: InstrumentedModel,
+            cleaned_response: ModelResponse,
+            reply: Any,
+            tool_calls: Any,
+    ) -> ModelResponse | None:
+        discarded = real_handle_no_progress(self, cleaned_response, reply, tool_calls)
+        if discarded is not None:
+            self._deps.progress.pending_retry_observation = None
+        return discarded
+
+    monkeypatch.setattr(InstrumentedModel, '_handle_no_progress', _drop_pending_observation)
+
+    leak_agent: Agent[Any, str] = Agent(
+        make_text_model('   ', model_name='canary-leak'),
+        output_type=str,
+    )
+    runner = PydanticAgentRunner(leak_agent, policy=AgentPolicy(empty_limit=2, repeat_limit=2))
+    task = make_task(
+        system_prompt='CANARY-SYS',
+        initial_messages=[{'role': 'user', 'content': 'ping'}],
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000),
+    )
+
+    with assert_no_resource_warnings():
+        with TraceWriter(tmp_path / 'runs_canary_leak') as writer:
+            with Trace(writer, agent_name='canary_leak') as trace:
+                res = await runner.run(task, trace=trace)
+            assert writer.flush()
+
+    assert res.reason is TerminationReason.LLM_ERROR
+    assert res.answer is None
+    assert res.steps == 1
+    assert res.trace_path is not None
+    records = read_jsonl(res.trace_path)
+    assert any(
+        r.get('t') == 'error' and r.get('kind') == 'llm_error' and r.get('message') == 'discarded_response_leak'
+        for r in records
+    )
+
+
+async def test_direct_pydantic_runner_leaves_trace_open_on_unhandled_exception(tmp_path: Path) -> None:
+    """PydanticAgentRunner.run() leaves Trace open on unhandled errors so caller's ``with trace:`` records unexpected_error."""
+    expected_msg = 'PydanticAgentRunner requires an Agent configured with a model.'
+    external_agent: Agent[Any, str] = Agent(model=None, output_type=str)
     runner = PydanticAgentRunner(external_agent, policy=AgentPolicy(empty_limit=1, repeat_limit=1))
     task = make_task(
         system_prompt='EXTERNAL-SYS-PROMPT',
@@ -357,7 +356,7 @@ async def test_direct_pydantic_runner_leaves_trace_open_on_unhandled_exception(
     with TraceWriter(tmp_path / 'runs_ext_err') as writer:
         trace = Trace(writer, agent_name='ext_err')
         with assert_no_resource_warnings():
-            with pytest.raises(RuntimeError, match=secret_msg):
+            with pytest.raises(RuntimeError, match=expected_msg):
                 with trace:
                     try:
                         await runner.run(task, trace=trace)
@@ -370,99 +369,11 @@ async def test_direct_pydantic_runner_leaves_trace_open_on_unhandled_exception(
     assert trace.path is not None
 
     raw = trace.path.read_text(encoding='utf-8')
-    assert secret_msg not in raw
+    assert expected_msg not in raw
 
     records = read_jsonl(trace.path)
     unexpected = [r for r in records if r['t'] == 'unexpected_error']
     assert len(unexpected) == 1
     assert unexpected[0]['kind'] == 'RuntimeError'
-    assert unexpected[0]['message_hash'] == stable_hash(secret_msg)
-    assert unexpected[0]['message_chars'] == len(secret_msg)
-
-
-async def test_direct_pydantic_runner_rejects_model_none_and_uses_fallback_cost_and_stays_concurrent_safe(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Direct PydanticAgentRunner fails fast on model=None, falls back to response.cost(), and isolates concurrent runs."""
-    default_budget = make_budget_limits(max_steps=3, max_tokens=5000, max_cost=1.0)
-    base_task = make_task(
-        system_prompt='EXTERNAL-SYS',
-        initial_messages=[{'role': 'user', 'content': 'ping'}],
-        budget_limits=default_budget,
-    )
-
-    # (A) Agent(model=None) raises RuntimeError fail-fast.
-    modelless_agent: Agent[Any, str] = Agent(model=None, output_type=str)
-    modelless_runner = PydanticAgentRunner(modelless_agent, policy=AgentPolicy(empty_limit=2, repeat_limit=2))
-    with Trace(None) as trace_none:
-        with pytest.raises(RuntimeError, match='requires an Agent configured with a model'):
-            await modelless_runner.run(base_task, trace=trace_none)
-
-    # (B) Fallback cost estimation via ModelResponse.cost() when explicit tariffs are None.
-    monkeypatch.setattr(
-        ModelResponse,
-        'cost',
-        lambda self: SimpleNamespace(total_price=0.012345),
-    )
-
-    cost_agent: Agent[Any, str] = Agent(make_text_model('priced answer', model_name='ext-priced'), output_type=str)
-    cost_runner = PydanticAgentRunner(
-        cost_agent,
-        policy=AgentPolicy(empty_limit=2, repeat_limit=2),
-        tariff=None,
-    )
-    with Trace(None) as cost_trace:
-        cost_res = await cost_runner.run(base_task, trace=cost_trace)
-
-    assert cost_res.reason is TerminationReason.DONE_UNVERIFIED
-    assert cost_res.answer == 'priced answer'
-    assert cost_res.cost == pytest.approx(0.012345)
-
-    # (C) Concurrent runs on a single external Agent remain isolated in answers, tokens, and postconditions.
-    async def _concurrent_handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del info
-        prompt = ''
-        for msg in messages:
-            if isinstance(msg, ModelRequest):
-                for part in msg.parts:
-                    if isinstance(part, UserPromptPart):
-                        prompt = str(part.content)
-        tag = prompt.split(':', 1)[1]
-        idx = int(tag)
-        await asyncio.sleep(0.01 * (4 - idx))
-        return ModelResponse(
-            parts=[TextPart(content=f'EXT-ANS:{tag}')],
-            usage=RequestUsage(input_tokens=10 * (idx + 1), output_tokens=5 * (idx + 1)),
-        )
-
-    shared_agent: Agent[Any, str] = Agent(FunctionModel(_concurrent_handler, model_name='ext-shared'), output_type=str)
-    shared_runner = PydanticAgentRunner(
-        shared_agent,
-        policy=AgentPolicy(empty_limit=2, repeat_limit=2),
-        tariff=TariffRates(
-            input_cost_per_million=0.0,
-            output_cost_per_million=0.0,
-        ),
-    )
-
-    with assert_no_resource_warnings():
-        with TraceWriter(tmp_path / 'ext_concurrent') as writer:
-            async def _run_one(idx: int):
-                task = make_task(
-                    system_prompt=f'SYS-{idx}',
-                    initial_messages=[{'role': 'user', 'content': f'id:{idx}'}],
-                    postcondition=(lambda ans, expected=idx: (ans == f'EXT-ANS:{expected}', f'want {expected}')),
-                    postcondition_name=f'ext_rule_{idx}',
-                    budget_limits=default_budget,
-                )
-                with Trace(writer, agent_name=f'ext_{idx}') as tr:
-                    return await shared_runner.run(task, trace=tr)
-
-            results = await asyncio.gather(*(_run_one(i) for i in range(4)))
-            assert writer.flush()
-
-    for idx, res in enumerate(results):
-        assert res.reason is TerminationReason.DONE
-        assert res.answer == f'EXT-ANS:{idx}'
-        assert res.steps == 1
-        assert res.tokens == 15 * (idx + 1)
+    assert unexpected[0]['message_hash'] == stable_hash(expected_msg)
+    assert unexpected[0]['message_chars'] == len(expected_msg)

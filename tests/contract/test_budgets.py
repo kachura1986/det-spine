@@ -16,7 +16,7 @@ from _testing import (
 )
 from contract._driver import ScriptStep, assert_zero_pii, run_contract_scenario
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
@@ -38,9 +38,6 @@ from det_spine import (
     TraceWriter,
     build_agent_services,
 )
-from det_spine.runtime._internal import _TerminationAbort
-from det_spine.runtime.deps import LLMRunConfig, PydanticRunDeps
-from det_spine.runtime.instrumentation import InstrumentedModel
 
 # ---------------------------------------------------------------------------
 # Token budget (pre-flight floor, exact boundary, and post-retry overruns)
@@ -519,131 +516,67 @@ async def test_budget_cost_preflight_accounts_for_visible_and_dynamically_activa
     )
 
 
+@pytest.mark.parametrize(
+    ('system_prompt', 'prompt_text', 'tariff_rate', 'max_cost', 'chars_per_token', 'should_block'),
+    [
+        # Cyrillic prompt (2,003 chars): default 4.0 -> 500 est. tokens ($0.05 <= $0.075);
+        # chars_per_token=2 -> 1,001 est. tokens ($0.1001 > $0.075).
+        ('sys', 'я' * 2_000, 100.0, 0.075, None, False),
+        ('sys', 'я' * 2_000, 100.0, 0.075, 2, True),
+        # Fractional 2.5: int(2,003 / 2.5) = 801 est. tokens ($0.0801), proving 2.5 is not rounded to 2 or 3.
+        ('sys', 'я' * 2_000, 100.0, 0.075, 2.5, True),
+        ('sys', 'я' * 2_000, 100.0, 0.081, 2.5, False),
+        # Exact boundary: 4,000 chars / 4.0 = 1,000 est. tokens @ $125/1M = $0.125 exact binary float.
+        ('sys!', 'x' * 3_996, 125.0, 0.125, None, False),
+        ('sys!', 'x' * 3_996, 125.0, 0.124999, None, True),
+    ],
+    ids=[
+        'default_cpt_4_0_allows_cyrillic',
+        'int_cpt_2_blocks_cyrillic',
+        'float_cpt_2_5_blocks_below_cost',
+        'float_cpt_2_5_allows_above_cost',
+        'exact_cost_boundary_0_125_allowed',
+        'below_cost_boundary_0_124999_blocked',
+    ],
+)
 async def test_budget_cost_preflight_respects_custom_chars_per_token_and_remaining_cost_boundary(
         tmp_path: Path,
+        system_prompt: str,
+        prompt_text: str,
+        tariff_rate: float,
+        max_cost: float,
+        chars_per_token: int | float | None,
+        should_block: bool,
 ) -> None:
     """Pre-flight cost uses ContextLimits.chars_per_token (int or float) and allows exact equality estimated_min_cost == remaining_cost."""
-    # (A) Cyrillic prompt (2,003 chars): default chars_per_token=4.0 estimates 500 tokens ($0.05 <= $0.075),
-    # while chars_per_token=2 estimates 1,001 tokens ($0.1001 > $0.075) and blocks pre-flight.
-    cyrillic_dialog = [user_msg('я' * 2_000)]
-    cfg_default_cpt = make_agent_config(
-        system_prompt='sys',
-        model={'tariff': {'input_cost_per_million': 100.0, 'output_cost_per_million': 100.0}},
-        budget={'max_steps': 3, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.075},
-        tools=[],
-    )
-    res_default, rec_default, _, spy_default = await run_contract_scenario(
-        tmp_path=tmp_path / 'default_cpt',
-        steps=[ScriptStep(text='cyrillic ok', in_tokens=10, out_tokens=5)],
-        config=cfg_default_cpt,
-        tools=[],
-        dialog=cyrillic_dialog,
-    )
-    assert res_default.reason is TerminationReason.DONE_UNVERIFIED
-    assert res_default.answer == 'cyrillic ok'
-    assert spy_default.call_count == 1
-    assert not any(r.get('kind') == 'preflight_cost' for r in rec_default)
+    cfg_overrides: dict[str, Any] = {
+        'system_prompt': system_prompt,
+        'model': {'tariff': {'input_cost_per_million': tariff_rate, 'output_cost_per_million': tariff_rate}},
+        'budget': {'max_steps': 3, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': max_cost},
+        'tools': [],
+    }
+    if chars_per_token is not None:
+        cfg_overrides['context'] = {'chars_per_token': chars_per_token}
 
-    cfg_cyrillic_cpt = make_agent_config(
-        system_prompt='sys',
-        model={'tariff': {'input_cost_per_million': 100.0, 'output_cost_per_million': 100.0}},
-        budget={'max_steps': 3, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.075},
-        context={'chars_per_token': 2},
+    res, records, _, spy = await run_contract_scenario(
+        tmp_path=tmp_path,
+        steps=[ScriptStep(text='never reached' if should_block else 'preflight ok', in_tokens=10, out_tokens=5)],
+        config=make_agent_config(**cfg_overrides),
         tools=[],
+        dialog=[user_msg(prompt_text)],
     )
-    res_cyrillic, rec_cyrillic, _, spy_cyrillic = await run_contract_scenario(
-        tmp_path=tmp_path / 'cyrillic_cpt',
-        steps=[ScriptStep(text='never reached')],
-        config=cfg_cyrillic_cpt,
-        tools=[],
-        dialog=cyrillic_dialog,
-    )
-    assert res_cyrillic.reason is TerminationReason.BUDGET_COST
-    assert res_cyrillic.answer is None
-    assert res_cyrillic.steps == 0
-    assert spy_cyrillic.call_count == 0
-    assert any(r.get('kind') == 'preflight_cost' and r.get('step') == 0 for r in rec_cyrillic)
 
-    # (B) Fractional chars_per_token=2.5: int(2,003 / 2.5) = 801 est. tokens @ $100/1M = $0.0801.
-    # Blocks at max_cost=$0.075 and passes at max_cost=$0.081 (proving 2.5 is not rounded to 2 or 3).
-    cfg_frac_block = make_agent_config(
-        system_prompt='sys',
-        model={'tariff': {'input_cost_per_million': 100.0, 'output_cost_per_million': 100.0}},
-        budget={'max_steps': 3, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.075},
-        context={'chars_per_token': 2.5},
-        tools=[],
-    )
-    res_frac_block, rec_frac_block, _, spy_frac_block = await run_contract_scenario(
-        tmp_path=tmp_path / 'fractional_cpt_block',
-        steps=[ScriptStep(text='never reached')],
-        config=cfg_frac_block,
-        tools=[],
-        dialog=cyrillic_dialog,
-    )
-    assert res_frac_block.reason is TerminationReason.BUDGET_COST
-    assert res_frac_block.answer is None
-    assert res_frac_block.steps == 0
-    assert spy_frac_block.call_count == 0
-    assert any(r.get('kind') == 'preflight_cost' and r.get('step') == 0 for r in rec_frac_block)
-
-    cfg_frac_pass = make_agent_config(
-        system_prompt='sys',
-        model={'tariff': {'input_cost_per_million': 100.0, 'output_cost_per_million': 100.0}},
-        budget={'max_steps': 3, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.081},
-        context={'chars_per_token': 2.5},
-        tools=[],
-    )
-    res_frac_pass, rec_frac_pass, _, spy_frac_pass = await run_contract_scenario(
-        tmp_path=tmp_path / 'fractional_cpt_pass',
-        steps=[ScriptStep(text='fractional ok', in_tokens=10, out_tokens=5)],
-        config=cfg_frac_pass,
-        tools=[],
-        dialog=cyrillic_dialog,
-    )
-    assert res_frac_pass.reason is TerminationReason.DONE_UNVERIFIED
-    assert res_frac_pass.answer == 'fractional ok'
-    assert spy_frac_pass.call_count == 1
-    assert not any(r.get('kind') == 'preflight_cost' for r in rec_frac_pass)
-
-    # (C) Exact boundary: 4,000 chars / 4.0 = 1,000 est. tokens @ $125/1M = $0.125 exact binary float.
-    # remaining_cost == $0.125 is allowed; remaining_cost == $0.124999 aborts pre-flight.
-    boundary_dialog = [user_msg('x' * 3_996)]
-    cfg_exact = make_agent_config(
-        system_prompt='sys!',
-        model={'tariff': {'input_cost_per_million': 125.0, 'output_cost_per_million': 125.0}},
-        budget={'max_steps': 3, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.125},
-        tools=[],
-    )
-    res_exact, rec_exact, _, spy_exact = await run_contract_scenario(
-        tmp_path=tmp_path / 'exact_boundary',
-        steps=[ScriptStep(text='boundary ok', in_tokens=10, out_tokens=5)],
-        config=cfg_exact,
-        tools=[],
-        dialog=boundary_dialog,
-    )
-    assert res_exact.reason is TerminationReason.DONE_UNVERIFIED
-    assert res_exact.answer == 'boundary ok'
-    assert spy_exact.call_count == 1
-    assert not any(r.get('kind') == 'preflight_cost' for r in rec_exact)
-
-    cfg_just_below = make_agent_config(
-        system_prompt='sys!',
-        model={'tariff': {'input_cost_per_million': 125.0, 'output_cost_per_million': 125.0}},
-        budget={'max_steps': 3, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.124999},
-        tools=[],
-    )
-    res_below, rec_below, _, spy_below = await run_contract_scenario(
-        tmp_path=tmp_path / 'below_boundary',
-        steps=[ScriptStep(text='never reached')],
-        config=cfg_just_below,
-        tools=[],
-        dialog=boundary_dialog,
-    )
-    assert res_below.reason is TerminationReason.BUDGET_COST
-    assert res_below.answer is None
-    assert res_below.steps == 0
-    assert spy_below.call_count == 0
-    assert any(r.get('kind') == 'preflight_cost' and r.get('step') == 0 for r in rec_below)
+    if should_block:
+        assert res.reason is TerminationReason.BUDGET_COST
+        assert res.answer is None
+        assert res.steps == 0
+        assert spy.call_count == 0
+        assert any(r.get('kind') == 'preflight_cost' and r.get('step') == 0 for r in records)
+    else:
+        assert res.reason is TerminationReason.DONE_UNVERIFIED
+        assert res.answer == 'preflight ok'
+        assert spy.call_count == 1
+        assert not any(r.get('kind') == 'preflight_cost' for r in records)
 
 
 async def test_budget_cost_preflight_skips_free_model_and_none_tariff_and_honors_cached_rate(
@@ -722,11 +655,9 @@ async def test_budget_cost_preflight_skips_free_model_and_none_tariff_and_honors
 
 
 async def test_budget_cost_preflight_and_exhaustion_with_none_tariff(
-        tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With tariff=None and max_cost > 0, exhausting cost via response.cost() stops without a 2nd call and pre-flight rejects remaining_cost <= 0."""
-    # (A) Ad-hoc runner with tariff=None where response.cost() on step 1 >= max_cost -> BUDGET_COST with 1 call
+    """With tariff=None and max_cost > 0, exhausting cost via response.cost() on step 1 stops without a 2nd call."""
     monkeypatch.setattr(
         ModelResponse,
         'cost',
@@ -761,32 +692,6 @@ async def test_budget_cost_preflight_and_exhaustion_with_none_tariff(
     assert res.steps == 1
     assert res.cost == pytest.approx(0.05)
     assert calls == 1
-
-    # (B) Direct unit test of _prepare_step_context with pre-exhausted Budget and tariff=None
-    base_model = FunctionModel(
-        lambda _msgs, _info: ModelResponse(parts=[TextPart(content='never reached')]),
-        model_name='fake-never',
-    )
-    limits = BudgetLimits(max_steps=3, max_seconds=30.0, max_tokens=10_000, max_cost=0.05)
-    exhausted_budget = Budget(limits=limits, cost=0.05)
-
-    with TraceWriter(tmp_path / 'runs_none_tariff_preflight') as writer:
-        with Trace(writer) as tr:
-            deps = PydanticRunDeps.create(
-                task=task,
-                trace=tr,
-                budget=exhausted_budget,
-                policy=AgentPolicy(empty_limit=2, repeat_limit=2),
-                llm=LLMRunConfig(tariff=None),
-            )
-            instrumented = InstrumentedModel(base_model, deps)
-            with pytest.raises(_TerminationAbort) as exc_info:
-                instrumented._prepare_step_context([ModelRequest(parts=[UserPromptPart(content='ping')])])
-        assert writer.flush()
-        records = tr.records()
-
-    assert exc_info.value.reason is TerminationReason.BUDGET_COST
-    assert any(r.get('kind') == 'preflight_cost' and r.get('message') == 'budget_cost' for r in records)
 
 
 async def test_preflight_precedence_time_tokens_cost(

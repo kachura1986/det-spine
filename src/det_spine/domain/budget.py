@@ -155,7 +155,7 @@ class BudgetLimits(BaseModel):
         gt=0,
         description=(
             "Maximum number of LLM decision steps. Each attempt of an LLM call (including retries of "
-            "transient failures) consumes one step; ``max_steps=1`` disables retry. When the limit is "
+            "transient failures) consumes one step; max_steps=1 disables retry. When the limit is "
             "reached, one additional finalization call (tools disabled) may be made if allowed by policy "
             "and remaining wall-clock / token budgets."
         ),

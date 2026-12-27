@@ -8,14 +8,13 @@ import urllib.parse
 from typing import Any, Literal
 
 import pytest
-from _testing import async_verifier, make_budget_limits, make_mutable_binary_content
+from _testing import make_budget_limits, make_mutable_binary_content, spy_to_thread
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from pydantic import ValidationError
 from pydantic_ai.messages import BinaryContent, ImageUrl
 
 import det_spine.domain._snapshot as snapshot_mod
-from det_spine import PostconditionSpec, Task
+from det_spine import Task
 from det_spine.domain.task import (
     parse_user_content_mapping,
     snapshot_initial_messages_async,
@@ -482,15 +481,7 @@ async def test_snapshot_initial_messages_async_offloads_large_mutable_buffers_an
                 to_thread_threshold_bytes=bad_limit,  # type: ignore[arg-type]
             )
 
-    to_thread_calls = 0
-    real_to_thread = snapshot_mod.asyncio.to_thread
-
-    async def _spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
-        nonlocal to_thread_calls
-        to_thread_calls += 1
-        return await real_to_thread(func, *args, **kwargs)
-
-    monkeypatch.setattr(snapshot_mod.asyncio, 'to_thread', _spy_to_thread)
+    to_thread_spy = spy_to_thread(monkeypatch, snapshot_mod)
 
     # (A) Immutable bytes above threshold -> no to_thread offload
     raw_bytes = b'x' * 64
@@ -499,7 +490,7 @@ async def test_snapshot_initial_messages_async_offloads_large_mutable_buffers_an
         [{'role': 'user', 'content': [imm_item]}],
         to_thread_threshold_bytes=32,
     )
-    assert to_thread_calls == 0
+    assert to_thread_spy.calls == 0
     assert res_imm[0]['content'][0].data is raw_bytes
 
     # (B) Small mutable bytearray below threshold -> no to_thread offload
@@ -509,7 +500,7 @@ async def test_snapshot_initial_messages_async_offloads_large_mutable_buffers_an
         [{'role': 'user', 'content': [small_item]}],
         to_thread_threshold_bytes=32,
     )
-    assert to_thread_calls == 0
+    assert to_thread_spy.calls == 0
     small_ba[:] = b'0' * 16
     assert type(res_small[0]['content'][0].data) is bytes
     assert res_small[0]['content'][0].data == b'a' * 16
@@ -525,7 +516,7 @@ async def test_snapshot_initial_messages_async_offloads_large_mutable_buffers_an
         max_attachment_bytes=64,
         to_thread_threshold_bytes=64,
     )
-    assert to_thread_calls == 1
+    assert to_thread_spy.calls == 1
     large_ba[:] = b'0' * 32
     large_mv_backing[:] = b'0' * 32
     assert type(res_large[0]['content'][0].data) is bytes
@@ -543,7 +534,7 @@ async def test_snapshot_initial_messages_async_offloads_large_mutable_buffers_an
         max_attachment_bytes=128,
         to_thread_threshold_bytes=64,
     )
-    assert to_thread_calls == 2
+    assert to_thread_spy.calls == 2
     shared_ba[:] = b'0' * 64
     assert res_shared[0]['content'][0].data == b's' * 64
     assert res_shared[0]['content'][1].data is res_shared[0]['content'][0].data
@@ -555,20 +546,13 @@ async def test_mixed_small_and_large_mutable_buffers_offload_both_in_stage_and_a
     """When cumulative mutable size reaches threshold, both a small bytearray and a >= threshold buffer are offloaded together."""
     offloaded_batches: list[set[int]] = []
     real_freeze = snapshot_mod._freeze_mutable_buffers
-    real_to_thread = snapshot_mod.asyncio.to_thread
-    to_thread_calls = 0
+    to_thread_spy = spy_to_thread(monkeypatch, snapshot_mod)
 
     def _spy_freeze(buffers: list[tuple[int, bytearray | memoryview]]) -> dict[int, bytes]:
         offloaded_batches.append({buf_id for buf_id, _ in buffers})
         return real_freeze(buffers)
 
-    async def _spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
-        nonlocal to_thread_calls
-        to_thread_calls += 1
-        return await real_to_thread(func, *args, **kwargs)
-
     monkeypatch.setattr(snapshot_mod, '_freeze_mutable_buffers', _spy_freeze)
-    monkeypatch.setattr(snapshot_mod.asyncio, 'to_thread', _spy_to_thread)
 
     # (A) stage_initial_messages: small bytearray (8 bytes) + large bytearray (64 bytes >= threshold 64)
     small_stage_ba = bytearray(b'small-ba')
@@ -585,7 +569,7 @@ async def test_mixed_small_and_large_mutable_buffers_offload_both_in_stage_and_a
     assert staged.messages[0]['content'][1].data is large_stage_ba
 
     final_staged = await staged.finalize_async()
-    assert to_thread_calls == 1
+    assert to_thread_spy.calls == 1
     assert offloaded_batches[-1] == {id(small_stage_ba), id(large_stage_ba)}
 
     small_stage_ba[:] = b'0' * 8
@@ -604,7 +588,7 @@ async def test_mixed_small_and_large_mutable_buffers_offload_both_in_stage_and_a
         [{'role': 'user', 'content': [small_async_item, large_async_item]}],
         to_thread_threshold_bytes=64,
     )
-    assert to_thread_calls == 2
+    assert to_thread_spy.calls == 2
     assert offloaded_batches[-1] == {id(small_async_ba), id(large_async_mv)}
 
     small_async_ba[:] = b'0' * 8
@@ -629,15 +613,7 @@ async def test_stage_initial_messages_snapshots_structure_sync_and_defers_large_
                 to_thread_threshold_bytes=bad_limit,  # type: ignore[arg-type]
             )
 
-    to_thread_calls = 0
-    real_to_thread = snapshot_mod.asyncio.to_thread
-
-    async def _spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
-        nonlocal to_thread_calls
-        to_thread_calls += 1
-        return await real_to_thread(func, *args, **kwargs)
-
-    monkeypatch.setattr(snapshot_mod.asyncio, 'to_thread', _spy_to_thread)
+    to_thread_spy = spy_to_thread(monkeypatch, snapshot_mod)
 
     # (A) Small mutable buffer + nested dicts/lists/vendor_metadata are frozen synchronously (no to_thread)
     small_ba = bytearray(b'small-buf')
@@ -655,7 +631,7 @@ async def test_stage_initial_messages_snapshots_structure_sync_and_defers_large_
     raw_small.append({'role': 'user', 'content': 'injected'})
 
     final_small = await staged_small.finalize_async()
-    assert to_thread_calls == 0
+    assert to_thread_spy.calls == 0
     assert len(final_small) == 1
     assert final_small[0]['content'][0] == {'type': 'image_url', 'image_url': {'url': 'https://example.test/orig.png'}}
     assert final_small[0]['content'][1].data == b'small-buf'
@@ -680,7 +656,7 @@ async def test_stage_initial_messages_snapshots_structure_sync_and_defers_large_
     raw_large[0]['content'].append('mutated')
 
     final_large = await staged_large.finalize_async()
-    assert to_thread_calls == 1
+    assert to_thread_spy.calls == 1
 
     # Mutate buffers after finalize_async to verify frozen bytes
     large_ba[:] = b'0' * 32
@@ -749,138 +725,3 @@ async def test_offloaded_buffer_freezing_waits_for_worker_thread_on_cancellation
         assert thread_finished.is_set()
     finally:
         release_thread.set()
-
-
-# ---------------------------------------------------------------------------
-# Task.create_async: non-blocking factory, pre-flight validation & offloading
-# ---------------------------------------------------------------------------
-
-async def test_task_create_async_builds_frozen_task_offloads_buffers_and_isolates_metadata(
-        monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Task.create_async freezes large bytearray/memoryview via asyncio.to_thread, preserves postcondition identity, enforces max_attachment_bytes, and isolates metadata before await."""
-    to_thread_calls = 0
-    real_to_thread = snapshot_mod.asyncio.to_thread
-    caller_meta: dict[str, Any] = {'tenant': 'acme'}
-
-    async def _spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
-        nonlocal to_thread_calls
-        to_thread_calls += 1
-        # Mutate caller_meta during await to verify shallow copy happened synchronously before offloading
-        caller_meta['tenant'] = 'mutated-during-await'
-        caller_meta['injected'] = True
-        return await real_to_thread(func, *args, **kwargs)
-
-    monkeypatch.setattr(snapshot_mod.asyncio, 'to_thread', _spy_to_thread)
-
-    large_ba = bytearray(b'a' * 32)
-    large_mv_backing = bytearray(b'b' * 32)
-    ba_item = make_mutable_binary_content(large_ba)
-    mv_item = make_mutable_binary_content(memoryview(large_mv_backing))
-    spec = PostconditionSpec(fn=async_verifier, name='async_rule', timeout_seconds=2.0)
-
-    task = await Task.create_async(
-        system_prompt='',
-        initial_messages=[{'role': 'user', 'content': [ba_item, mv_item]}],
-        postcondition=spec,
-        postcondition_name='async_rule',
-        budget_limits=_BUDGET_LIMITS,
-        metadata=caller_meta,
-        max_attachment_bytes=64,
-        to_thread_threshold_bytes=64,
-    )
-
-    assert to_thread_calls == 1
-    assert task.system_prompt == ''
-    assert task.postcondition is spec
-    assert task.postcondition_name == 'async_rule'
-    assert task.budget_limits == _BUDGET_LIMITS
-    assert task.metadata == {'tenant': 'acme'}
-
-    large_ba[:] = b'0' * 32
-    large_mv_backing[:] = b'0' * 32
-    parts = task.initial_messages[0]['content']
-    assert type(parts[0].data) is bytes and parts[0].data == b'a' * 32
-    assert type(parts[1].data) is bytes and parts[1].data == b'b' * 32
-
-    with pytest.raises(ValidationError):
-        task.system_prompt = 'mutated'  # type: ignore[misc]
-
-    # Exceeding max_attachment_bytes fails before offloading to asyncio.to_thread
-    with pytest.raises(ValueError, match='max_attachment_bytes'):
-        await Task.create_async(
-            system_prompt='sys',
-            initial_messages=[{'role': 'user', 'content': [make_mutable_binary_content(bytearray(b'x' * 65))]}],
-            budget_limits=_BUDGET_LIMITS,
-            max_attachment_bytes=64,
-            to_thread_threshold_bytes=32,
-        )
-    assert to_thread_calls == 1
-
-
-@pytest.mark.parametrize(
-    ('overrides', 'expected_exc', 'expected_match'),
-    [
-        ({'system_prompt': None}, TypeError, 'system_prompt must be a str'),
-        ({'system_prompt': 123}, TypeError, 'system_prompt must be a str'),
-        ({'budget_limits': None}, TypeError, 'budget_limits must be a BudgetLimits instance'),
-        ({'budget_limits': {'max_steps': 1}}, TypeError, 'budget_limits must be a BudgetLimits instance'),
-        ({'metadata': ['not-a-mapping']}, TypeError, 'metadata must be a Mapping'),
-        ({'metadata': 123}, TypeError, 'metadata must be a Mapping'),
-        ({'postcondition': 'not-callable'}, TypeError, 'callable or PostconditionSpec'),
-        ({'postcondition': 123}, TypeError, 'callable or PostconditionSpec'),
-        ({'postcondition_name': '   '}, ValueError, 'postcondition_name'),
-        ({'postcondition': None, 'postcondition_name': 'orphan_rule'}, ValueError, 'postcondition is None'),
-        (
-                {
-                    'postcondition': PostconditionSpec(fn=async_verifier, name='spec_rule'),
-                    'postcondition_name': 'other_rule',
-                },
-                ValueError,
-                "conflicts with external name 'other_rule'",
-        ),
-    ],
-    ids=[
-        'system_prompt_none',
-        'system_prompt_int',
-        'budget_limits_none',
-        'budget_limits_dict',
-        'metadata_list',
-        'metadata_int',
-        'postcondition_str',
-        'postcondition_int',
-        'postcondition_name_blank',
-        'postcondition_name_orphan',
-        'postcondition_name_conflict',
-    ],
-)
-async def test_task_create_async_preflight_validation_skips_to_thread_on_invalid_args(
-        monkeypatch: pytest.MonkeyPatch,
-        overrides: dict[str, Any],
-        expected_exc: type[Exception],
-        expected_match: str,
-) -> None:
-    """Task.create_async rejects invalid lightweight arguments before scheduling asyncio.to_thread."""
-    to_thread_calls = 0
-    real_to_thread = snapshot_mod.asyncio.to_thread
-
-    async def _spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
-        nonlocal to_thread_calls
-        to_thread_calls += 1
-        return await real_to_thread(func, *args, **kwargs)
-
-    monkeypatch.setattr(snapshot_mod.asyncio, 'to_thread', _spy_to_thread)
-
-    large_item = make_mutable_binary_content(bytearray(b'z' * 64))
-    kwargs: dict[str, Any] = {
-        'system_prompt': 'sys',
-        'initial_messages': [{'role': 'user', 'content': [large_item]}],
-        'budget_limits': _BUDGET_LIMITS,
-        'to_thread_threshold_bytes': 32,
-        **overrides,
-    }
-
-    with pytest.raises(expected_exc, match=expected_match):
-        await Task.create_async(**kwargs)
-
-    assert to_thread_calls == 0

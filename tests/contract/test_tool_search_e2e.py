@@ -1,12 +1,12 @@
 """End-to-end integration tests for hybrid Push + Pull tool search lifecycle, history trimming, and Unicode BM25."""
 import dataclasses
-from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _testing import (
     EchoArgs,
+    SpySearchBackend,
     assert_no_resource_warnings,
     make_agent_config,
     make_tool,
@@ -46,7 +46,6 @@ from det_spine.tools.search import (
 async def test_hybrid_push_pull_lifecycle_survives_history_trimming(tmp_path: Path) -> None:
     """Activated tools stay visible via deps.tools.activated_tools even after earlier search_tools steps are trimmed, while Push memoizes per run."""
     invoked_tools: list[str] = []
-    backend_queries: list[str] = []
 
     async def _crm_fn(value: str = 'ok') -> str:
         invoked_tools.append(f'crm:{value}')
@@ -74,17 +73,12 @@ async def test_hybrid_push_pull_lifecycle_survives_history_trimming(tmp_path: Pa
         dataclasses.replace(entry, tool=dataclasses.replace(entry.tool, fn=handlers[entry.tool.name]))
         for entry in sample_search_entries()
     ]
-    inner_backend = InMemoryBM25SearchBackend(entries)
-
-    class _SpyBackend:
-        async def search(self, query: str, *, limit: int) -> Sequence[str]:
-            backend_queries.append(query)
-            return await inner_backend.search(query, limit=limit)
+    spy_backend = SpySearchBackend(InMemoryBM25SearchBackend(entries))
 
     ts = create_tool_search_toolset(
         'enterprise',
         entries,
-        backend=_SpyBackend(),
+        backend=spy_backend,
         preselect_top_k=2,
         max_results=4,
         resolve_timeout_seconds=1.0,
@@ -185,7 +179,7 @@ async def test_hybrid_push_pull_lifecycle_survives_history_trimming(tmp_path: Pa
     assert res.steps == 4
 
     # Backend was called exactly twice across 4 steps: 1 memoized Push on step 1 + 1 explicit Pull on step 2
-    assert backend_queries == [
+    assert spy_backend.queries == [
         'Review client ACME and their statement',
         'consignment warehouse',
     ]

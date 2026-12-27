@@ -4,6 +4,7 @@ import json
 import tempfile
 import warnings
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,10 +23,17 @@ from hypothesis.stateful import (
     rule,
     run_state_machine_as_test,
 )
-from tracing.conftest import _WriteGate
+from tracing._io_faults import _resolve_path, _WriteGate, measure_trace_record_bytes
 
 from det_spine import TRACE_SCHEMA_VERSION, Trace, TraceWriter
+from det_spine.tools import ToolResult, ToolStatus
 from det_spine.tracing._tracker import _CloseCmd, _RunMarkerTracker, _TruncateCmd
+
+
+def _emit_tool(trace: Trace, name: str = 'evt', *, step: int = 0) -> None:
+    """Emit a deterministic public tool record."""
+    trace.tool(step, {'name': name, 'arguments': {}}, ToolResult(status=ToolStatus.OK), 0)
+
 
 # ---------------------------------------------------------------------------
 # Level 1: Pure in-memory _RunMarkerTracker state machine against reference oracle
@@ -288,6 +296,7 @@ class _LiveTraceSpec:
     path: Path
     agent_name: str | None
     max_file_bytes: int
+    oversized_pad_len: int
     sent_events: int = 0
     next_seq: int = 0
     expect_truncated: bool = False
@@ -300,36 +309,66 @@ class TraceWriterStateMachine(RuleBasedStateMachine):
 
     def __init__(self) -> None:
         super().__init__()
-        self._tmp_dir = tempfile.TemporaryDirectory(prefix='det_spine_writer_sm_')
-        self._runs_dir = Path(self._tmp_dir.name)
-        self._warnings_cm = warnings.catch_warnings(record=True)
-        self._caught_warnings = self._warnings_cm.__enter__()
-        warnings.simplefilter('always')
-
+        self._stack: ExitStack | None = None
+        self._runs_dir: Path | None = None
+        self._caught_warnings: list[warnings.WarningMessage] = []
         self._gate = _WriteGate(armed=False)
-        real_open = Path.open
-
-        def _patched_open(path_self: Path, mode: str = 'r', *args: Any, **kwargs: Any) -> Any:
-            fh = real_open(path_self, mode, *args, **kwargs)
-            if mode == 'a' and path_self.parent == self._runs_dir and path_self.suffix == '.jsonl':
-                return self._gate.wrap(fh, path_self)
-            return fh
-
-        self._open_patcher = patch.object(Path, 'open', _patched_open)
-        self._open_patcher.start()
-
         self._writer: TraceWriter | None = None
         self._specs: dict[str, _LiveTraceSpec] = {}
+        self._tight_caps: dict[str | None, int] = {}
 
     @initialize(max_queue_size=st.integers(min_value=1, max_value=3))
     def init_writer(self, max_queue_size: int) -> None:
-        self._writer = TraceWriter(
-            self._runs_dir,
-            max_queue_size=max_queue_size,
-            max_files=None,
-            ttl_days=None,
-            max_file_bytes=64 * 1024,
-        )
+        stack = ExitStack()
+        try:
+            caught_warnings = stack.enter_context(warnings.catch_warnings(record=True))
+            warnings.simplefilter('always')
+            # Run GC while catch_warnings is still active so leaked ResourceWarnings are captured
+            stack.callback(gc.collect)
+            stack.callback(gc.collect)
+
+            tmp_dir_name = stack.enter_context(tempfile.TemporaryDirectory(prefix='det_spine_writer_sm_'))
+            runs_dir = Path(tmp_dir_name)
+            resolved_runs_dir = _resolve_path(runs_dir)
+
+            real_open = Path.open
+
+            def _patched_open(path_self: Path, mode: str = 'r', *args: Any, **kwargs: Any) -> Any:
+                fh = real_open(path_self, mode, *args, **kwargs)
+                if (
+                        mode == 'a'
+                        and _resolve_path(path_self.parent) == resolved_runs_dir
+                        and path_self.suffix == '.jsonl'
+                ):
+                    return self._gate.wrap(fh, path_self)
+                return fh
+
+            stack.enter_context(patch.object(Path, 'open', _patched_open))
+            stack.callback(self._gate.disarm)
+
+            writer = TraceWriter(
+                runs_dir,
+                max_queue_size=max_queue_size,
+                max_files=None,
+                ttl_days=None,
+                max_file_bytes=64 * 1024,
+            )
+            stack.callback(writer.close, 5.0)
+        except BaseException:
+            stack.close()
+            raise
+
+        self._stack = stack
+        self._runs_dir = runs_dir
+        self._caught_warnings = caught_warnings
+        self._writer = writer
+        self._tight_caps = {
+            agent: (
+                    measure_trace_record_bytes(agent_name=agent, enter_context=True)
+                    + measure_trace_record_bytes(lambda tr: _emit_tool(tr, 'evt', step=99), agent_name=agent) * 2
+            )
+            for agent in (None, 'agent_a', 'agent_b')
+        }
 
     @rule(
         target=traces,
@@ -341,7 +380,8 @@ class TraceWriterStateMachine(RuleBasedStateMachine):
     def open_trace(self, agent_name: str | None, tight_cap: bool, enter_context: bool) -> Any:
         """Open a new Trace (which may degrade to no-op if the queue is saturated or writer is closed)."""
         assert self._writer is not None
-        cap_bytes = 450 if tight_cap else self._writer.max_file_bytes
+        tight_cap_bytes = self._tight_caps[agent_name]
+        cap_bytes = tight_cap_bytes if tight_cap else self._writer.max_file_bytes
         trace = Trace(self._writer, agent_name=agent_name, max_file_bytes=cap_bytes)
 
         if trace.path is None:
@@ -356,6 +396,7 @@ class TraceWriterStateMachine(RuleBasedStateMachine):
             path=trace.path,
             agent_name=agent_name,
             max_file_bytes=cap_bytes,
+            oversized_pad_len=tight_cap_bytes,
         )
         if enter_context:
             trace.__enter__()
@@ -372,15 +413,12 @@ class TraceWriterStateMachine(RuleBasedStateMachine):
         assert self._writer is not None
         spec = self._specs[run_id]
         if spec.trace.closed or spec.trace._capped:
-            spec.trace._write({'t': 'evt', 'seq': 999_999})
+            _emit_tool(spec.trace, 'evt', step=999_999)
             return
 
         writer_was_open = not self._writer.closed
-        rec: dict[str, Any] = {'t': 'evt', 'seq': spec.next_seq}
-        if oversized:
-            rec['pad'] = 'x' * 460
-
-        spec.trace._write(rec)
+        tool_name = f'oversized_{"x" * spec.oversized_pad_len}' if oversized else 'evt'
+        _emit_tool(spec.trace, tool_name, step=spec.next_seq)
 
         if spec.trace._capped:
             if writer_was_open:
@@ -463,8 +501,9 @@ class TraceWriterStateMachine(RuleBasedStateMachine):
                 assert self._writer._close_count == 0
                 assert not self._writer._queue
 
-            on_disk = set(self._runs_dir.glob('*.jsonl'))
-            assert {spec.path for spec in self._specs.values()} == on_disk
+            if self._runs_dir is not None:
+                on_disk = set(self._runs_dir.glob('*.jsonl'))
+                assert {spec.path for spec in self._specs.values()} == on_disk
 
             for spec in self._specs.values():
                 raw_lines = [
@@ -475,12 +514,12 @@ class TraceWriterStateMachine(RuleBasedStateMachine):
                 assert all(r['run_id'] == spec.run_id for r in records)
                 assert all(r['schema_version'] == TRACE_SCHEMA_VERSION for r in records)
 
-                regular = [r for r in records if r['t'] in ('start', 'evt')]
-                evts = [r for r in records if r['t'] == 'evt']
+                regular = [r for r in records if r['t'] in ('start', 'tool')]
+                evts = [r for r in records if r['t'] == 'tool']
                 drop_indices = [idx for idx, r in enumerate(records) if r['t'] == 'records_dropped']
                 trunc_indices = [idx for idx, r in enumerate(records) if r['t'] == 'truncated_at_bytes']
 
-                seqs = [r['seq'] for r in evts]
+                seqs = [r['step'] for r in evts]
                 assert seqs == sorted(seqs)
                 assert len(seqs) == len(set(seqs))
                 assert all(r['agent'] == spec.agent_name for r in regular)
@@ -504,13 +543,16 @@ class TraceWriterStateMachine(RuleBasedStateMachine):
                     assert len(regular) + run_dropped == spec.sent_events
         finally:
             self._gate.disarm()
-            self._open_patcher.stop()
+            for spec in self._specs.values():
+                spec.trace.close()
+            if self._writer is not None:
+                self._writer.close(timeout=5.0)
             self._specs.clear()
             self._writer = None
-            self._tmp_dir.cleanup()
-            gc.collect()
-            gc.collect()
-            self._warnings_cm.__exit__(None, None, None)
+            self._runs_dir = None
+            if self._stack is not None:
+                self._stack.close()
+                self._stack = None
 
         leaked_warnings = [
             w for w in self._caught_warnings if issubclass(w.category, ResourceWarning)

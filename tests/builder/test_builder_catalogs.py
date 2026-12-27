@@ -1,5 +1,6 @@
 """Unit tests for det_spine.builder catalog resolution, duplicate checks, and tool name collisions."""
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -21,8 +22,17 @@ def _ok_rule(_answer: str) -> tuple[bool, str]:
     return True, 'ok'
 
 
+def _make_counting_model_factory() -> tuple[Callable[[Any], Any], list[int]]:
+    calls: list[int] = []
+
+    def _factory(_m: Any) -> Any:
+        calls.append(1)
+        return make_text_model('ok')
+
+    return _factory, calls
+
+
 def test_select_tools_none_empty_and_whitelist_order() -> None:
-    """None returns catalog by identity, empty whitelists return [], and non-empty whitelists preserve exact order."""
     ta, tb, tc = make_tool('alpha'), make_tool('beta'), make_tool('gamma')
     catalog = [ta, tb, tc]
     available = {'alpha': ta, 'beta': tb, 'gamma': tc}
@@ -53,7 +63,6 @@ def test_select_tools_none_empty_and_whitelist_order() -> None:
 
 
 def test_select_toolsets_empty_and_preserves_requested_order() -> None:
-    """Empty requested_toolsets returns [], and non-empty tuples resolve in exact requested order."""
     ts_a = Toolset.static('ts_a', [make_tool('a1')])
     ts_b = Toolset.static('ts_b', [make_tool('b1')])
 
@@ -66,7 +75,6 @@ def test_select_toolsets_empty_and_preserves_requested_order() -> None:
 
 
 def test_select_postcondition_none_and_resolution() -> None:
-    """requested_postcondition=None returns None; sync, async, and PostconditionSpec rules resolve by identity."""
     spec = PostconditionSpec(fn=async_verifier, name='async_spec', timeout_seconds=1.0)
     available = {
         'valid_json': _ok_rule,
@@ -201,17 +209,12 @@ def test_build_agent_services_unknown_catalog_reference_fails_fast_before_model_
 ) -> None:
     """Unknown tools, toolsets, and postconditions fail fast in both entrypoints with config_source before model_factory."""
     source_path = Path('/cfg/agents.yaml')
-    factory_calls = 0
-
-    def _forbidden_factory(_m: Any) -> Any:
-        nonlocal factory_calls
-        factory_calls += 1
-        return make_text_model('ok')
+    model_factory, factory_calls = _make_counting_model_factory()
 
     with pytest.raises(ValueError) as exc_direct:
         build_agent_services(
             {'etl_agent': make_agent_config(**config_overrides)},
-            model_factory=_forbidden_factory,
+            model_factory=model_factory,
             trace_writer=None,
             max_concurrent_runs=1,
             config_source=source_path,
@@ -221,13 +224,13 @@ def test_build_agent_services_unknown_catalog_reference_fails_fast_before_model_
     assert str(exc_direct.value) == (
         f"{source_path}: agent 'etl_agent' requests unknown {kind} {expected_unknown}; available: []"
     )
-    assert factory_calls == 0
+    assert factory_calls == []
 
     yaml_path = write_agents_yaml(tmp_path, agent_name='etl_agent', **config_overrides)
     with pytest.raises(ValueError) as exc_yaml:
         build_agent_services_from_yaml(
             yaml_path,
-            model_factory=_forbidden_factory,
+            model_factory=model_factory,
             trace_writer=None,
             max_concurrent_runs=1,
             **yaml_builder_kwargs,
@@ -237,11 +240,10 @@ def test_build_agent_services_unknown_catalog_reference_fails_fast_before_model_
         f"{yaml_path}: agent 'etl_agent' requests unknown {kind} {expected_unknown}; "
         f'available: {expected_yaml_avail}'
     )
-    assert factory_calls == 0
+    assert factory_calls == []
 
 
 def test_build_agent_services_rejects_duplicate_names_in_tools_and_toolsets_catalogs() -> None:
-    """Duplicate tool or toolset names in provided catalogs fail fast during catalog indexing."""
     with pytest.raises(ValueError, match="Duplicate tool name in catalog: 'same_tool'"):
         build_agent_services(
             {'default_agent': make_agent_config()},
@@ -266,18 +268,13 @@ def test_build_agent_services_rejects_duplicate_names_in_tools_and_toolsets_cata
 def test_build_agent_services_rejects_tool_name_collisions_across_native_and_toolsets() -> None:
     """Duplicate tool names across native tools and toolsets (or across two selected toolsets) fail fast with config_source."""
     source_path = Path('/cfg/agents.yaml')
-    factory_calls = 0
-
-    def _counting_factory(_m: Any) -> Any:
-        nonlocal factory_calls
-        factory_calls += 1
-        return make_text_model('ok')
+    model_factory, factory_calls = _make_counting_model_factory()
 
     ts_a = Toolset.static('ts_a', [make_tool('a1')])
     with pytest.raises(ValueError) as exc_native:
         build_agent_services(
             {'ag': make_agent_config(tools=['a1'], toolsets=['ts_a'])},
-            model_factory=_counting_factory,
+            model_factory=model_factory,
             trace_writer=None,
             tools=[make_tool('a1')],
             toolsets=[ts_a],
@@ -293,7 +290,7 @@ def test_build_agent_services_rejects_tool_name_collisions_across_native_and_too
     with pytest.raises(ValueError) as exc_between_toolsets:
         build_agent_services(
             {'ag': make_agent_config(tools=[], toolsets=['ts_first', 'ts_second'])},
-            model_factory=_counting_factory,
+            model_factory=model_factory,
             trace_writer=None,
             tools=[],
             toolsets=[ts_first, ts_second],
@@ -302,7 +299,7 @@ def test_build_agent_services_rejects_tool_name_collisions_across_native_and_too
     assert str(exc_between_toolsets.value) == (
         "agent 'ag' has duplicate tool name 'shared' across tools and toolset 'ts_second'."
     )
-    assert factory_calls == 0
+    assert factory_calls == []
 
 
 @pytest.mark.parametrize(
@@ -329,12 +326,7 @@ def test_build_agent_services_two_phase_validation_skips_model_factory_and_warni
         expected_match: str,
 ) -> None:
     """When a later agent fails validation or ToolRegistry setup, model_factory and startup warnings are not triggered for earlier agents."""
-    factory_calls = 0
-
-    def _forbidden_factory(_m: Any) -> Any:
-        nonlocal factory_calls
-        factory_calls += 1
-        return make_text_model('ok')
+    model_factory, factory_calls = _make_counting_model_factory()
 
     def _sync_fn(value: str = 'ok') -> str:
         return value
@@ -348,7 +340,7 @@ def test_build_agent_services_two_phase_validation_skips_model_factory_and_warni
         with pytest.raises(expected_exc, match=expected_match):
             build_agent_services(
                 configs,
-                model_factory=_forbidden_factory,
+                model_factory=model_factory,
                 provider='UnrecognizedGW',
                 trace_writer=None,
                 tools=[
@@ -360,5 +352,5 @@ def test_build_agent_services_two_phase_validation_skips_model_factory_and_warni
                 max_concurrent_runs=1,
             )
 
-    assert factory_calls == 0
+    assert factory_calls == []
     assert [r for r in caplog.records if r.levelno == logging.WARNING] == []

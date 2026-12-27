@@ -1,12 +1,20 @@
 """CI concurrent stress test for AgentService + PydanticAgentRunner + TraceWriter."""
 import asyncio
+import contextlib
 import json
 import re
 import time
 from pathlib import Path
 
 import pytest
-from _testing import EchoArgs, assert_free_slots, assert_no_resource_warnings, make_agent_config, user_msg
+from _testing import (
+    EchoArgs,
+    assert_free_slots,
+    assert_no_resource_warnings,
+    make_agent_config,
+    percentile,
+    user_msg,
+)
 from contract._driver import assert_zero_pii, extract_user_prompts
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
@@ -57,11 +65,15 @@ async def test_concurrent_stress_storm_preserves_invariants(
     total_tasks = waves * tasks_per_wave
     max_concurrent = 8
     max_files = 6
+    min_queue_timeouts = max_concurrent * 4
 
     observed_run_ids: dict[str, list[str]] = {}
     tool_flaky_seen: set[str] = set()
     model_attempts: dict[str, int] = {}
     parallel_completed_tools: dict[str, int] = {}
+    held_first_wave: set[str] = set()
+    release_first_wave = asyncio.Event()
+    timed_out_seen = 0
 
     def _record_context_run_id(req_id: str) -> None:
         bound = get_current_run_id()
@@ -114,6 +126,17 @@ async def test_concurrent_stress_storm_preserves_invariants(
             _record_context_run_id(req_id)
             attempt = model_attempts.get(req_id, 0) + 1
             model_attempts[req_id] = attempt
+            if (
+                    attempt == 1
+                    and not release_first_wave.is_set()
+                    and req_id not in held_first_wave
+                    and len(held_first_wave) < max_concurrent
+            ):
+                held_first_wave.add(req_id)
+                # Hold initial slots past queue_timeout_seconds until queue saturation is observed,
+                # making timeout coverage independent of host CPU speed.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(release_first_wave.wait(), timeout=2.0)
             await asyncio.sleep(0)
             _record_context_run_id(req_id)
 
@@ -281,6 +304,7 @@ async def test_concurrent_stress_storm_preserves_invariants(
                     profiles = tuple(_EXPECTED_ATTEMPTS)
 
                     async def _launch(idx: int) -> tuple[str, str, AgentResult, float]:
+                        nonlocal timed_out_seen
                         req_id = f'r{idx:03d}'
                         profile = profiles[idx % len(profiles)]
                         if profile == 'finalize':
@@ -291,7 +315,13 @@ async def test_concurrent_stress_storm_preserves_invariants(
                             svc = services['verified_agent']
                         prompt = f'[req:{req_id}|profile:{profile}] SECRET-USER-PROMPT-{req_id}'
                         started_at = time.perf_counter()
-                        res = await svc.run([user_msg(prompt)])
+                        try:
+                            res = await svc.run([user_msg(prompt)])
+                        except AgentQueueTimeoutError:
+                            timed_out_seen += 1
+                            if timed_out_seen >= min_queue_timeouts:
+                                release_first_wave.set()
+                            raise
                         elapsed = time.perf_counter() - started_at
                         return req_id, profile, res, elapsed
 
@@ -328,7 +358,7 @@ async def test_concurrent_stress_storm_preserves_invariants(
     assert len(completed) > max_files, (
         f'Expected more completed tasks than max_files ({len(completed)} <= {max_files})'
     )
-    assert timed_out >= max_concurrent * 4, (
+    assert timed_out >= min_queue_timeouts, (
         f'Too few queue timeouts ({timed_out}/{total_tasks}): queue never saturated'
     )
     assert len(completed) + timed_out == total_tasks
@@ -421,10 +451,10 @@ async def test_concurrent_stress_storm_preserves_invariants(
 
     in_slot_durations = sorted(res.seconds for _, _, res, _ in completed)
     e2e_durations = sorted(elapsed for _, _, _, elapsed in completed)
-    in_slot_p50 = in_slot_durations[len(in_slot_durations) // 2]
-    in_slot_p95 = in_slot_durations[int(len(in_slot_durations) * 0.95)]
-    e2e_p50 = e2e_durations[len(e2e_durations) // 2]
-    e2e_p95 = e2e_durations[int(len(e2e_durations) * 0.95)]
+    in_slot_p50 = percentile(in_slot_durations, 0.50)
+    in_slot_p95 = percentile(in_slot_durations, 0.95)
+    e2e_p50 = percentile(e2e_durations, 0.50)
+    e2e_p95 = percentile(e2e_durations, 0.95)
     print(
         f'\n[stress] completed={len(completed)} traced={len(trace_paths)} '
         f'evicted={len(missing_paths)} timed_out={timed_out} '

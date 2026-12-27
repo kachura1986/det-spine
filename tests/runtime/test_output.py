@@ -1,14 +1,11 @@
-"""Unit tests for response normalization, usage extraction, retry-observation handoff, and async postcondition timeouts in det_spine.runtime.output."""
+"""Unit tests for response normalization, usage extraction, and output validation in det_spine.runtime.output."""
 import asyncio
-import gc
 import logging
-import warnings
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from _testing import async_verifier, make_budget_limits, make_run_deps, make_task, make_text_model
-from pydantic_ai import ModelRetry
+from _testing import assert_no_resource_warnings, async_verifier, make_budget_limits, make_run_deps, make_task
 from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
@@ -17,7 +14,6 @@ from pydantic_ai.messages import (
 )
 
 from det_spine import (
-    AgentPolicy,
     Budget,
     IncompleteReason,
     Reply,
@@ -26,12 +22,12 @@ from det_spine import (
     Trace,
     TraceWriter,
 )
+from det_spine._context import bind_run_id
 from det_spine.domain import PostconditionSpec
 from det_spine.runtime._internal import _PostconditionAbort, _TerminationAbort
-from det_spine.runtime.history import is_discarded_model_response, messages_to_canonical_history
+from det_spine.runtime.history import messages_to_canonical_history
 from det_spine.runtime.instrumentation import (
     _DISCARDED_RESPONSE_SENTINEL,
-    InstrumentedModel,
     _discarded_model_response,
 )
 from det_spine.runtime.output import (
@@ -44,6 +40,7 @@ from det_spine.runtime.output import (
 # ---------------------------------------------------------------------------
 # normalize_model_response: finish_reason mapping and ThinkingPart ordering
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize(
     ('finish_reason', 'provider_details', 'expected_incomplete'),
@@ -369,114 +366,47 @@ def test_extract_response_usage_rejects_invalid_fallback_cost(bad_cost: Any) -> 
         )
 
 
-# ---------------------------------------------------------------------------
-# _handle_no_progress -> pending_retry_observation -> validate_output
-# ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize(
-    ('reply', 'tool_calls', 'expected_observation'),
-    [
-        (
-                Reply(text='partial draft', incomplete_reason=IncompleteReason.MAX_OUTPUT_TOKENS, reasoning_tokens=0),
-                [],
-                (
-                        '[observation] Previous response was truncated at max_output_tokens and discarded. '
-                        'Rewrite the complete response much more concisely, or issue fewer/smaller tool calls.'
-                ),
-        ),
-        (
-                Reply(text='   ', incomplete_reason=IncompleteReason.MAX_OUTPUT_TOKENS, reasoning_tokens=128),
-                [],
-                (
-                        '[observation] Previous response was truncated at max_output_tokens and discarded. '
-                        'Rewrite the complete response much more concisely, or issue fewer/smaller tool calls. '
-                        'Keep internal reasoning brief so tokens remain for the final response.'
-                ),
-        ),
-        (
-                Reply(text='partial', incomplete_reason=IncompleteReason.UNKNOWN),
-                [],
-                (
-                        '[observation] Previous response was incomplete (unknown) and discarded. '
-                        'Provide a complete, concise final answer or choose a tool.'
-                ),
-        ),
-        (
-                Reply(text='fragment', incomplete_reason=IncompleteReason.ERROR),
-                [],
-                (
-                        '[observation] Previous response was incomplete (error) and discarded. '
-                        'Provide a complete, concise final answer or choose a tool.'
-                ),
-        ),
-        (
-                Reply(text=''),
-                [
-                    {'id': 'c1', 'name': 'echo', 'arguments': {}},
-                    {'id': 'c2', 'name': 'echo', 'arguments': {}},
-                    {'id': 'c3', 'name': 'echo', 'arguments': {}},
-                ],
-                '[observation] Too many tool calls in one step (3 > 2). Issue at most 2 tool calls per step.',
-        ),
-        (
-                Reply(text='   '),
-                [],
-                '[observation] Empty response. Choose a tool or provide a final answer.',
-        ),
-    ],
-    ids=[
-        'max_output_tokens_with_text',
-        'max_output_tokens_reasoning_only',
-        'incomplete_unknown',
-        'incomplete_error',
-        'tool_fanout_exceeded',
-        'empty_reply',
-    ],
-)
-async def test_handle_no_progress_handoff_via_pending_retry_observation_to_validate_output(
-        reply: Reply,
-        tool_calls: list[dict[str, Any]],
-        expected_observation: str,
+def test_extract_response_usage_fallback_cost_exception_logs_debug_and_lookup_error_stays_silent(
+        caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """_handle_no_progress formats pending_retry_observation and validate_output raises ModelRetry then clears it."""
-    policy = AgentPolicy(empty_limit=2, repeat_limit=3, max_tool_calls_per_step=2)
-    dummy_model = make_text_model('ok', model_name='dummy', repeat_last=True)
-    deps, trace = make_run_deps(policy=policy, max_steps=4, max_tokens=5000, steps=1)
+    """Unexpected response.cost() exception logs at DEBUG with exc_info and run_id, while LookupError stays silent."""
+    usage_obj = SimpleNamespace(input_tokens=10, output_tokens=5, details={})
 
-    with trace:
-        instrumented = InstrumentedModel(dummy_model, deps)
-        discarded = instrumented._handle_no_progress(
-            ModelResponse(parts=[TextPart(content='raw')]),
-            reply,
-            tool_calls,  # type: ignore[arg-type]
-        )
+    # (A) LookupError (unknown model in genai-prices) silently falls back to cost=0.0
+    lookup_response = SimpleNamespace(
+        usage=usage_obj,
+        cost=lambda: (_ for _ in ()).throw(LookupError('unknown model')),
+    )
+    with bind_run_id('run-cost-lookup'):
+        with caplog.at_level(logging.DEBUG, logger='det_spine.runtime.output'):
+            lookup_extracted = extract_response_usage(lookup_response, tariff=None)  # type: ignore[arg-type]
 
-        assert discarded is not None
-        assert is_discarded_model_response(discarded) is True
-        if reply.incomplete_reason is IncompleteReason.MAX_OUTPUT_TOKENS:
-            assert deps.progress.consecutive_no_progress_steps == 0
-            assert deps.progress.truncation_steps_since_progress == 1
-        else:
-            assert deps.progress.consecutive_no_progress_steps == 1
-            assert deps.progress.truncation_steps_since_progress == 0
-        assert deps.progress.pending_retry_observation == expected_observation
+    assert lookup_extracted.cost == 0.0
+    assert caplog.records == []
 
-        with pytest.raises(ModelRetry) as exc_info:
-            await validate_output(SimpleNamespace(deps=deps), '__det_spine_discarded__')  # type: ignore[arg-type]
+    # (B) Unexpected exception from response.cost() falls back to cost=0.0 and logs DEBUG with exc_info
+    unexpected_response = SimpleNamespace(
+        usage=usage_obj,
+        cost=lambda: (_ for _ in ()).throw(RuntimeError('pricing table broken')),
+    )
+    with bind_run_id('run-cost-unexpected'):
+        with caplog.at_level(logging.DEBUG, logger='det_spine.runtime.output'):
+            unexpected_extracted = extract_response_usage(unexpected_response, tariff=None)  # type: ignore[arg-type]
 
-        assert exc_info.value.message == expected_observation
-        assert deps.progress.pending_retry_observation is None
+    assert unexpected_extracted.cost == 0.0
+    assert len(caplog.records) == 1
+    rec = caplog.records[0]
+    assert rec.levelno == logging.DEBUG
+    assert 'Failed to compute fallback model cost via response.cost().' in rec.message
+    assert rec.run_id == 'run-cost-unexpected'
+    assert rec.exc_info is not None
+    assert rec.exc_info[0] is RuntimeError
+    assert str(rec.exc_info[1]) == 'pricing table broken'
 
-        # A subsequent valid reply resets no-progress tracking and clears any stale pending observation
-        deps.progress.pending_retry_observation = 'stale'
-        assert instrumented._handle_no_progress(
-            ModelResponse(parts=[TextPart(content='valid answer')]),
-            Reply(text='valid answer'),
-            [],
-        ) is None
-        assert deps.progress.consecutive_no_progress_steps == 0
-        assert deps.progress.truncation_steps_since_progress == 0
-        assert deps.progress.pending_retry_observation is None
+
+# ---------------------------------------------------------------------------
+# validate_output: discarded-placeholder guard, async postcondition, nested timeouts, cancellation
+# ---------------------------------------------------------------------------
 
 
 async def test_validate_output_blocks_leaked_discarded_placeholder_but_allows_literal_sentinel_text(
@@ -522,58 +452,6 @@ async def test_validate_output_blocks_leaked_discarded_placeholder_but_allows_li
     assert [r for r in caplog.records if getattr(r, 'error_code', None) == 'discarded_response_leak'] == []
     assert not any(r.get('message') == 'discarded_response_leak' for r in trace_ok.records())
 
-
-@pytest.mark.parametrize('empty_limit', [1, 2], ids=['empty_1', 'empty_2'])
-@pytest.mark.parametrize('truncation_limit', [0, 1, 3], ids=['trunc_0', 'trunc_1', 'trunc_3'])
-@pytest.mark.parametrize('order', ['empty_then_trunc', 'trunc_then_empty'])
-def test_handle_no_progress_mixed_empty_and_truncation_series_use_independent_counters(
-        empty_limit: int,
-        truncation_limit: int,
-        order: str,
-) -> None:
-    """Mixed empty*N + trunc*M and trunc*M + empty*N series keep empty_limit and truncation_limit counters independent."""
-    policy = AgentPolicy(
-        empty_limit=empty_limit,
-        truncation_limit=truncation_limit,
-        repeat_limit=3,
-        finalize_on_max_steps=True,
-    )
-    dummy_model = make_text_model('ok', model_name='dummy', repeat_last=True)
-    raw_response = ModelResponse(parts=[TextPart(content='raw')])
-    empty_reply = Reply(text='   ')
-    trunc_reply = Reply(text='partial draft', incomplete_reason=IncompleteReason.MAX_OUTPUT_TOKENS)
-
-    if order == 'empty_then_trunc':
-        replies = [empty_reply] * empty_limit + [trunc_reply] * (truncation_limit + 1)
-        expected_reason = TerminationReason.OUTPUT_TRUNCATED
-    else:
-        replies = [trunc_reply] * truncation_limit + [empty_reply] * (empty_limit + 1)
-        expected_reason = TerminationReason.NO_PROGRESS
-
-    expected_steps = empty_limit + truncation_limit + 1
-    deps, trace = make_run_deps(policy=policy, max_steps=10)
-    budget = deps.budget
-
-    with trace:
-        instrumented = InstrumentedModel(dummy_model, deps)
-
-        for idx, reply in enumerate(replies[:-1], start=1):
-            budget.steps = idx
-            discarded = instrumented._handle_no_progress(raw_response, reply, [])
-            assert discarded is not None
-            assert is_discarded_model_response(discarded) is True
-
-        budget.steps = expected_steps
-        with pytest.raises(_TerminationAbort) as exc_info:
-            instrumented._handle_no_progress(raw_response, replies[-1], [])
-
-    assert exc_info.value.reason is expected_reason
-    assert budget.steps == expected_steps
-
-
-# ---------------------------------------------------------------------------
-# validate_output: async postcondition, nested timeouts, cancellation, stray coroutine
-# ---------------------------------------------------------------------------
 
 async def test_validate_output_async_preflight_budget_time_skips_verifier(
         monkeypatch: pytest.MonkeyPatch,
@@ -723,16 +601,12 @@ async def test_validate_output_propagates_cancelled_error_and_closes_unexpected_
         postcondition_name='sneaky_rule',
         budget_limits=limits,
     )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+    with assert_no_resource_warnings(categories=(ResourceWarning, RuntimeWarning)):
         with Trace(trace_writer) as tr_sneaky:
             deps_sneaky, _ = make_run_deps(task=task_sneaky, trace=tr_sneaky, steps=1, empty_limit=2, repeat_limit=2)
             with pytest.raises(_PostconditionAbort) as exc_sneaky:
                 await validate_output(SimpleNamespace(deps=deps_sneaky), 'candidate-sneaky')  # type: ignore[arg-type]
-        gc.collect()
-        gc.collect()
 
-    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert exc_sneaky.value.answer == 'candidate-sneaky'
     recs = tr_sneaky.records()
     pc_err = [r for r in recs if r.get('kind') == 'postcondition_error']

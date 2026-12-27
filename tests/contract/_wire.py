@@ -11,8 +11,7 @@ from det_spine import create_openai_chat_model, create_openai_responses_model
 
 def _wire_payload(
         *,
-        output: list[dict[str, Any]] | None = None,
-        text: str = 'hello wire',
+        output: list[dict[str, Any]],
         status: str = 'completed',
         incomplete_details: dict[str, Any] | None = None,
         in_tokens: int = 20,
@@ -20,19 +19,6 @@ def _wire_payload(
         reasoning_tokens: int = 0,
 ) -> dict[str, Any]:
     """Build a schema-complete OpenAI Responses API payload validated against openai.types.responses.Response."""
-    resolved_output = (
-        output
-        if output is not None
-        else [
-            {
-                'type': 'message',
-                'id': 'msg_1',
-                'role': 'assistant',
-                'status': status,
-                'content': [{'type': 'output_text', 'text': text, 'annotations': []}],
-            },
-        ]
-    )
     payload: dict[str, Any] = {
         'id': 'res_wire_1',
         'object': 'response',
@@ -63,7 +49,7 @@ def _wire_payload(
             'output_tokens_details': {'reasoning_tokens': reasoning_tokens},
             'total_tokens': in_tokens + out_tokens,
         },
-        'output': resolved_output,
+        'output': output,
     }
     Response.model_validate(payload)
     return payload
@@ -288,16 +274,16 @@ class WireDialect:
         return {t['function']['name']: t['function'] for t in body['tools']}
 
 
-RESPONSES_DIALECT = WireDialect(
+_RESPONSES_DIALECT = WireDialect(
     name='responses',
     path='/v1/responses',
     max_tokens_key='max_output_tokens',
     build_model=create_openai_responses_model,
 )
-CHAT_DIALECT = WireDialect(
+_CHAT_DIALECT = WireDialect(
     name='chat',
     path='/v1/chat/completions',
     max_tokens_key='max_completion_tokens',
     build_model=create_openai_chat_model,
 )
-DIALECTS = (RESPONSES_DIALECT, CHAT_DIALECT)
+DIALECTS = (_RESPONSES_DIALECT, _CHAT_DIALECT)

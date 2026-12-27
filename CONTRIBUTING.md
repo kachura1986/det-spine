@@ -108,7 +108,8 @@ Changes to `src/det_spine/` must preserve the following contracts (enforced by
    - [ADR 0004: External Durable Orchestration](./docs/adr/0004-external-durable-orchestration.md)
    - [ADR 0005: PydanticAI Integration Contract](./docs/adr/0005-pydantic-ai-integration-contract.md)
      — when upgrading `pydantic-ai-slim`, verify all canary tests in
-     `tests/runtime/test_external_agent.py` and `tests/runtime/test_errors.py`.
+     `tests/runtime/test_external_agent.py`, `tests/runtime/test_models.py`,
+     `tests/runtime/test_toolset.py`, and `tests/runtime/test_errors.py`.
 
 ## Contract Evolution & Documentation
 

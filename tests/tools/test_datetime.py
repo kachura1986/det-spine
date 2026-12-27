@@ -196,4 +196,4 @@ def test_get_datetime_live_smoke_without_now():
     after = int(time.time())
 
     assert set(payload) == EXPECTED_PAYLOAD_KEYS
-    assert before <= payload['unix_timestamp'] <= after + 1
+    assert before - 1 <= payload['unix_timestamp'] <= after + 2

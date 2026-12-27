@@ -1,5 +1,8 @@
 """Unit tests for the PydanticAI retry classifier adapter (det_spine.runtime.errors)."""
+import importlib.util
 import inspect
+import sys
+from types import ModuleType
 from typing import Any
 
 import httpx2
@@ -13,8 +16,9 @@ from pydantic_ai.exceptions import (
     ModelRateLimitError,
 )
 
+import det_spine.runtime.errors as runtime_errors_mod
 from det_spine.providers import RetryDecision
-from det_spine.runtime.errors import classify_pydantic_llm_error
+from det_spine.runtime.errors import _inspect_pydantic_exception, classify_pydantic_llm_error
 
 # ---------------------------------------------------------------------------
 # Canary contract for PydanticAI exception classes, signatures, and attributes
@@ -179,13 +183,15 @@ def test_pydantic_model_http_error_delegates_to_classify_retry() -> None:
         provider='openai',
     ) is False
 
-    # Synthetic subclass exercising the optional provider_retry_hint=False veto attribute
+    # Synthetic subclass exercising the optional provider_retry_hint=False veto attribute directly in the adapter
+    # (classify_retry short-circuits provider_retry_hint=False in step 1 before invoking node_inspector)
     class _HintedHTTPError(ModelHTTPError):
         @property
         def provider_retry_hint(self) -> bool:
             return False
 
     hint_429 = _HintedHTTPError(status_code=429, model_name='gpt-4o-mini', body='rate limit')
+    assert _inspect_pydantic_exception(hint_429) is RetryDecision.NO_RETRY
     assert classify_pydantic_llm_error(hint_429, provider='openai') is False
 
 
@@ -203,3 +209,32 @@ def test_global_veto_from_pydantic_read_phase_beats_sibling_429_and_connect() ->
 
     exc_429 = with_context(_FakeAPIStatusError(429), read_phase_exc)
     assert classify_pydantic_llm_error(exc_429, provider='openai', provider_rules=always_retry) is False
+
+
+# ---------------------------------------------------------------------------
+# Missing pydantic_ai.exceptions ImportError diagnostics
+# ---------------------------------------------------------------------------
+
+def test_runtime_errors_import_error_diagnostic_when_pydantic_exceptions_missing(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loading det_spine.runtime.errors without required pydantic_ai.exceptions classes raises a diagnostic ImportError."""
+    spec = importlib.util.spec_from_file_location(
+        '_det_spine_runtime_errors_missing_exceptions',
+        runtime_errors_mod.__file__,
+    )
+    assert spec is not None and spec.loader is not None
+    isolated_mod = importlib.util.module_from_spec(spec)
+
+    monkeypatch.setitem(sys.modules, 'pydantic_ai.exceptions', ModuleType('pydantic_ai.exceptions'))
+
+    with pytest.raises(ImportError) as exc_info:
+        spec.loader.exec_module(isolated_mod)
+
+    msg = str(exc_info.value)
+    assert 'pydantic-ai-slim[openai]>=2.73.0,<3.0.0' in msg
+    assert 'ModelConnectionError' in msg
+    assert 'ModelQuotaExceededError' in msg
+    assert 'ModelRateLimitError' in msg
+    assert 'docs/adr/0005-pydantic-ai-integration-contract.md' in msg
+    assert isinstance(exc_info.value.__cause__, ImportError)

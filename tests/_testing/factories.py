@@ -12,6 +12,7 @@ from det_spine import (
     PostconditionInput,
     Task,
     Tool,
+    ToolRegistry,
     ToolSearchEntry,
     ToolSelectContext,
     Trace,
@@ -19,8 +20,10 @@ from det_spine import (
 
 if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryContent, ModelRequest, ModelResponse
+    from pydantic_ai.models import Model
     from pydantic_ai.models.function import FunctionModel
 
+    from det_spine.runtime import PydanticAgentRunner
     from det_spine.runtime.deps import LLMRunConfig, PydanticRunDeps, StepProgressState, ToolRunState
 
 
@@ -218,6 +221,38 @@ def make_tool(name: str = 'echo', **kwargs: Any) -> Tool:
     }
     defaults.update(kwargs)
     return Tool(name=name, **defaults)
+
+
+def make_pydantic_runner(
+        model: 'Model | None' = None,
+        **overrides: Any,
+) -> 'PydanticAgentRunner':
+    """Build a :class:`~det_spine.runtime.PydanticAgentRunner` with sensible test defaults."""
+    from det_spine.runtime import build_pydantic_runner
+
+    resolved_model = model if model is not None else make_text_model('ok', repeat_last=True)
+    tools = overrides.pop('tools', [])
+    toolsets = overrides.get('toolsets', ())
+    if 'registry' in overrides:
+        registry = overrides.pop('registry')
+    else:
+        all_tools = [*tools, *(t for ts in toolsets for t in ts.tools)]
+        registry = (
+            ToolRegistry(all_tools, default_timeout_seconds=5.0, max_output_chars=1000)
+            if all_tools
+            else ToolRegistry([])
+        )
+    policy = overrides.pop('policy', AgentPolicy(empty_limit=2, repeat_limit=2))
+    max_steps = overrides.pop('max_steps', 2)
+
+    return build_pydantic_runner(
+        model=resolved_model,
+        tools=tools,
+        registry=registry,
+        policy=policy,
+        max_steps=max_steps,
+        **overrides,
+    )
 
 
 def sample_search_entries() -> list[ToolSearchEntry]:

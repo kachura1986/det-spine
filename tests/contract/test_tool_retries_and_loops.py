@@ -1,6 +1,7 @@
 """Contract tests for partial-failure recovery, Retry-After, per-tool timeouts, ToolDomainError, failed_actions, and repeat_limit."""
 import asyncio
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -10,6 +11,7 @@ from _testing import EchoArgs, failing_tool, make_agent_config
 from contract._driver import ScriptStep, assert_zero_pii, run_contract_scenario
 from pydantic import BaseModel, ConfigDict
 from pydantic_ai.messages import (
+    ModelMessage,
     ModelRequest,
     RetryFeedbackPart,
     ToolReturnPart,
@@ -39,6 +41,17 @@ class _RateLimitedToolError(Exception):
         super().__init__('too many requests')
         self.status_code = 429
         self.response = SimpleNamespace(status_code=429, headers={'Retry-After': retry_after})
+
+
+def _has_tool_retry_feedback(messages: Sequence[ModelMessage]) -> bool:
+    """Return True if ``messages`` contains a RetryFeedbackPart or retried ToolReturnPart."""
+    return any(
+        isinstance(part, RetryFeedbackPart)
+        or (isinstance(part, ToolReturnPart) and getattr(part, 'outcome', None) == 'retried')
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -310,17 +323,7 @@ async def test_tool_domain_error_retryable_uses_model_retry_without_caching_and_
     assert invocations == 2
     assert_zero_pii(raw_trace, [secret_msg, 'SKU-1'])
 
-    req_parts = [
-        part
-        for msg in spy.messages[1]
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-    ]
-    assert any(
-        isinstance(part, RetryFeedbackPart)
-        or (isinstance(part, ToolReturnPart) and getattr(part, 'outcome', None) == 'retried')
-        for part in req_parts
-    )
+    assert _has_tool_retry_feedback(spy.messages[1])
     second_msgs = messages_to_canonical_history(spy.messages[1])
     tool_outputs = [str(m.get('content') or '') for m in second_msgs if m.get('role') == 'tool']
     assert any('Retry after 1.5 sec.' in out for out in tool_outputs)
@@ -434,49 +437,73 @@ async def test_retryable_tool_errors_use_model_retry_semantics(
     )
 
     assert res.reason is TerminationReason.DONE_UNVERIFIED
-    req_parts = [
-        part
-        for msg in spy.messages[1]
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-    ]
-    assert any(
-        isinstance(part, RetryFeedbackPart)
-        or (isinstance(part, ToolReturnPart) and getattr(part, 'outcome', None) == 'retried')
-        for part in req_parts
-    )
+    assert _has_tool_retry_feedback(spy.messages[1])
 
 
 async def test_execution_failed_tool_uses_tool_failed_without_burning_retry_quota(
         tmp_path: Path,
 ) -> None:
-    """EXECUTION_FAILED surfaces as outcome='failed' (ToolFailed) without consuming tool retry quota."""
+    """10 distinct EXECUTION_FAILED calls surpass tool_retries==8 via ToolFailed (outcome='failed') without burning retry quota."""
+    # max_steps=4, repeat_limit=1 -> _compute_retry_limits sets PydanticAI tool_retries == 8;
+    # 10 distinct non-retryable failures across two 5-call batches prove ToolFailed does not consume tool_retries.
     cfg = make_agent_config(
         budget={'max_steps': 4, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
-        policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
+        policy={'empty_limit': 2, 'repeat_limit': 1, 'finalize_on_max_steps': True},
         tools=['failing'],
     )
 
-    res, _, _, spy = await run_contract_scenario(
+    first_batch = [
+        {'id': f'c{i}', 'name': 'failing', 'arguments': {'value': f'x{i}'}}
+        for i in range(1, 6)
+    ]
+    second_batch = [
+        {'id': f'c{i}', 'name': 'failing', 'arguments': {'value': f'x{i}'}}
+        for i in range(6, 11)
+    ]
+
+    res, records, _, spy = await run_contract_scenario(
         tmp_path=tmp_path,
         steps=[
-            ScriptStep(tool_calls=[{'id': 'c1', 'name': 'failing', 'arguments': {'value': 'x'}}]),
-            ScriptStep(text='Handled failure'),
+            ScriptStep(tool_calls=first_batch),
+            ScriptStep(tool_calls=second_batch),
+            ScriptStep(text='Handled all 10 failures'),
         ],
         config=cfg,
         tools=[failing_tool()],
     )
 
     assert res.reason is TerminationReason.DONE_UNVERIFIED
-    tool_returns = [
+    assert res.answer == 'Handled all 10 failures'
+    assert res.steps == 3
+    assert spy.call_count == 3
+
+    first_returns = [
         part
         for msg in spy.messages[1]
         if isinstance(msg, ModelRequest)
         for part in msg.parts
-        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'c1'
+        if isinstance(part, ToolReturnPart)
     ]
-    assert len(tool_returns) == 1
-    assert getattr(tool_returns[0], 'outcome', None) == 'failed'
+    assert {part.tool_call_id for part in first_returns} == {f'c{i}' for i in range(1, 6)}
+    assert all(getattr(part, 'outcome', None) == 'failed' for part in first_returns)
+
+    all_returns = [
+        part
+        for msg in spy.messages[2]
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert len(all_returns) == 10
+    assert {part.tool_call_id for part in all_returns} == {f'c{i}' for i in range(1, 11)}
+    assert all(getattr(part, 'outcome', None) == 'failed' for part in all_returns)
+
+    tool_records = [r for r in records if r['t'] == 'tool']
+    assert len(tool_records) == 10
+    assert all(
+        r['status'] == 'error' and r['error_code'] == 'execution_failed' and r['retryable'] is False
+        for r in tool_records
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -1,16 +1,38 @@
 """Tests for AgentService semaphore concurrency limiting, queue timeouts, and two-level slot acquisition."""
 import asyncio
+import contextlib
+from collections.abc import Callable
+from typing import Literal
 
 import pytest
-from _testing import FakeRunner, assert_free_slots, make_budget_limits, user_msg
+from _testing import FakeRunner, assert_free_slots, make_budget_limits, make_pydantic_runner, user_msg
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
 from det_spine import AgentPolicy, AgentResult, TerminationReason
-from det_spine.runtime import build_pydantic_runner
 from det_spine.service import AgentQueueTimeoutError, AgentService
-from det_spine.tools import ToolRegistry
+
+
+class _TrackingSemaphore(asyncio.Semaphore):
+    """Semaphore signaling an ``asyncio.Event`` whenever a caller finishes ``acquire()``."""
+
+    def __init__(self, value: int = 1) -> None:
+        super().__init__(value)
+        self.acquired = asyncio.Event()
+
+    async def acquire(self) -> Literal[True]:
+        res = await super().acquire()
+        self.acquired.set()
+        return res
+
+
+async def _wait_until(predicate: Callable[[], bool], *, timeout: float = 2.0) -> None:
+    """Wait until ``predicate()`` becomes True within ``timeout`` seconds."""
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.001)
+
 
 # ---------------------------------------------------------------------------
 # Global semaphore limiting, budget start timing & queue timeouts
@@ -78,36 +100,42 @@ async def test_queue_wait_not_counted_in_budget(service_kwargs):
             usage=RequestUsage(input_tokens=10, output_tokens=5),
         )
 
-    runner = build_pydantic_runner(
+    runner = make_pydantic_runner(
         model=FunctionModel(_gated_handler, model_name="fake-gated"),
-        tools=[],
-        registry=ToolRegistry([]),
         policy=AgentPolicy(empty_limit=1, repeat_limit=1),
         max_steps=1,
     )
-    kwargs = {
-        **service_kwargs,
-        "runner": runner,
-        "budget_limits": make_budget_limits(max_steps=1, max_seconds=0.35, max_tokens=1000, max_cost=0),
-    }
-
     semaphore = asyncio.Semaphore(1)
-    service = AgentService(**kwargs, semaphore=semaphore)
+    # Use the 10s default budget for the slot-holding run so it stays alive across the full 0.5s wait.
+    holder_service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=semaphore,
+    )
+    service = AgentService(
+        **{
+            **service_kwargs,
+            "runner": runner,
+            "budget_limits": make_budget_limits(max_steps=1, max_seconds=0.35, max_tokens=1000, max_cost=0),
+        },
+        semaphore=semaphore,
+    )
 
     # First run holds the slot while its LLM call is blocked.
-    first = asyncio.create_task(service.run([user_msg()]))
+    first = asyncio.create_task(holder_service.run([user_msg()]))
     await asyncio.wait_for(first_entered.wait(), timeout=5.0)
 
-    # Second run queues on the semaphore; the wait exceeds max_seconds.
+    # Second run queues on the semaphore; the 0.5s wait exceeds its 0.35s max_seconds budget.
     second = asyncio.create_task(service.run([user_msg()]))
 
     await asyncio.sleep(0.5)
     release_first.set()
 
-    _, result = await asyncio.gather(first, second)
+    first_res, second_res = await asyncio.gather(first, second)
 
-    assert result.reason == TerminationReason.DONE_UNVERIFIED
-    assert result.answer == "done-2"
+    assert first_res.reason == TerminationReason.DONE_UNVERIFIED
+    assert first_res.answer == "done-1"
+    assert second_res.reason == TerminationReason.DONE_UNVERIFIED
+    assert second_res.answer == "done-2"
 
 
 async def test_queue_timeout_raises_and_does_not_leak_slot(service_kwargs):
@@ -186,9 +214,13 @@ async def test_queue_timeout_does_not_abort_running_task(service_kwargs):
 
 async def test_queue_timeout_storm_preserves_semaphore_balance(service_kwargs):
     """50 concurrent requests with queue_timeout=0.05 must not leak or over-release semaphore permits."""
+    total_requests = 50
     max_concurrent = 4
+    expected_timeouts = total_requests - max_concurrent
     active = 0
+    timed_out_count = 0
     all_slots_taken = asyncio.Event()
+    all_queued_timed_out = asyncio.Event()
     release_active = asyncio.Event()
 
     async def _hook(*args, **kwargs):
@@ -210,12 +242,23 @@ async def test_queue_timeout_storm_preserves_semaphore_balance(service_kwargs):
         queue_timeout_seconds=0.05,
     )
 
-    tasks = [asyncio.create_task(service.run([user_msg(content=f"req-{i}")])) for i in range(50)]
-    await asyncio.wait_for(all_slots_taken.wait(), timeout=5.0)
+    def _on_task_done(task: asyncio.Task[AgentResult]) -> None:
+        nonlocal timed_out_count
+        if not task.cancelled() and isinstance(task.exception(), AgentQueueTimeoutError):
+            timed_out_count += 1
+            if timed_out_count == expected_timeouts:
+                all_queued_timed_out.set()
 
-    # Wait longer than queue_timeout_seconds so all 46 queued requests are guaranteed to time out.
-    await asyncio.sleep(0.1)
-    release_active.set()
+    tasks = [asyncio.create_task(service.run([user_msg(content=f"req-{i}")])) for i in range(total_requests)]
+    for task in tasks:
+        task.add_done_callback(_on_task_done)
+
+    try:
+        await asyncio.wait_for(all_slots_taken.wait(), timeout=5.0)
+        # Wait deterministically until all 46 queued tasks finish with AgentQueueTimeoutError before releasing slots.
+        await asyncio.wait_for(all_queued_timed_out.wait(), timeout=5.0)
+    finally:
+        release_active.set()
 
     outcomes = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -223,20 +266,13 @@ async def test_queue_timeout_storm_preserves_semaphore_balance(service_kwargs):
     timed_out = [r for r in outcomes if isinstance(r, AgentQueueTimeoutError)]
 
     assert len(succeeded) == max_concurrent
-    assert len(timed_out) == 50 - max_concurrent
+    assert len(timed_out) == expected_timeouts
     await assert_free_slots(semaphore, max_concurrent)
 
 
 # ---------------------------------------------------------------------------
 # Two-level concurrency: agent_semaphore -> global semaphore
 # ---------------------------------------------------------------------------
-
-def test_agent_semaphore_same_instance_as_global_fails_fast(service_kwargs):
-    """Passing the same Semaphore instance to both semaphore and agent_semaphore raises ValueError."""
-    shared = asyncio.Semaphore(2)
-    with pytest.raises(ValueError, match="agent_semaphore"):
-        AgentService(**service_kwargs, semaphore=shared, agent_semaphore=shared)
-
 
 async def test_agent_semaphore_prevents_slow_agent_from_starving_global_pool(service_kwargs):
     """Queued runs on a slow agent wait on agent_semaphore without consuming global semaphore slots."""
@@ -319,7 +355,7 @@ async def test_agent_semaphore_rolls_back_on_global_queue_timeout_and_cancellati
 
         # (B) Acquires agent_sem, cancelled while waiting on global_sem -> agent_sem must be released cleanly.
         task = asyncio.create_task(cancellable_service.run([user_msg("cancel")]))
-        await asyncio.sleep(0.02)
+        await _wait_until(agent_sem.locked, timeout=2.0)
         assert agent_sem.locked() is True
 
         task.cancel()
@@ -342,32 +378,52 @@ async def test_agent_semaphore_rolls_back_on_global_queue_timeout_and_cancellati
 async def test_two_level_queue_timeout_shares_single_deadline_across_both_semaphores(service_kwargs):
     """queue_timeout_seconds bounds the combined wait across agent_semaphore and global semaphore."""
     global_sem = asyncio.Semaphore(1)
-    agent_sem = asyncio.Semaphore(1)
+    agent_sem = _TrackingSemaphore(1)
     runner = FakeRunner()
 
     service = AgentService(
         **{**service_kwargs, "runner": runner},
         semaphore=global_sem,
         agent_semaphore=agent_sem,
-        queue_timeout_seconds=0.08,
+        queue_timeout_seconds=0.30,
     )
 
     await agent_sem.acquire()
+    agent_sem.acquired.clear()
     await global_sem.acquire()
+    agent_held = True
+    global_held = True
 
-    async def _release_staggered() -> None:
-        # Release agent_sem after 0.05s (within 0.08s), then keep global_sem busy past 0.08s total.
-        await asyncio.sleep(0.05)
-        agent_sem.release()
-        await asyncio.sleep(0.06)
-        global_sem.release()
-
-    releaser = asyncio.create_task(_release_staggered())
+    run_task = asyncio.create_task(service.run([user_msg("combined-timeout")]))
     try:
+        # Spend 0.15s waiting on agent_sem (well within 0.30s), then hand off to global_sem.
+        await asyncio.sleep(0.15)
+        assert not run_task.done()
+        agent_sem.release()
+        agent_held = False
+
+        # Wait deterministically until run_task acquires agent_sem and blocks on global_sem.
+        await asyncio.wait_for(agent_sem.acquired.wait(), timeout=1.0)
+        assert agent_sem.locked() is True
+        assert not run_task.done()
+
+        # Hold global_sem for up to 0.22s (< 0.30s standalone, but 0.15 + 0.22 = 0.37s > 0.30s combined).
+        done, _ = await asyncio.wait({run_task}, timeout=0.22)
+        global_sem.release()
+        global_held = False
+
+        assert run_task in done
         with pytest.raises(AgentQueueTimeoutError):
-            await service.run([user_msg("combined-timeout")])
+            await run_task
     finally:
-        await releaser
+        if not run_task.done():
+            run_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await run_task
+        if agent_held:
+            agent_sem.release()
+        if global_held:
+            global_sem.release()
 
     assert runner.calls == []
     await assert_free_slots(agent_sem, 1)

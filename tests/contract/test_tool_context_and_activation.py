@@ -28,9 +28,6 @@ from det_spine import (
 )
 from det_spine._utils import stable_hash
 
-# ---------------------------------------------------------------------------
-# ToolContext gate timing, zero-PII metadata, and activated_tools scoping
-# ---------------------------------------------------------------------------
 
 async def test_tool_context_remaining_seconds_after_gate_wait_and_zero_pii_metadata(
         tmp_path: Path,

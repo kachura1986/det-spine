@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from _testing import EchoArgs, assistant_resp, echo_tool, make_budget_limits, make_task, user_req
-from hypothesis import given, settings
+from _testing import EchoArgs, assistant_resp, collect_tool_ids, echo_tool, make_budget_limits, make_task, user_req
+from hypothesis import event, given, settings
 from hypothesis import strategies as st
 from pydantic_ai.messages import (
     BinaryContent,
@@ -28,6 +28,7 @@ from det_spine import (
     AgentPolicy,
     ContextLimits,
     ContextOverflow,
+    Finalization,
     TerminationReason,
     Tool,
     Trace,
@@ -42,22 +43,6 @@ from det_spine.runtime.instrumentation import _discarded_model_response
 from det_spine.tools import ToolRegistry
 
 SYSTEM = 'You are a helpful agent.'
-
-
-def _collect_tool_ids(messages: list[ModelMessage]) -> tuple[set[str], set[str]]:
-    """Return ``(call_ids, response_ids)`` present across ``messages``."""
-    call_ids: set[str] = set()
-    response_ids: set[str] = set()
-    for msg in messages:
-        if isinstance(msg, ModelResponse):
-            for part in msg.parts:
-                if isinstance(part, ToolCallPart) and part.tool_call_id:
-                    call_ids.add(part.tool_call_id)
-        elif isinstance(msg, ModelRequest):
-            for part in msg.parts:
-                if isinstance(part, ToolReturnPart) and part.tool_call_id:
-                    response_ids.add(part.tool_call_id)
-    return call_ids, response_ids
 
 
 # ---------------------------------------------------------------------------
@@ -90,14 +75,14 @@ def test_multi_tool_calls_and_retries_stay_indivisible_across_non_adjacent_messa
 
     # Budget too tight to fit the whole indivisible middle span (6 canonical msgs), so the entire span drops
     trimmed = trim_model_messages(history, system_prompt=SYSTEM, limits=ContextLimits(max_messages=5))
-    call_ids, response_ids = _collect_tool_ids(trimmed)
+    call_ids, response_ids = collect_tool_ids(trimmed)
     assert call_ids == set()
     assert response_ids == set()
     assert trimmed == [history[0], history[1], history[-1]]
 
     # With enough budget for all messages, every pair stays intact
     kept_all = trim_model_messages(history, system_prompt=SYSTEM, limits=ContextLimits(max_messages=20))
-    call_ids_all, response_ids_all = _collect_tool_ids(kept_all)
+    call_ids_all, response_ids_all = collect_tool_ids(kept_all)
     assert call_ids_all == {'call_a', 'call_b'}
     assert response_ids_all == {'call_a', 'call_b'}
 
@@ -125,7 +110,7 @@ def test_active_incomplete_tool_turn_is_preserved_when_middle_turns_drop() -> No
 
     trimmed = trim_model_messages(history, system_prompt=SYSTEM, limits=ContextLimits(max_messages=6))
     assert trimmed == [history[0], history[1], history[6], history[7], history[8]]
-    call_ids, response_ids = _collect_tool_ids(trimmed)
+    call_ids, response_ids = collect_tool_ids(trimmed)
     assert call_ids == {'active_1', 'active_2'}
     assert response_ids == {'active_1', 'active_2'}
 
@@ -476,7 +461,7 @@ def test_tail_observation_attaches_to_active_group_without_mutating_and_stays_id
     assert isinstance(last_req.parts[-1], UserPromptPart)
     assert last_req.parts[-1].content == obs
     assert window_tool.messages[-1] == {'role': 'user', 'content': obs}
-    assert _collect_tool_ids(trimmed_tool) == ({'c1'}, {'c1'})
+    assert collect_tool_ids(trimmed_tool) == ({'c1'}, {'c1'})
 
     # Idempotent both with and without passing tail_observation again
     assert trim_model_messages(trimmed_tool, system_prompt=SYSTEM, tail_observation=obs,
@@ -597,19 +582,26 @@ def _pydantic_tool_histories(draw: st.DrawFn) -> list[ModelMessage]:
 @settings(max_examples=120, deadline=500)
 @given(
     history=_pydantic_tool_histories(),
-    max_messages=st.integers(min_value=1, max_value=24),
-    tool_schema_chars=st.integers(min_value=0, max_value=500),
+    limits=st.builds(
+        ContextLimits,
+        max_messages=st.integers(min_value=1, max_value=24),
+        max_estimated_chars=st.integers(min_value=1_200, max_value=4_000),
+        reserved_output_chars=st.just(400),
+    ),
+    tool_schema_chars=st.integers(min_value=0, max_value=1_000),
 )
 def test_property_trim_preserves_tool_pairing_active_tail_and_idempotence(
         history: list[ModelMessage],
-        max_messages: int,
+        limits: ContextLimits,
         tool_schema_chars: int,
 ) -> None:
     """Trimmed PydanticAI histories stay paired by tool_call_id, preserve the active tail, count dropped_msgs and window_chars, and are idempotent."""
-    orig_calls, orig_returns = _collect_tool_ids(history)
+    orig_calls, orig_returns = collect_tool_ids(history)
     completed_orig_ids = orig_calls & orig_returns
     orig_canonical_count = len(messages_to_canonical_history(history))
-    limits = ContextLimits(max_messages=max_messages)
+    history_budget_chars = (
+            limits.max_estimated_chars - limits.reserved_output_chars - len(SYSTEM) - tool_schema_chars
+    )
 
     try:
         trimmed, window = prepare_model_history(
@@ -618,10 +610,18 @@ def test_property_trim_preserves_tool_pairing_active_tail_and_idempotence(
             limits=limits,
             tool_schema_chars=tool_schema_chars,
         )
-    except ContextOverflow:
+    except ContextOverflow as exc:
+        event(f'overflow:{exc.code}')
+        if history_budget_chars <= 0:
+            assert exc.code == 'tool_schemas_too_large'
+        else:
+            assert exc.code in {'pinned_turns_too_many', 'pinned_turns_too_large'}
         return
 
-    assert len(window.messages) <= max_messages
+    event('trimmed' if window.dropped_msgs > 0 else 'untrimmed')
+    assert history_budget_chars > 0
+    assert len(window.messages) <= limits.max_messages
+    assert window.window_chars <= history_budget_chars
     assert window.messages == messages_to_canonical_history(trimmed)
     assert window.window_chars == sum(cw_mod.estimate_message_size(m, limits=limits) for m in window.messages)
     assert window.tool_schema_chars == tool_schema_chars
@@ -634,7 +634,7 @@ def test_property_trim_preserves_tool_pairing_active_tail_and_idempotence(
     else:
         assert trimmed[-1] == history[-1]
 
-    trimmed_calls, trimmed_returns = _collect_tool_ids(trimmed)
+    trimmed_calls, trimmed_returns = collect_tool_ids(trimmed)
     # Every returned/retried tool call must have its originating ToolCallPart
     assert trimmed_returns.issubset(trimmed_calls)
     # Every kept ToolCallPart that was completed in the original history must keep its return/retry
@@ -862,10 +862,21 @@ async def test_tool_return_part_preserves_valid_json_when_truncating_serialized_
     assert len(part_bad_bracket.content) <= limit
     assert '…[truncated ' in part_bad_bracket.content
 
-    # Deeply nested JSON is bounded safely regardless of Python/OS C-stack recursion limits
+    # Deeply nested JSON is bounded deterministically based on whether json.loads parses it on this platform
     assert isinstance(part_deep_json, ToolReturnPart) and isinstance(part_deep_json.content, str)
     assert len(part_deep_json.content) <= limit
-    assert '"<max-depth>"' in part_deep_json.content or '…[truncated ' in part_deep_json.content
+    try:
+        json.loads(deeply_nested_json)
+    except RecursionError:
+        deep_json_parses = False
+    else:
+        deep_json_parses = True
+
+    if deep_json_parses:
+        assert isinstance(json.loads(part_deep_json.content), list)
+        assert '"<max-depth>"' in part_deep_json.content
+    else:
+        assert '…[truncated ' in part_deep_json.content
 
     # Context window mirrors trimmed payloads and re-trimming is strictly idempotent
     tool_msgs = [m for m in window.messages if m.get('role') == 'tool']
@@ -907,6 +918,274 @@ async def test_tool_return_part_preserves_valid_json_when_truncating_serialized_
     rec_tool_msgs = [m for m in window_rec.messages if m.get('role') == 'tool']
     assert [m['content'] for m in rec_tool_msgs] == [part_rec.content]
     assert trim_model_messages(trimmed_rec, system_prompt=SYSTEM, limits=limits) == trimmed_rec
+
+
+def test_prepare_model_history_tool_trim_cache_parses_long_json_once_across_repeated_calls(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated prepare_model_history calls sharing tool_trim_cache invoke json.loads once per oversized JSON tool return."""
+    limit = 300
+    limits = ContextLimits(per_tool_msg_limit=limit)
+    long_json = json.dumps({'items': [{'id': i, 'text': 'v' * 50} for i in range(25)]})
+    assert len(long_json) > limit
+
+    loads_calls = 0
+    real_json_loads = trimming_mod.json.loads
+
+    def _spy_json_loads(raw: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal loads_calls
+        if raw is long_json:
+            loads_calls += 1
+        return real_json_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(trimming_mod.json, 'loads', _spy_json_loads)
+
+    history: list[ModelMessage] = [
+        user_req('inspect catalog'),
+        ModelResponse(parts=[ToolCallPart(tool_name='catalog', args={}, tool_call_id='c1')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='catalog', content=long_json, tool_call_id='c1')]),
+    ]
+    tool_trim_cache: dict[tuple[int, int], tuple[str, str]] = {}
+
+    trimmed_1, win_1 = prepare_model_history(
+        history,
+        system_prompt=SYSTEM,
+        limits=limits,
+        tool_trim_cache=tool_trim_cache,
+    )
+    trimmed_2, win_2 = prepare_model_history(
+        [*history, assistant_resp('checking next'), user_req('continue')],
+        system_prompt=SYSTEM,
+        limits=limits,
+        tool_trim_cache=tool_trim_cache,
+    )
+    trimmed_3, win_3 = prepare_model_history(
+        history,
+        system_prompt=SYSTEM,
+        limits=limits,
+        tool_trim_cache=tool_trim_cache,
+    )
+
+    assert loads_calls == 1
+    assert len(tool_trim_cache) == 1
+    assert (id(long_json), limit) in tool_trim_cache
+
+    req_1 = trimmed_1[2]
+    req_2 = trimmed_2[2]
+    req_3 = trimmed_3[2]
+    assert isinstance(req_1, ModelRequest)
+    assert isinstance(req_2, ModelRequest)
+    assert isinstance(req_3, ModelRequest)
+    part_1 = req_1.parts[0]
+    part_2 = req_2.parts[0]
+    part_3 = req_3.parts[0]
+    assert isinstance(part_1, ToolReturnPart) and isinstance(part_1.content, str)
+    assert isinstance(part_2, ToolReturnPart) and isinstance(part_2.content, str)
+    assert isinstance(part_3, ToolReturnPart) and isinstance(part_3.content, str)
+    assert len(part_1.content) <= limit
+    assert isinstance(real_json_loads(part_1.content), dict)
+    assert part_1.content == part_2.content == part_3.content
+    assert win_1.messages == win_3.messages
+    assert win_2.messages[2] == win_1.messages[2]
+
+
+def test_prepare_model_history_tool_trim_cache_skips_str_subclasses_and_checks_identity(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """tool_trim_cache skips str subclasses and re-parses when a slot holds a different str object (id() reuse guard)."""
+
+    class _StrSubclass(str):
+        pass
+
+    limit = 300
+    limits = ContextLimits(per_tool_msg_limit=limit)
+    long_json = json.dumps({'items': [{'id': i, 'text': 'v' * 50} for i in range(25)]})
+    sub_json = _StrSubclass(long_json)
+    assert len(long_json) > limit
+    assert type(sub_json) is not str
+
+    loads_calls = 0
+    real_json_loads = trimming_mod.json.loads
+
+    def _spy_json_loads(raw: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal loads_calls
+        if raw == long_json:
+            loads_calls += 1
+        return real_json_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(trimming_mod.json, 'loads', _spy_json_loads)
+
+    # (A) str subclass is truncated structurally but never stored in tool_trim_cache
+    sub_history: list[ModelMessage] = [
+        user_req('inspect subclass catalog'),
+        ModelResponse(parts=[ToolCallPart(tool_name='catalog', args={}, tool_call_id='c_sub')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='catalog', content=sub_json, tool_call_id='c_sub')]),
+    ]
+    tool_trim_cache: dict[tuple[int, int], tuple[str, str]] = {}
+
+    trimmed_sub_1, _ = prepare_model_history(
+        sub_history,
+        system_prompt=SYSTEM,
+        limits=limits,
+        tool_trim_cache=tool_trim_cache,
+    )
+    trimmed_sub_2, _ = prepare_model_history(
+        sub_history,
+        system_prompt=SYSTEM,
+        limits=limits,
+        tool_trim_cache=tool_trim_cache,
+    )
+
+    assert loads_calls == 2
+    assert tool_trim_cache == {}
+    sub_req = trimmed_sub_1[2]
+    assert isinstance(sub_req, ModelRequest)
+    sub_part = sub_req.parts[0]
+    assert isinstance(sub_part, ToolReturnPart) and isinstance(sub_part.content, str)
+    assert len(sub_part.content) <= limit
+    assert isinstance(real_json_loads(sub_part.content), dict)
+    assert trimmed_sub_2[2] == trimmed_sub_1[2]
+
+    # (B) Identity mismatch at the same (id(raw_str), limit) key triggers a miss and overwrites the stale entry
+    loads_calls = 0
+    other_str = '{"different": 1}'
+    stale_trimmed = '{"stale": true}'
+    assert other_str is not long_json
+    tool_trim_cache[(id(long_json), limit)] = (other_str, stale_trimmed)
+
+    plain_history: list[ModelMessage] = [
+        user_req('inspect plain catalog'),
+        ModelResponse(parts=[ToolCallPart(tool_name='catalog', args={}, tool_call_id='c_plain')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='catalog', content=long_json, tool_call_id='c_plain')]),
+    ]
+    trimmed_plain, _ = prepare_model_history(
+        plain_history,
+        system_prompt=SYSTEM,
+        limits=limits,
+        tool_trim_cache=tool_trim_cache,
+    )
+
+    assert loads_calls == 1
+    plain_req = trimmed_plain[2]
+    assert isinstance(plain_req, ModelRequest)
+    plain_part = plain_req.parts[0]
+    assert isinstance(plain_part, ToolReturnPart) and isinstance(plain_part.content, str)
+    assert plain_part.content != stale_trimmed
+    assert len(plain_part.content) <= limit
+    assert isinstance(real_json_loads(plain_part.content), dict)
+
+    cached_entry = tool_trim_cache[(id(long_json), limit)]
+    assert cached_entry[0] is long_json
+    assert cached_entry[1] == plain_part.content
+
+
+async def test_pydantic_runner_wires_and_isolates_tool_trim_cache_across_steps_and_finalizer(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PydanticAgentRunner reuses deps.tool_trim_cache across steps and finalize_after_max_steps(), isolated per run."""
+    limit = 300
+    long_json = json.dumps({'sku': 'SKU-TRIM-CACHE', 'rows': [{'id': i, 'spec': 's' * 50} for i in range(25)]})
+    assert len(long_json) > limit
+
+    loads_calls = 0
+    real_json_loads = trimming_mod.json.loads
+
+    def _spy_json_loads(raw: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal loads_calls
+        if raw == long_json:
+            loads_calls += 1
+        return real_json_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(trimming_mod.json, 'loads', _spy_json_loads)
+
+    async def _catalog_fn(value: str = 'ok') -> str:
+        del value
+        return long_json
+
+    catalog_tool = Tool(
+        name='catalog',
+        description='Return oversized JSON catalog string',
+        fn=_catalog_fn,
+        args_model=EchoArgs,
+        max_output_chars=15_000,
+    )
+    small_echo = echo_tool()
+    registry = ToolRegistry([catalog_tool, small_echo], default_timeout_seconds=5.0, max_output_chars=15_000)
+
+    run_state = {'step': 0}
+    finalizer_messages: list[list[ModelMessage]] = []
+
+    def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not info.function_tools:
+            finalizer_messages.append(list(messages))
+            return ModelResponse(
+                parts=[TextPart(content='Final synthesized summary')],
+                usage=RequestUsage(input_tokens=20, output_tokens=10),
+            )
+
+        run_state['step'] += 1
+        if run_state['step'] == 1:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='catalog', args={'value': 'go'}, tool_call_id='c1')],
+                usage=RequestUsage(input_tokens=20, output_tokens=10),
+            )
+        if run_state['step'] == 2:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='echo', args={'value': 'step2'}, tool_call_id='c2')],
+                usage=RequestUsage(input_tokens=20, output_tokens=10),
+            )
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='echo', args={'value': 'step3'}, tool_call_id='c3')],
+            usage=RequestUsage(input_tokens=20, output_tokens=10),
+        )
+
+    runner = build_pydantic_runner(
+        model=FunctionModel(_handler, model_name='fake-trim-cache-e2e'),
+        tools=[catalog_tool, small_echo],
+        registry=registry,
+        policy=AgentPolicy(empty_limit=2, repeat_limit=3, finalize_on_max_steps=True),
+        max_steps=3,
+        context_limits=ContextLimits(per_tool_msg_limit=limit),
+    )
+    task = make_task(
+        system_prompt=SYSTEM,
+        initial_messages=[{'role': 'user', 'content': 'inspect catalog and summarize'}],
+        budget_limits=make_budget_limits(max_steps=3),
+    )
+
+    # Run 1: step 2 parses long_json once; step 3 and finalize_after_max_steps() both hit deps.tool_trim_cache
+    with Trace(None) as trace_1:
+        res_1 = await runner.run(task, trace=trace_1)
+
+    assert res_1.reason is TerminationReason.BUDGET_STEPS
+    assert res_1.finalization is Finalization.LLM
+    assert res_1.answer == 'Final synthesized summary'
+    assert res_1.steps == 3
+    assert loads_calls == 1
+    assert len(finalizer_messages) == 1
+
+    catalog_returns = [
+        part
+        for msg in finalizer_messages[0]
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'catalog'
+    ]
+    assert len(catalog_returns) == 1
+    assert isinstance(catalog_returns[0].content, str)
+    assert len(catalog_returns[0].content) <= limit
+    assert isinstance(real_json_loads(catalog_returns[0].content), dict)
+
+    # Run 2: fresh per-run tool_trim_cache re-parses the exact same long_json object once
+    run_state['step'] = 0
+    with Trace(None) as trace_2:
+        res_2 = await runner.run(task, trace=trace_2)
+
+    assert res_2.reason is TerminationReason.BUDGET_STEPS
+    assert res_2.finalization is Finalization.LLM
+    assert res_2.answer == 'Final synthesized summary'
+    assert res_2.steps == 3
+    assert loads_calls == 2
 
 
 def test_tool_return_truncation_is_idempotent_and_matches_context_window() -> None:
@@ -955,7 +1234,7 @@ def test_tool_return_truncation_prevents_false_pinned_turn_context_overflow() ->
 
     trimmed, window = prepare_model_history(history, system_prompt=SYSTEM, limits=limits)
 
-    call_ids, return_ids = _collect_tool_ids(trimmed)
+    call_ids, return_ids = collect_tool_ids(trimmed)
     assert call_ids == {'c1', 'c2'}
     assert return_ids == {'c1', 'c2'}
     tool_msgs = [m for m in window.messages if m.get('role') == 'tool']

@@ -1,14 +1,10 @@
-"""Unit tests for det_spine.domain.postcondition: sync/async/PostconditionSpec validation, unpacking, naming, evaluation, and Task integration."""
+"""Unit tests for det_spine.domain.postcondition: sync/async/PostconditionSpec validation, unpacking, naming, and evaluation."""
 import asyncio
-import gc
 import math
-import warnings
 
 import pytest
-from _testing import async_verifier, make_budget_limits
-from pydantic import ValidationError
+from _testing import assert_no_resource_warnings, async_verifier
 
-from det_spine import Task
 from det_spine.domain import (
     PostconditionSpec,
     evaluate_postcondition,
@@ -302,14 +298,9 @@ def test_evaluate_postcondition_closes_unexpected_coroutine_without_runtime_warn
         def __await__(self):
             yield
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+    with assert_no_resource_warnings(categories=(ResourceWarning, RuntimeWarning)):
         with pytest.raises(TypeError, match='returned an awaitable'):
             evaluate_postcondition(sneaky_sync, 'candidate')  # type: ignore[arg-type]
-        gc.collect()
-        gc.collect()
-
-    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
 
     with pytest.raises(TypeError, match='returned an awaitable'):
         evaluate_postcondition(lambda _a: _DummyAwaitable(), 'candidate')  # type: ignore[arg-type,return-value]
@@ -350,9 +341,7 @@ async def test_evaluate_postcondition_async_closes_unexpected_coroutine_and_reje
     async def async_returning_coroutine(answer: str):
         return async_verifier(answer)
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-
+    with assert_no_resource_warnings(categories=(ResourceWarning, RuntimeWarning)):
         with pytest.raises(TypeError, match='returned an awaitable'):
             await evaluate_postcondition_async(sneaky_sync, 'candidate')  # type: ignore[arg-type]
 
@@ -365,119 +354,5 @@ async def test_evaluate_postcondition_async_closes_unexpected_coroutine_and_reje
         with pytest.raises(TypeError, match=r'\(bool, str\) tuple'):
             await evaluate_postcondition_async(async_returning_coroutine, 'candidate')  # type: ignore[arg-type]
 
-        gc.collect()
-        gc.collect()
-
-    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
-
     with pytest.raises(TypeError, match=r'\(bool, str\) tuple'):
         await evaluate_postcondition_async(bad_async_shape, 'candidate')  # type: ignore[arg-type]
-
-
-# ---------------------------------------------------------------------------
-# Task.postcondition & Task.postcondition_name integration
-# ---------------------------------------------------------------------------
-
-def test_task_postcondition_accepts_none_sync_async_and_spec_by_identity():
-    """Task accepts None, sync/async callables, and PostconditionSpec preserving exact object identity."""
-    limits = make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0)
-    task_default = Task(
-        system_prompt='sys',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        budget_limits=limits,
-    )
-    assert task_default.postcondition is None
-    assert task_default.postcondition_name is None
-
-    task_verified = Task(
-        system_prompt='sys',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        postcondition=_sync_verifier,
-        postcondition_name='custom_rule',
-        budget_limits=limits,
-    )
-    assert task_verified.postcondition is _sync_verifier
-    assert task_verified.postcondition_name == 'custom_rule'
-
-    async_obj = _AsyncCallableVerifier()
-    task_async = Task(
-        system_prompt='sys',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        postcondition=async_obj,
-        budget_limits=limits,
-    )
-    assert task_async.postcondition is async_obj
-
-    spec = PostconditionSpec(fn=async_verifier, name='spec_rule', timeout_seconds=2.0)
-    task_spec_implicit = Task(
-        system_prompt='sys',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        postcondition=spec,
-        budget_limits=limits,
-    )
-    assert task_spec_implicit.postcondition is spec
-    assert task_spec_implicit.postcondition_name is None
-
-    task_spec_matching = Task(
-        system_prompt='sys',
-        initial_messages=[{'role': 'user', 'content': 'hi'}],
-        postcondition=spec,
-        postcondition_name='spec_rule',
-        budget_limits=limits,
-    )
-    assert task_spec_matching.postcondition is spec
-    assert task_spec_matching.postcondition_name == 'spec_rule'
-
-
-@pytest.mark.parametrize(
-    'bad_fn',
-    ['not-callable', 123, object()],
-    ids=['str', 'int', 'object'],
-)
-def test_task_postcondition_rejects_invalid_inputs(bad_fn):
-    """Direct Task construction enforces the TypeError contract via validate_postcondition_input."""
-    with pytest.raises(TypeError, match='callable or PostconditionSpec'):
-        Task(
-            system_prompt='sys',
-            initial_messages=[{'role': 'user', 'content': 'hi'}],
-            postcondition=bad_fn,  # type: ignore[arg-type]
-            budget_limits=make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0),
-        )
-
-
-def test_task_rejects_postcondition_spec_name_conflict():
-    """Setting postcondition_name different from PostconditionSpec.name fails Task validation."""
-    spec = PostconditionSpec(fn=async_verifier, name='spec_rule')
-    with pytest.raises(ValidationError, match="conflicts with external name 'other_rule'"):
-        Task(
-            system_prompt='sys',
-            initial_messages=[{'role': 'user', 'content': 'hi'}],
-            postcondition=spec,
-            postcondition_name='other_rule',
-            budget_limits=make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0),
-        )
-
-
-@pytest.mark.parametrize('blank_name', ['', '   ', '\n\t '])
-def test_task_rejects_blank_postcondition_name(blank_name: str):
-    """Blank or whitespace-only postcondition_name fails Task validation."""
-    with pytest.raises(ValidationError, match='postcondition_name'):
-        Task(
-            system_prompt='sys',
-            initial_messages=[{'role': 'user', 'content': 'hi'}],
-            postcondition=_sync_verifier,
-            postcondition_name=blank_name,
-            budget_limits=make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0),
-        )
-
-
-def test_task_rejects_postcondition_name_without_postcondition():
-    """Setting postcondition_name when postcondition is None fails Task validation."""
-    with pytest.raises(ValidationError, match='postcondition_name cannot be set when postcondition is None'):
-        Task(
-            system_prompt='sys',
-            initial_messages=[{'role': 'user', 'content': 'hi'}],
-            postcondition=None,
-            postcondition_name='orphan_rule',
-            budget_limits=make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0),
-        )
