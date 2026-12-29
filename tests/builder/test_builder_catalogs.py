@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 from _testing import async_verifier, make_agent_config, make_text_model, make_tool, write_agents_yaml
+from pydantic import BaseModel, RootModel
 
 from det_spine import Toolset
 from det_spine.builder import (
@@ -308,6 +309,7 @@ def test_build_agent_services_rejects_tool_name_collisions_across_native_and_too
         ({'tools': ('missing_tool',)}, ValueError, "unknown tools \\['missing_tool'\\]"),
         ({'tools': (), 'toolsets': ('missing_ts',)}, ValueError, "unknown toolsets \\['missing_ts'\\]"),
         ({'tools': (), 'postcondition': 'missing_rule'}, ValueError, "unknown postcondition 'missing_rule'"),
+        ({'tools': (), 'output_schema': 'missing_schema'}, ValueError, "unknown output_schema 'missing_schema'"),
         ({'tools': ('alpha',), 'toolsets': ('ts_collision',)}, ValueError, "duplicate tool name 'alpha'"),
         ({'tools': ('sync_tool',)}, TypeError, 'must be an async callable'),
     ],
@@ -315,6 +317,7 @@ def test_build_agent_services_rejects_tool_name_collisions_across_native_and_too
         'unknown_tool',
         'unknown_toolset',
         'unknown_postcondition',
+        'unknown_output_schema',
         'tool_name_collision',
         'sync_tool_fn',
     ],
@@ -354,3 +357,143 @@ def test_build_agent_services_two_phase_validation_skips_model_factory_and_warni
 
     assert factory_calls == []
     assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+
+# ---------------------------------------------------------------------------
+# output_schemas catalog: validation, selection, and Phase-1 fail-fast
+# ---------------------------------------------------------------------------
+
+class _CatalogProbeSchema(BaseModel):
+    intent: str
+    priority: str = 'medium'
+
+
+def test_build_agent_services_wires_output_schema_to_service() -> None:
+    """A configured output_schema name resolves against the catalog and lands on AgentService."""
+    services = build_agent_services(
+        {'classifier': make_agent_config(tools=(), output_schema='classification')},
+        model_factory=lambda _m: make_text_model('ok'),
+        trace_writer=None,
+        tools=[],
+        output_schemas={'classification': _CatalogProbeSchema},
+        max_concurrent_runs=1,
+    )
+
+    assert services['classifier']._output_schema is _CatalogProbeSchema
+    assert services['classifier']._output_schema_name == 'classification'
+
+
+def test_build_agent_services_output_schema_defaults_to_none() -> None:
+    """Agents without output_schema get no structured output verification."""
+    services = build_agent_services(
+        {'plain': make_agent_config(tools=())},
+        model_factory=lambda _m: make_text_model('ok'),
+        trace_writer=None,
+        tools=[],
+        output_schemas={'classification': _CatalogProbeSchema},
+        max_concurrent_runs=1,
+    )
+
+    assert services['plain']._output_schema is None
+    assert services['plain']._output_schema_name is None
+
+
+@pytest.mark.parametrize('source', [Path('/cfg/agents.yaml'), None], ids=['with_source', 'without_source'])
+def test_build_agent_services_unknown_output_schema_error_formatting(source: Path | None) -> None:
+    """Unknown output_schema names raise ValueError naming optional source, agent, and sorted catalog."""
+    model_factory, factory_calls = _make_counting_model_factory()
+
+    with pytest.raises(ValueError) as exc_info:
+        build_agent_services(
+            {'etl_agent': make_agent_config(tools=(), output_schema='missing_schema')},
+            model_factory=model_factory,
+            trace_writer=None,
+            tools=[],
+            output_schemas={'zeta_schema': _CatalogProbeSchema, 'alpha_schema': _CatalogProbeSchema},
+            max_concurrent_runs=1,
+            config_source=source,
+        )
+
+    expected_prefix = f'{source}: ' if source is not None else ''
+    assert str(exc_info.value) == (
+        f"{expected_prefix}agent 'etl_agent' requests unknown output_schema 'missing_schema'; "
+        "available: ['alpha_schema', 'zeta_schema']"
+    )
+    assert factory_calls == []
+
+
+def test_build_agent_services_from_yaml_unknown_output_schema_fails_fast(tmp_path: Path) -> None:
+    """YAML entrypoint reports unknown output_schema with the YAML path as config_source."""
+    yaml_path = write_agents_yaml(tmp_path, tools=(), output_schema='missing_schema')
+    model_factory, factory_calls = _make_counting_model_factory()
+
+    with pytest.raises(ValueError) as exc_info:
+        build_agent_services_from_yaml(
+            yaml_path,
+            model_factory=model_factory,
+            trace_writer=None,
+            tools=[],
+            output_schemas={'other_schema': _CatalogProbeSchema},
+            max_concurrent_runs=1,
+        )
+
+    assert str(exc_info.value) == (
+        f"{yaml_path}: agent 'default_agent' requests unknown output_schema 'missing_schema'; "
+        "available: ['other_schema']"
+    )
+    assert factory_calls == []
+
+
+@pytest.mark.parametrize(
+    'bad_catalog_value',
+    ['not-a-class', 123, RootModel[list[int]], RootModel[str]],
+    ids=['str', 'int', 'root_list', 'root_str'],
+)
+def test_build_agent_services_validates_all_output_schemas_before_model_factory(
+        caplog: pytest.LogCaptureFixture,
+        bad_catalog_value: Any,
+) -> None:
+    """Every output_schemas catalog entry is validated in Phase 1: invalid schemas fail before
+    model_factory and before any startup WARNING is emitted."""
+    model_factory, factory_calls = _make_counting_model_factory()
+
+    with caplog.at_level(logging.WARNING, logger='det_spine.builder'):
+        with pytest.raises((TypeError, ValueError)):
+            build_agent_services(
+                {'default_agent': make_agent_config(tools=())},
+                model_factory=model_factory,
+                provider='UnrecognizedGW',
+                trace_writer=None,
+                tools=[],
+                output_schemas={
+                    'good_schema': _CatalogProbeSchema,
+                    'bad_schema': bad_catalog_value,
+                },
+                max_concurrent_runs=1,
+            )
+
+    assert factory_calls == []
+    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+
+def test_build_agent_services_rejects_invalid_output_schemas_mapping() -> None:
+    """output_schemas must be a Mapping with non-empty string keys."""
+    with pytest.raises(TypeError, match='output_schemas must be a Mapping'):
+        build_agent_services(
+            {'default_agent': make_agent_config(tools=())},
+            model_factory=lambda _m: make_text_model('ok'),
+            trace_writer=None,
+            tools=[],
+            output_schemas=[('classification', _CatalogProbeSchema)],  # type: ignore[arg-type]
+            max_concurrent_runs=1,
+        )
+
+    with pytest.raises(ValueError, match='output_schemas keys must be non-empty strings'):
+        build_agent_services(
+            {'default_agent': make_agent_config(tools=())},
+            model_factory=lambda _m: make_text_model('ok'),
+            trace_writer=None,
+            tools=[],
+            output_schemas={'': _CatalogProbeSchema},
+            max_concurrent_runs=1,
+        )

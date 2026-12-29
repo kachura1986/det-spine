@@ -5,9 +5,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, overload
 
+from pydantic import BaseModel
+
 from ._utils import is_non_empty_str, validate_positive_finite_number, validate_positive_int
 from .config import AgentConfig, ModelSettings, load_agent_configs
-from .domain import PostconditionInput, validate_postcondition_input
+from .domain import PostconditionInput, validate_output_schema, validate_postcondition_input
 from .runner import AgentRunner
 from .service import AgentService
 from .tools import Tool, ToolRegistry, Toolset, create_base_tools
@@ -33,6 +35,7 @@ class _PreparedAgentSpec:
     selected_tools: list[Tool]
     selected_toolsets: list[Toolset]
     selected_postcondition: PostconditionInput | None
+    selected_output_schema: type[BaseModel] | None
     registry: ToolRegistry
 
 
@@ -55,7 +58,7 @@ def _unknown_catalog_error(
         available: Mapping[str, object],
         source: str | Path | None = None,
 ) -> ValueError:
-    """Build a consistent ValueError for unknown tool, toolset, or postcondition names."""
+    """Build a consistent ValueError for unknown tool, toolset, postcondition, or output_schema names."""
     prefix = f"{source}: " if source is not None else ""
     return ValueError(
         f"{prefix}agent '{agent_name}' requests unknown {kind} {unknown!r}; available: {sorted(available)}"
@@ -185,6 +188,34 @@ def select_postcondition(
     return available[requested_postcondition]
 
 
+def _select_output_schema(
+        *,
+        agent_name: str,
+        requested_output_schema: str | None,
+        available: Mapping[str, type[BaseModel]],
+        source: str | Path | None = None,
+) -> type[BaseModel] | None:
+    """Resolve an agent's output schema selection against the available catalog.
+
+    CONTRACT: ``None`` returns ``None`` (no structured output verification). A configured name must
+    reference an entry in ``available`` (fail-fast; the error names the agent, requested schema,
+    and optional config source).
+    """
+    if requested_output_schema is None:
+        return None
+
+    if requested_output_schema not in available:
+        raise _unknown_catalog_error(
+            agent_name=agent_name,
+            kind='output_schema',
+            unknown=requested_output_schema,
+            available=available,
+            source=source,
+        )
+
+    return available[requested_output_schema]
+
+
 def _build_agent_services(
         configs: Mapping[str, AgentConfig],
         *,
@@ -194,6 +225,7 @@ def _build_agent_services(
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
         postconditions: Mapping[str, PostconditionInput] | None = None,
+        output_schemas: Mapping[str, type[BaseModel]] | None = None,
         max_concurrent_runs: int | None = None,
         semaphore: asyncio.Semaphore | None = None,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,
@@ -270,6 +302,19 @@ def _build_agent_services(
                 raise ValueError("postconditions keys must be non-empty strings.")
             available_postconditions[rule_name] = validate_postcondition_input(verifier, name=rule_name)
 
+    available_output_schemas: dict[str, type[BaseModel]] = {}
+
+    if output_schemas is not None:
+        if not isinstance(output_schemas, Mapping):
+            raise TypeError(
+                f"{prefix}output_schemas must be a Mapping or None; "
+                f"got {type(output_schemas).__name__}."
+            )
+        for schema_name, schema_cls in output_schemas.items():
+            if not is_non_empty_str(schema_name):
+                raise ValueError("output_schemas keys must be non-empty strings.")
+            available_output_schemas[schema_name] = validate_output_schema(schema_cls, name=schema_name)
+
     # Phase 1 (fail-fast invariant): validate all agents, catalogs, and ToolRegistry instances before emitting
     # startup WARNING logs, importing det_spine.runtime, or invoking model_factory()
     prepared_agents: list[_PreparedAgentSpec] = []
@@ -294,6 +339,12 @@ def _build_agent_services(
             agent_name=name,
             requested_postcondition=cfg.postcondition,
             available=available_postconditions,
+            source=config_source,
+        )
+        selected_output_schema = _select_output_schema(
+            agent_name=name,
+            requested_output_schema=cfg.output_schema,
+            available=available_output_schemas,
             source=config_source,
         )
 
@@ -331,6 +382,7 @@ def _build_agent_services(
                 selected_tools=selected,
                 selected_toolsets=selected_toolsets,
                 selected_postcondition=selected_postcondition,
+                selected_output_schema=selected_output_schema,
                 registry=registry,
             )
         )
@@ -399,6 +451,8 @@ def _build_agent_services(
             queue_timeout_seconds=queue_timeout_seconds,
             postcondition=spec.selected_postcondition,
             postcondition_name=cfg.postcondition,
+            output_schema=spec.selected_output_schema,
+            output_schema_name=cfg.output_schema,
             agent_semaphore=agent_semaphore,
             max_attachment_bytes=cfg.context.max_attachment_bytes,
         )
@@ -416,6 +470,7 @@ def build_agent_services(
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
         postconditions: Mapping[str, PostconditionInput] | None = None,
+        output_schemas: Mapping[str, type[BaseModel]] | None = None,
         max_concurrent_runs: int,
         semaphore: None = None,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,
@@ -434,6 +489,7 @@ def build_agent_services(
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
         postconditions: Mapping[str, PostconditionInput] | None = None,
+        output_schemas: Mapping[str, type[BaseModel]] | None = None,
         max_concurrent_runs: None = None,
         semaphore: asyncio.Semaphore,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,
@@ -451,6 +507,7 @@ def build_agent_services(
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
         postconditions: Mapping[str, PostconditionInput] | None = None,
+        output_schemas: Mapping[str, type[BaseModel]] | None = None,
         max_concurrent_runs: int | None = None,
         semaphore: asyncio.Semaphore | None = None,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,
@@ -485,6 +542,9 @@ def build_agent_services(
         toolsets: Optional catalog of named :class:`Toolset` instances selectable via ``AgentConfig.toolsets``.
         postconditions: Optional catalog of named postcondition verifiers (sync/async callables or
             :class:`~det_spine.domain.PostconditionSpec` instances).
+        output_schemas: Optional catalog of named ``BaseModel`` subclasses selectable via
+            ``AgentConfig.output_schema``; every entry is validated fail-fast per
+            :func:`~det_spine.domain.validate_output_schema` before ``model_factory`` is invoked.
         max_concurrent_runs: Global limit on concurrent runs across all built services. Creates a shared
             ``Semaphore`` if specified.
         semaphore: Explicit global semaphore to limit concurrency across all built services.
@@ -503,10 +563,12 @@ def build_agent_services(
             arguments are invalid, an agent name in ``configs`` is not a non-empty string, tool or toolset names are
             duplicated, an agent's tool names collide between native tools and a toolset or across different toolsets
             configured for the same agent, ``postconditions`` contains a blank key or
-            a :class:`~det_spine.domain.PostconditionSpec` whose ``name`` conflicts with its catalog key, or an agent
-            references an unknown tool, toolset, or postcondition.
+            a :class:`~det_spine.domain.PostconditionSpec` whose ``name`` conflicts with its catalog key,
+            ``output_schemas`` contains a blank key or an invalid schema, or an agent
+            references an unknown tool, toolset, postcondition, or output schema.
         TypeError: If ``trace_writer`` is not a :class:`TraceWriter` or ``None``, ``agent_semaphores`` is not a
-            mapping of ``asyncio.Semaphore`` values, any selected tool is not a :class:`Tool` instance or its
+            mapping of ``asyncio.Semaphore`` values, ``output_schemas`` is not a mapping or contains a
+            non-``BaseModel`` entry, any selected tool is not a :class:`Tool` instance or its
             ``fn`` is not an async callable, or any postcondition is neither callable nor a
             :class:`~det_spine.domain.PostconditionSpec`.
     """
@@ -518,6 +580,7 @@ def build_agent_services(
         tools=tools,
         toolsets=toolsets,
         postconditions=postconditions,
+        output_schemas=output_schemas,
         max_concurrent_runs=max_concurrent_runs,
         semaphore=semaphore,
         agent_semaphores=agent_semaphores,
@@ -536,6 +599,7 @@ def build_agent_services_from_yaml(
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
         postconditions: Mapping[str, PostconditionInput] | None = None,
+        output_schemas: Mapping[str, type[BaseModel]] | None = None,
         max_concurrent_runs: int,
         semaphore: None = None,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,
@@ -553,6 +617,7 @@ def build_agent_services_from_yaml(
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
         postconditions: Mapping[str, PostconditionInput] | None = None,
+        output_schemas: Mapping[str, type[BaseModel]] | None = None,
         max_concurrent_runs: None = None,
         semaphore: asyncio.Semaphore,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,
@@ -569,6 +634,7 @@ def build_agent_services_from_yaml(
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[Toolset] | None = None,
         postconditions: Mapping[str, PostconditionInput] | None = None,
+        output_schemas: Mapping[str, type[BaseModel]] | None = None,
         max_concurrent_runs: int | None = None,
         semaphore: asyncio.Semaphore | None = None,
         agent_semaphores: Mapping[str, asyncio.Semaphore] | None = None,
@@ -579,9 +645,9 @@ def build_agent_services_from_yaml(
 
     Convenience wrapper over :func:`load_agent_configs` and :func:`build_agent_services` (passes
     ``config_source=config_path`` automatically). All keyword arguments (``model_factory``, ``provider``,
-    ``trace_writer``, ``tools``, ``toolsets``, ``postconditions``, ``max_concurrent_runs``, ``semaphore``,
-    ``agent_semaphores``, ``queue_timeout_seconds``) are forwarded verbatim to :func:`build_agent_services`;
-    see its docstring for parameter semantics and contracts.
+    ``trace_writer``, ``tools``, ``toolsets``, ``postconditions``, ``output_schemas``,
+    ``max_concurrent_runs``, ``semaphore``, ``agent_semaphores``, ``queue_timeout_seconds``) are forwarded
+    verbatim to :func:`build_agent_services`; see its docstring for parameter semantics and contracts.
 
     Args:
         config_path: Path to the agents YAML file.
@@ -593,8 +659,8 @@ def build_agent_services_from_yaml(
         FileNotFoundError: If ``config_path`` does not exist.
         pydantic.ValidationError: If the YAML contents do not match :class:`AgentConfig`.
         ValueError: On invalid YAML structure or any validation error from :func:`build_agent_services`.
-        TypeError: On invalid ``trace_writer``, ``agent_semaphores``, tool, or postcondition arguments
-            (see :func:`build_agent_services`).
+        TypeError: On invalid ``trace_writer``, ``agent_semaphores``, ``output_schemas``, tool, or
+            postcondition arguments (see :func:`build_agent_services`).
     """
     configs = load_agent_configs(config_path)
     return _build_agent_services(
@@ -605,6 +671,7 @@ def build_agent_services_from_yaml(
         tools=tools,
         toolsets=toolsets,
         postconditions=postconditions,
+        output_schemas=output_schemas,
         max_concurrent_runs=max_concurrent_runs,
         semaphore=semaphore,
         agent_semaphores=agent_semaphores,

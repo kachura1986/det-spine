@@ -17,9 +17,10 @@ from ...context.context_window import (
     DEFAULT_CONTEXT_LIMITS,
     AgentContextWindow,
     ContextLimits,
-    ContextOverflow,
+    count_message_multimodal_parts,
     estimate_message_size,
     prepare_context,
+    select_context_groups,
 )
 from ...tools.truncation import truncate_for_model
 from .adaptation import _is_retry_part, is_discarded_model_response, messages_to_canonical_history
@@ -220,7 +221,7 @@ def _trim_model_messages_with_budget(
         limits: ContextLimits = DEFAULT_CONTEXT_LIMITS,
         binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
         tool_trim_cache: dict[tuple[int, int], tuple[str, str]] | None = None,
-) -> tuple[list[ModelMessage], list[dict[str, Any]], int, int]:
+) -> tuple[list[ModelMessage], list[dict[str, Any]], int, int, int]:
     """
     Trim ``ModelMessage`` groups under ``history_budget_chars`` and ``limits.max_messages``.
 
@@ -234,17 +235,18 @@ def _trim_model_messages_with_budget(
     repeating on the returned list yields an equal list with ``dropped_msgs == 0``.
 
     Returns:
-        Tuple ``(trimmed_messages, canonical_messages, dropped_msgs, window_chars)`` where ``canonical_messages`` is
-        the canonical projection of ``trimmed_messages`` assembled without a redundant pass, ``dropped_msgs`` is the
-        total number of canonical messages across omitted groups, and ``window_chars`` is the cumulative estimated
-        character size of ``canonical_messages``.
+        Tuple ``(trimmed_messages, canonical_messages, dropped_msgs, window_chars, multimodal_parts)`` where
+        ``canonical_messages`` is the canonical projection of ``trimmed_messages`` assembled without a redundant pass,
+        ``dropped_msgs`` is the total number of canonical messages across omitted groups, ``window_chars`` is the
+        cumulative estimated character size of ``canonical_messages``, and ``multimodal_parts`` is the total count of
+        non-text multimodal content parts across ``canonical_messages``.
 
     Raises:
         ContextOverflow: If the hard-pinned active turn alone exceeds ``limits.max_messages`` or
             ``history_budget_chars``.
     """
     if not messages and (tail_observation is None or not tail_observation.strip()):
-        return [], [], 0, 0
+        return [], [], 0, 0, 0
 
     max_messages = limits.max_messages
     hash_cache = binary_hash_cache if binary_hash_cache is not None else {}
@@ -259,47 +261,20 @@ def _trim_model_messages_with_budget(
     # Measure each group using its canonical representation and context_window.py sizing rules
     group_canonicals: list[list[dict[str, Any]]] = []
     group_stats: list[tuple[int, int]] = []
+    group_multimodal: list[int] = []
     for group in groups:
         group_canonical = messages_to_canonical_history(group, binary_hash_cache=hash_cache)
         char_size = sum(estimate_message_size(m, limits=limits) for m in group_canonical)
+        mm_parts = sum(count_message_multimodal_parts(m) for m in group_canonical)
         group_canonicals.append(group_canonical)
         group_stats.append((len(group_canonical), char_size))
+        group_multimodal.append(mm_parts)
 
-    pinned_idx: set[int] = {len(groups) - 1}
-
-    pinned_msgs = sum(group_stats[i][0] for i in pinned_idx)
-    pinned_chars = sum(group_stats[i][1] for i in pinned_idx)
-
-    if pinned_msgs > max_messages:
-        raise ContextOverflow('pinned_turns_too_many', 'Pinned turns exceed message limit')
-
-    if pinned_chars > history_budget_chars:
-        raise ContextOverflow('pinned_turns_too_large', 'Mandatory turns exceed budget')
-
-    keep: set[int] = set(pinned_idx)
-    kept_msgs = pinned_msgs
-    kept_chars = pinned_chars
-
-    # Soft-pin group 0: retain the initial turn while budget allows, but drop it before ContextOverflow
-    if 0 not in keep:
-        g0_msgs, g0_chars = group_stats[0]
-        if kept_msgs + g0_msgs <= max_messages and kept_chars + g0_chars <= history_budget_chars:
-            keep.add(0)
-            kept_msgs += g0_msgs
-            kept_chars += g0_chars
-
-    # Extend with a continuous recent tail; ``break`` avoids gaps in recent reasoning
-    for idx in range(len(groups) - 2, 0, -1):
-        if idx in keep:
-            continue
-        group_msgs, group_chars = group_stats[idx]
-        if kept_msgs + group_msgs > max_messages:
-            break
-        if kept_chars + group_chars > history_budget_chars:
-            break
-        keep.add(idx)
-        kept_chars += group_chars
-        kept_msgs += group_msgs
+    keep = select_context_groups(
+        group_stats,
+        max_messages=max_messages,
+        history_budget_chars=history_budget_chars,
+    )
 
     trimmed: list[ModelMessage] = []
     canonical: list[dict[str, Any]] = []
@@ -308,11 +283,14 @@ def _trim_model_messages_with_budget(
         canonical.extend(group_canonicals[idx])
 
     dropped_msgs = sum(group_stats[i][0] for i in range(len(groups)) if i not in keep)
+    kept_chars = sum(group_stats[idx][1] for idx in keep)
+    kept_multimodal = sum(group_multimodal[idx] for idx in keep)
     preserved = _preserve_system_prompt_parts(normalized, trimmed)
     if len(preserved) != len(trimmed):
         canonical = messages_to_canonical_history(preserved, binary_hash_cache=hash_cache)
         kept_chars = sum(estimate_message_size(m, limits=limits) for m in canonical)
-    return preserved, canonical, dropped_msgs, kept_chars
+        kept_multimodal = sum(count_message_multimodal_parts(m) for m in canonical)
+    return preserved, canonical, dropped_msgs, kept_chars, kept_multimodal
 
 
 def trim_model_messages(
@@ -348,7 +326,7 @@ def trim_model_messages(
     )
     filtered = [m for m in messages if not is_discarded_model_response(m)]
 
-    trimmed, _, _, _ = _trim_model_messages_with_budget(
+    trimmed, _, _, _, _ = _trim_model_messages_with_budget(
         filtered,
         history_budget_chars=history_budget,
         tail_observation=tail_observation,
@@ -410,7 +388,7 @@ def prepare_model_history(
         tool_schema_chars=tool_schema_chars,
     )
     filtered = [m for m in messages if not is_discarded_model_response(m)]
-    trimmed, canonical, dropped_msgs, window_chars = _trim_model_messages_with_budget(
+    trimmed, canonical, dropped_msgs, window_chars, multimodal_parts = _trim_model_messages_with_budget(
         filtered,
         history_budget_chars=history_budget,
         tail_observation=tail_observation,
@@ -425,4 +403,5 @@ def prepare_model_history(
         dropped_msgs=dropped_msgs,
         window_chars=window_chars,
         tool_schema_chars=tool_schema_chars,
+        multimodal_parts=multimodal_parts,
     )

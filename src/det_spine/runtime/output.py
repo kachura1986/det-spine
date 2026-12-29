@@ -10,7 +10,7 @@ import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 
 from pydantic_ai import ModelRetry, RunContext
 from pydantic_ai.messages import ModelResponse, TextPart, ThinkingPart, ToolCallPart
@@ -30,6 +30,7 @@ from ..domain import (
     resolve_postcondition_name,
     unpack_postcondition,
 )
+from ..domain.postcondition import parse_structured_json
 from ._internal import _is_budget_time_expired, _PostconditionAbort, _TerminationAbort
 from .deps import PydanticRunDeps
 from .history import is_discarded_model_response, tool_call_from_part
@@ -292,11 +293,50 @@ async def _record_postcondition_error(
     return _PostconditionAbort(cleaned_answer)
 
 
+def _handle_verification_failure(
+        *,
+        deps: PydanticRunDeps,
+        candidate_answer: str,
+        observation_body: str,
+        postcondition_limit: int | None,
+        retries: int,
+) -> NoReturn:
+    """
+    Shared fail path for ``output_schema`` / ``postcondition`` rejections within one step attempt.
+
+    CONTRACT: preserves the single-attempt semantics of the former inline postcondition tail —
+    ``POSTCONDITION_FAILED`` when prior retries reach ``postcondition_limit``, a deferred
+    ``pending_postcondition_observation`` + ``BUDGET_STEPS`` abort when no step can start and
+    finalization is allowed, otherwise ``ModelRetry`` with the formatted observation.
+    """
+    if postcondition_limit is not None and retries >= postcondition_limit:
+        raise _TerminationAbort(TerminationReason.POSTCONDITION_FAILED, answer=candidate_answer)
+
+    deps.progress.last_text_candidate = None
+    observation = format_observation(observation_body)
+    budget = deps.budget
+    if not budget.can_start_step():
+        if (
+                not deps.policy.fail_closed_on_budget
+                and deps.policy.finalize_on_max_steps
+                and deps.tools.has_tool_results
+        ):
+            deps.progress.pending_postcondition_observation = observation
+        raise _TerminationAbort(TerminationReason.BUDGET_STEPS)
+
+    raise ModelRetry(observation)
+
+
 async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
     """
-    Validate candidate final answers against pending retry observations and ``Task.postcondition``.
+    Validate candidate final answers against ``Task.output_schema`` and ``Task.postcondition``.
 
-    CONTRACT: strips reasoning tags via ``strip_reasoning_tags(answer)`` before verification and supports synchronous
+    CONTRACT: strips reasoning tags via ``strip_reasoning_tags(answer)`` before verification. When
+    ``task.output_schema`` is set, the cleaned answer is parsed fail-closed via
+    :func:`~det_spine.domain.postcondition.parse_structured_json` under rule
+    ``output_schema:<name>``; on success the canonical JSON (``sort_keys=True``) becomes the candidate
+    handed to the optional domain ``postcondition`` within the same step attempt, and the parsed dict is
+    stored in ``progress.last_parsed_data`` only after every configured rule passes. Supports synchronous
     callables, async callables, and :class:`~det_spine.domain.PostconditionSpec`. Async verifiers run under nested
     ``asyncio.timeout(budget.remaining_seconds())`` and optional ``asyncio.timeout(spec.timeout_seconds)`` scopes to
     distinguish run wall-clock exhaustion (``_TerminationAbort(TerminationReason.BUDGET_TIME)`` with ``answer=None``),
@@ -310,6 +350,7 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
     """
     deps = ctx.deps
     progress = deps.progress
+    progress.last_parsed_data = None
 
     if progress.pending_retry_observation is not None:
         observation = progress.pending_retry_observation
@@ -338,12 +379,12 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
 
     cleaned_answer = strip_reasoning_tags(answer)
 
+    output_schema = deps.task.output_schema
     postcondition = deps.task.postcondition
-    if postcondition is None:
+    if output_schema is None and postcondition is None:
         return cleaned_answer
 
     budget = deps.budget
-    rule = resolve_postcondition_name(postcondition, deps.task.postcondition_name)
     retries = progress.postcondition_attempts
     attempt = retries + 1
     postcondition_limit = deps.policy.postcondition_limit
@@ -351,12 +392,89 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
     if postcondition_limit is not None:
         remaining_retries = min(remaining_retries, max(0, postcondition_limit - retries))
 
+    canonical_data: dict[str, Any] | None = None
+    candidate_for_postcondition = cleaned_answer
+
+    if output_schema is not None:
+        schema_rule = f"output_schema:{deps.task.output_schema_name or output_schema.__name__}"
+        t0 = time.monotonic()
+        try:
+            parsed = parse_structured_json(cleaned_answer, output_schema)
+        except Exception as exc:
+            raise await _record_postcondition_error(
+                deps=deps,
+                rule=schema_rule,
+                attempt=attempt,
+                retries=retries,
+                remaining_retries=remaining_retries,
+                cleaned_answer=cleaned_answer,
+                exc=exc,
+                t0=t0,
+                log_message='Output schema verification failed.',
+            ) from exc
+        schema_ms = elapsed_ms(t0)
+
+        if parsed[0] is True:
+            _, canonical_data, candidate_for_postcondition = cast(
+                tuple[Literal[True], dict[str, Any], str],
+                parsed,
+            )
+            schema_note = 'ok'
+            schema_status: Literal['passed', 'failed'] = 'passed'
+        else:
+            schema_note = cast(tuple[Literal[False], str], parsed)[1]
+            schema_status = 'failed'
+
+        progress.postcondition_attempts = attempt
+        deps.trace.postcondition(
+            step=budget.steps,
+            rule=schema_rule,
+            status=schema_status,
+            attempt=attempt,
+            retries=retries,
+            remaining_retries=remaining_retries,
+            note=schema_note,
+            latency_ms=schema_ms,
+            budget=budget,
+        )
+        if deps.event_sink is not None:
+            await emit_agent_event(
+                deps.event_sink,
+                PostconditionCheckedEvent(
+                    run_id=deps.trace.run_id,
+                    agent_name=deps.trace.agent_name,
+                    step=budget.steps,
+                    rule=schema_rule,
+                    status=schema_status,
+                    attempt=attempt,
+                    retries=retries,
+                    remaining_retries=remaining_retries,
+                    duration_ms=schema_ms,
+                ),
+            )
+
+        if schema_status == 'failed':
+            _handle_verification_failure(
+                deps=deps,
+                candidate_answer=cleaned_answer,
+                observation_body=f'Output schema not satisfied: {schema_note}',
+                postcondition_limit=postcondition_limit,
+                retries=retries,
+            )
+
+        if postcondition is None:
+            progress.last_parsed_data = canonical_data
+            return candidate_for_postcondition
+
+    assert postcondition is not None
+    rule = resolve_postcondition_name(postcondition, deps.task.postcondition_name)
+
     verifier_fn, spec_timeout, is_async = unpack_postcondition(postcondition)
 
     if not is_async:
         t0 = time.monotonic()
         try:
-            ok, note = evaluate_postcondition(cast(Postcondition, verifier_fn), cleaned_answer)
+            ok, note = evaluate_postcondition(cast(Postcondition, verifier_fn), candidate_for_postcondition)
         except Exception as exc:
             raise await _record_postcondition_error(
                 deps=deps,
@@ -364,7 +482,7 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
                 attempt=attempt,
                 retries=retries,
                 remaining_retries=remaining_retries,
-                cleaned_answer=cleaned_answer,
+                cleaned_answer=candidate_for_postcondition,
                 exc=exc,
                 t0=t0,
             ) from exc
@@ -380,9 +498,9 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
             async with asyncio.timeout(remaining) as budget_cm:
                 if spec_timeout is not None:
                     async with asyncio.timeout(spec_timeout) as spec_cm:
-                        ok, note = await evaluate_postcondition_async(verifier_fn, cleaned_answer)
+                        ok, note = await evaluate_postcondition_async(verifier_fn, candidate_for_postcondition)
                 else:
-                    ok, note = await evaluate_postcondition_async(verifier_fn, cleaned_answer)
+                    ok, note = await evaluate_postcondition_async(verifier_fn, candidate_for_postcondition)
         except TimeoutError as exc:
             latency_ms = elapsed_ms(t0)
             if _is_budget_time_expired(budget_cm, budget):
@@ -406,7 +524,7 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
                 attempt=attempt,
                 retries=retries,
                 remaining_retries=remaining_retries,
-                cleaned_answer=cleaned_answer,
+                cleaned_answer=candidate_for_postcondition,
                 exc=exc,
                 t0=t0,
                 log_message=log_message,
@@ -418,7 +536,7 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
                 attempt=attempt,
                 retries=retries,
                 remaining_retries=remaining_retries,
-                cleaned_answer=cleaned_answer,
+                cleaned_answer=candidate_for_postcondition,
                 exc=exc,
                 t0=t0,
             ) from exc
@@ -455,20 +573,14 @@ async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
         )
 
     if ok:
-        return cleaned_answer
+        if canonical_data is not None:
+            progress.last_parsed_data = canonical_data
+        return candidate_for_postcondition
 
-    if postcondition_limit is not None and retries >= postcondition_limit:
-        raise _TerminationAbort(TerminationReason.POSTCONDITION_FAILED, answer=cleaned_answer)
-
-    progress.last_text_candidate = None
-    observation = format_observation(f'Postcondition not satisfied: {note}')
-    if not budget.can_start_step():
-        if (
-                not deps.policy.fail_closed_on_budget
-                and deps.policy.finalize_on_max_steps
-                and deps.tools.has_tool_results
-        ):
-            progress.pending_postcondition_observation = observation
-        raise _TerminationAbort(TerminationReason.BUDGET_STEPS)
-
-    raise ModelRetry(observation)
+    _handle_verification_failure(
+        deps=deps,
+        candidate_answer=candidate_for_postcondition,
+        observation_body=f'Postcondition not satisfied: {note}',
+        postcondition_limit=postcondition_limit,
+        retries=retries,
+    )

@@ -463,33 +463,106 @@ def test_snapshot_honors_explicit_elapsed_seconds_and_rejects_invalid_values(mon
     assert elapsed_calls == 0
 
 
+def test_budget_token_breakdown_defaults_and_direct_tokens_compatibility():
+    """All five flat token counters default to 0, direct Budget(..., tokens=500) stays valid, and snapshot keys remain unchanged."""
+    default_budget = Budget(limits=make_budget_limits())
+    assert default_budget.tokens == 0
+    assert default_budget.in_tokens == 0
+    assert default_budget.out_tokens == 0
+    assert default_budget.cached_tokens == 0
+    assert default_budget.cache_write_tokens == 0
+    assert default_budget.reasoning_tokens == 0
+
+    direct = Budget(limits=make_budget_limits(), tokens=500)
+    assert direct.tokens == 500
+    assert direct.in_tokens == 0
+    assert direct.out_tokens == 0
+    assert direct.cached_tokens == 0
+    assert direct.cache_write_tokens == 0
+    assert direct.reasoning_tokens == 0
+    assert set(direct.snapshot()) == {'steps', 'tokens', 'cost', 'seconds'}
+
+    for field_name in ('in_tokens', 'out_tokens', 'cached_tokens', 'cache_write_tokens', 'reasoning_tokens'):
+        with pytest.raises(ValidationError, match=field_name):
+            Budget(limits=make_budget_limits(), **{field_name: -1})  # type: ignore[arg-type]
+
+
 def test_record_llm_accumulates_and_rejects_invalid_values():
-    """record_llm accumulates usage and raises ValidationError on negative, non-strict, or non-finite values."""
+    """record_llm accumulates all 5 token categories atomically and leaves all 7 fields unchanged on ValidationError."""
     budget = Budget(limits=make_budget_limits())
-    budget.record_llm(in_tokens=100, out_tokens=50, cost=0.01)
-    budget.record_llm(in_tokens=200, out_tokens=25, cost=0.02)
+    budget.record_llm(
+        in_tokens=100,
+        out_tokens=50,
+        cost=0.01,
+        cached_tokens=20,
+        cache_write_tokens=10,
+        reasoning_tokens=15,
+    )
+    budget.record_llm(
+        in_tokens=200,
+        out_tokens=25,
+        cost=0.02,
+        cached_tokens=40,
+        cache_write_tokens=5,
+        reasoning_tokens=5,
+    )
 
     assert budget.tokens == 375
+    assert budget.in_tokens == 300
+    assert budget.out_tokens == 75
+    assert budget.cached_tokens == 60
+    assert budget.cache_write_tokens == 15
+    assert budget.reasoning_tokens == 20
     assert budget.cost == pytest.approx(0.03)
+    assert set(budget.snapshot()) == {'steps', 'tokens', 'cost', 'seconds'}
 
-    with pytest.raises(ValidationError):
-        budget.record_llm(in_tokens=-10, out_tokens=0, cost=0.0)
+    def _state(b: Budget) -> tuple[int, int, int, int, int, int, float]:
+        return (
+            b.tokens,
+            b.in_tokens,
+            b.out_tokens,
+            b.cached_tokens,
+            b.cache_write_tokens,
+            b.reasoning_tokens,
+            b.cost,
+        )
 
-    with pytest.raises(ValidationError):
-        budget.record_llm(in_tokens=0, out_tokens=-1, cost=0.0)
+    before = _state(budget)
+    invalid_calls: list[dict[str, Any]] = [
+        {'in_tokens': -10, 'out_tokens': 5, 'cost': 0.01},
+        {'in_tokens': 5, 'out_tokens': -1, 'cost': 0.01},
+        {'in_tokens': 5, 'out_tokens': 5, 'cost': 0.01, 'cached_tokens': -1},
+        {'in_tokens': 5, 'out_tokens': 5, 'cost': 0.01, 'cache_write_tokens': -1},
+        {'in_tokens': 5, 'out_tokens': 5, 'cost': 0.01, 'reasoning_tokens': -1},
+        {'in_tokens': 5, 'out_tokens': 5, 'cost': -0.01},
+        {'in_tokens': 5, 'out_tokens': 5, 'cost': float('inf')},
+        {'in_tokens': 5, 'out_tokens': 5, 'cost': float('-inf')},
+        {'in_tokens': 5, 'out_tokens': 5, 'cost': float('nan')},
+    ]
+    for param in ('in_tokens', 'out_tokens', 'cached_tokens', 'cache_write_tokens', 'reasoning_tokens'):
+        for bad_token in (True, False, 1.0, '10'):
+            kwargs: dict[str, Any] = {'in_tokens': 10, 'out_tokens': 5, 'cost': 0.01}
+            kwargs[param] = bad_token
+            invalid_calls.append(kwargs)
 
-    for bad_token in (True, False, 1.0, '10'):
+    for bad_kwargs in invalid_calls:
         with pytest.raises(ValidationError):
-            budget.record_llm(in_tokens=bad_token, out_tokens=0, cost=0.0)  # type: ignore[arg-type]
-        with pytest.raises(ValidationError):
-            budget.record_llm(in_tokens=0, out_tokens=bad_token, cost=0.0)  # type: ignore[arg-type]
+            budget.record_llm(**bad_kwargs)
+        assert _state(budget) == before
 
+    # Cost float overflow to inf must fail atomically before mutating any token or cost counter
+    overflow_budget = Budget(limits=make_budget_limits(), cost=1e308)
+    overflow_before = _state(overflow_budget)
     with pytest.raises(ValidationError):
-        budget.record_llm(in_tokens=0, out_tokens=0, cost=-0.01)
-
-    for non_finite in (float('inf'), float('-inf'), float('nan')):
-        with pytest.raises(ValidationError):
-            budget.record_llm(in_tokens=0, out_tokens=0, cost=non_finite)
+        overflow_budget.record_llm(
+            in_tokens=10,
+            out_tokens=5,
+            cost=1e308,
+            cached_tokens=2,
+            cache_write_tokens=1,
+            reasoning_tokens=3,
+        )
+    assert _state(overflow_budget) == overflow_before
 
 
 def test_elapsed_uses_monotonic_clock():

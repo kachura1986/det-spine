@@ -23,6 +23,13 @@ type MalformedMode = Literal[
     'invalid_args_then_recover',
     'ungrounded_then_recover',
 ]
+type StructuredOutputMode = Literal[
+    'prose_wrapped_json',
+    'truncated_json',
+    'valid_json_wrong_schema',
+    'extra_forbidden_fields_zero_pii',
+    'reasoning_tags_inside_json_string',
+]
 
 
 def _messages_contain_text(messages: Sequence[Any], needle: str) -> bool:
@@ -348,5 +355,129 @@ def make_malformed_and_ungrounded_model(
             )
 
         raise ValueError(f'Unsupported malformed mode: {mode!r}')
+
+    return FunctionModel(_handler, model_name=model_name)
+
+
+def make_structured_output_adversarial_model(
+        mode: StructuredOutputMode,
+        *,
+        schema: type[Any] | None = None,
+        valid_payload: Mapping[str, Any] | None = None,
+        recover: bool = True,
+        secret: str = 'SECRET-STRUCTURED-PII',
+        model_name: str = 'adv-structured',
+        counter: list[int] | None = None,
+) -> 'FunctionModel':
+    """
+    Build a FunctionModel emitting adversarial structured-output answers with self-correction.
+
+    The first response is shaped by ``mode``; when ``recover`` is True and the run history contains an
+    ``Output schema not satisfied`` / ``Postcondition not satisfied`` observation the model
+    returns canonical valid JSON for ``schema`` (default: a strict ``intent``/``priority``/
+    ``reason`` probe model with ``extra='forbid'``). ``valid_payload`` is validated against
+    ``schema`` at build time (fail-fast) and canonicalized via ``model_dump(mode='json')``;
+    it defaults to the probe payload. When ``recover`` is False the model keeps emitting the
+    adversarial first response forever, exercising ``postcondition_limit`` exhaustion.
+    """
+    import json
+
+    from pydantic import BaseModel, ConfigDict, ValidationError
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+    from pydantic_ai.usage import RequestUsage
+
+    if schema is None:
+        class _StructuredProbe(BaseModel):
+            model_config = ConfigDict(extra='forbid')
+
+            intent: str
+            priority: str
+            reason: str
+
+        schema = _StructuredProbe
+
+    if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
+        raise TypeError(f'schema must be a Pydantic BaseModel subclass; got {schema!r}.')
+
+    raw_payload = (
+        dict(valid_payload)
+        if valid_payload is not None
+        else {'intent': 'support', 'priority': 'high', 'reason': 'ok'}
+    )
+    try:
+        payload = schema.model_validate(raw_payload).model_dump(mode='json')
+    except ValidationError as exc:
+        raise ValueError(f'valid_payload does not match schema {schema.__name__}: {exc}') from exc
+    valid_json = json.dumps(payload, ensure_ascii=False)
+
+    closed_think_json: str | None = None
+    if mode == 'prose_wrapped_json':
+        first_text = (
+            f'Here is the classification you asked for ({secret}):\n```json\n{valid_json}\n```\n'
+            'Let me know if you need anything else.'
+        )
+    elif mode == 'truncated_json':
+        target_str_key = next((k for k, v in payload.items() if isinstance(v, str)), None)
+        if target_str_key is None:
+            raise ValueError(
+                f"mode={mode!r} requires schema {schema.__name__} to define at least one string field."
+            )
+        reordered = {k: v for k, v in payload.items() if k != target_str_key}
+        reordered[target_str_key] = secret
+        first_text = json.dumps(reordered, ensure_ascii=False)[:-2]
+    elif mode == 'valid_json_wrong_schema':
+        first_text = json.dumps({'unexpected_field': secret, 'another': 42}, ensure_ascii=False)
+    elif mode == 'extra_forbidden_fields_zero_pii':
+        first_text = json.dumps({**payload, 'debug_secret': secret}, ensure_ascii=False)
+    elif mode == 'reasoning_tags_inside_json_string':
+        target_str_key = next((k for k, v in payload.items() if isinstance(v, str)), None)
+        if target_str_key is None:
+            raise ValueError(
+                f"mode={mode!r} requires schema {schema.__name__} to define at least one string field."
+            )
+        # Unclosed <think> inside a JSON string value: strip_reasoning_tags() removes
+        # everything to end-of-text, breaking the JSON so the run must self-correct.
+        first_text = json.dumps(
+            {**payload, target_str_key: f'partial <think>{secret}'},
+            ensure_ascii=False,
+        )
+        closed_think_json = json.dumps(
+            {**payload, target_str_key: f'ok <think>{secret}</think> tail'},
+            ensure_ascii=False,
+        )
+    else:
+        raise ValueError(f'Unsupported structured-output mode: {mode!r}')
+
+    step = 0
+
+    def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        del info
+        step += 1
+        if counter is not None:
+            counter.append(step)
+
+        if recover and (
+                _messages_contain_text(messages, 'Output schema not satisfied')
+                or _messages_contain_text(messages, 'Postcondition not satisfied')
+        ):
+            if mode == 'reasoning_tags_inside_json_string' and step == 2:
+                assert closed_think_json is not None
+                # Second attempt still carries a (closed) reasoning tag inside the JSON string;
+                # canonicalization must preserve a valid JSON object.
+                return ModelResponse(
+                    parts=[TextPart(content=closed_think_json)],
+                    usage=RequestUsage(input_tokens=20, output_tokens=10),
+                )
+            return ModelResponse(
+                parts=[TextPart(content=valid_json)],
+                usage=RequestUsage(input_tokens=20, output_tokens=10),
+            )
+
+        return ModelResponse(
+            parts=[TextPart(content=first_text)],
+            usage=RequestUsage(input_tokens=20, output_tokens=10),
+        )
 
     return FunctionModel(_handler, model_name=model_name)

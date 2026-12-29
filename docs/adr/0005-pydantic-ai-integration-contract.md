@@ -65,13 +65,23 @@ private workarounds:
      call/output pairing.
 
 3. **`Budget` and `AgentPolicy` authority over SDK limits.**
-   - Tool and output retry quotas are sized via `_compute_retry_limits()`
-     (`tools = max(max_steps * repeat_limit + 2, 8)`, `output = max_steps + 1`)
-     and `UsageLimits` is configured as a defense-in-depth ceiling
+   - Dynamic per-run tool and output retry quotas are sized via
+     `_compute_retry_limits()` (`tools = max(max_steps * repeat_limit + 2, 8)`,
+     `output = max_steps + 1`) and passed to `agent.run(..., retries=...)`,
+     while `UsageLimits` is configured as a defense-in-depth ceiling
      (`request_limit = max_steps * (max_retries + 1) + 3`,
-     `total_tokens_limit = None`) so `Budget` and `AgentPolicy` remain the sole
-     owners of `BUDGET_STEPS`, `BUDGET_TOKENS`, `BUDGET_COST`, `BUDGET_TIME`,
-     `NO_PROGRESS`, `OUTPUT_TRUNCATED`, `CONTENT_FILTER`, and `REPEATED_ACTION`.
+     `total_tokens_limit = None`). Because the singleton `FunctionToolset`'s
+     static `max_retries` overrides per-run `agent.run(..., retries={'tools': ...})`
+     and would otherwise cap runs whose per-run `budget_limits.max_steps`
+     exceeds the startup default, `build_pydantic_runner()` constructs
+     `FunctionToolset` with a high static safety ceiling
+     (`max(tool_retries, _TOOLSET_MAX_RETRIES_CEILING)`) while authoritative
+     step and anti-loop enforcement stays in `Budget`
+     (`task.budget_limits.max_steps`) and `_preflight_tool_call`
+     (`action_counts[fp] > policy.repeat_limit`). Together, these ensure
+     `Budget` and `AgentPolicy` remain the sole owners of `BUDGET_STEPS`,
+     `BUDGET_TOKENS`, `BUDGET_COST`, `BUDGET_TIME`, `NO_PROGRESS`,
+     `OUTPUT_TRUNCATED`, `CONTENT_FILTER`, and `REPEATED_ACTION`.
    - Empty, incomplete, and fan-out-exceeded replies are converted into a
      flagged placeholder (`_discarded_model_response`, using
      `_DISCARDED_RESPONSE_SENTINEL` and `provider_details`) that forces
@@ -90,9 +100,14 @@ private workarounds:
      per-instance `_det_spine_configured` attribute (immune to GC `id()` reuse).
    - `_validate_external_agent(agent)` rejects external `Agent` instances that
      carry custom `_output_validators` (directing callers to
-     `Task.postcondition`) or unmanaged tools/toolsets lacking the
-     `_det_spine_toolset` marker (directing callers to `ToolRegistry` and
-     `build_pydantic_runner`).
+     `Task.postcondition` / `Task.output_schema`) or unmanaged tools/toolsets
+     lacking the `_det_spine_toolset` marker (directing callers to
+     `ToolRegistry` and `build_pydantic_runner`).
+   - External `PydanticAgentRunner(agent)` instances constructed outside
+     `build_pydantic_runner()` leave `base_tool_schema_chars` and
+     `dynamic_pool_schema_chars` as `None`, causing `AgentService.estimate()`
+     to record `'tool_schema_chars_unavailable_for_external_runner'` in
+     `PreflightEstimate.assumptions`.
 
 5. **Tested version range, inventory of upstream touchpoints, and canary defense.**
    - **Verified compatibility range:** `pyproject.toml` declares
@@ -144,8 +159,10 @@ private workarounds:
        and `provider_error_type` attributes).
      - `ImageUrl` / `BinaryContent` module check and `vendor_metadata` cloning
        in `det_spine/domain/_snapshot.py` (`cls.__module__.startswith('pydantic_ai.')`
-       without importing `pydantic_ai`); note that while `ImageUrlLike` and
-       `BinaryContentLike` in `det_spine/domain/types.py` are structural
+       without importing `pydantic_ai`, shared by `validate_initial_messages()`,
+       `snapshot_initial_messages_async()`, `stage_initial_messages()`, and
+       `project_initial_messages_for_sizing()`); note that while `ImageUrlLike`
+       and `BinaryContentLike` in `det_spine/domain/types.py` are structural
        `Protocol` types for static typing, the runtime accepts only native
        `pydantic_ai.messages.ImageUrl` / `BinaryContent` instances and
        OpenAI-style mappings.
@@ -157,7 +174,8 @@ private workarounds:
        `tests/runtime/test_models.py`
        (`test_private_wrapper_model_settings_contract`),
        `tests/runtime/test_toolset.py`
-       (`test_tool_definition_strict_canary_and_make_tool_prepare_contract`),
+       (`test_tool_definition_strict_canary_and_make_tool_prepare_contract` and
+       `test_function_toolset_max_retries_does_not_cap_per_run_budget_override_canary`),
        and `tests/runtime/test_errors.py`
        (`test_pydantic_exception_contracts_canary`, verifying
        `ModelConnectionError`, `ModelQuotaExceededError`, and

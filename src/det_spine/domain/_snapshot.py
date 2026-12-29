@@ -155,6 +155,74 @@ def parse_user_content_mapping(item: Mapping[str, Any]) -> tuple[Literal['text',
     raise ValueError(f"Unsupported user content item type: {item_type!r}.")
 
 
+def _project_user_content_item_for_sizing(item: Any) -> dict[str, Any]:
+    """Project a validated multimodal user content item into the dict shape expected by context sizing helpers."""
+    if isinstance(item, str):
+        return {'type': 'text', 'text': item}
+
+    if _is_native_multimodal_item(item):
+        return {'type': type(item).__name__}
+
+    if isinstance(item, Mapping):
+        kind, value = parse_user_content_mapping(item)
+        if kind == 'text':
+            return {'type': 'text', 'text': value}
+        return {'type': 'image_url'}
+
+    raise AssertionError(f'Unexpected user content item of type {type(item).__name__!r}.')
+
+
+def project_initial_messages_for_sizing(
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        max_attachment_bytes: int | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Validate ``messages`` and project them into canonical sizing dicts without copying buffers or hashing payloads.
+
+    CONTRACT: SDK-free single source of truth for pre-flight context sizing. Validates message structure and
+    optional ``max_attachment_bytes`` via :func:`_inspect_initial_messages` (``collect_mutable=False``) without
+    deep-copying binary buffers or computing SHA-256 digests. Projects strings, lists/tuples, OpenAI-style
+    ``'text'`` / ``'image_url'`` mappings, and native PydanticAI ``ImageUrl`` / ``BinaryContent`` instances
+    (detected via :func:`_is_native_multimodal_item` without importing ``pydantic_ai``) into the exact dict
+    layout expected by ``estimate_message_size()`` and ``count_message_multimodal_parts()``.
+
+    Raises:
+        ValueError: If ``max_attachment_bytes`` is invalid or ``messages`` fails structural or byte-limit
+            validation per :func:`validate_initial_messages`.
+    """
+    _inspect_initial_messages(
+        messages,
+        max_attachment_bytes=max_attachment_bytes,
+        collect_mutable=False,
+    )
+
+    projected: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get('role')
+        content = msg.get('content')
+        if role == 'assistant':
+            projected.append({
+                'role': 'assistant',
+                'content': content or '',
+            })
+            continue
+
+        if content is None:
+            projected_content: str | list[dict[str, Any]] = ''
+        elif isinstance(content, str):
+            projected_content = content
+        else:
+            projected_content = [_project_user_content_item_for_sizing(item) for item in content]
+
+        projected.append({
+            'role': 'user',
+            'content': projected_content,
+        })
+
+    return projected
+
+
 def _deep_snapshot(
         value: Any,
         *,

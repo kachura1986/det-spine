@@ -12,6 +12,7 @@ import pytest
 from _testing import build_clean_subprocess_env
 
 import det_spine
+import det_spine.context
 import det_spine.domain
 
 SOURCE_ROOT = Path(det_spine.__file__).resolve().parent.parent
@@ -50,9 +51,11 @@ DOMAIN_ONLY_EXPORTS = frozenset({
     'evaluate_postcondition',
     'guard_event_sink',
     'parse_user_content_mapping',
+    'project_initial_messages_for_sizing',
     'resolve_postcondition_name',
     'stage_initial_messages',
     'unpack_postcondition',
+    'validate_output_schema',
     'validate_postcondition',
 })
 
@@ -71,6 +74,16 @@ PUBLIC_SUBPACKAGES = (
     'det_spine.tools',
     'det_spine.tracing',
 )
+
+INTERNAL_CROSS_LAYER_HELPERS = frozenset({
+    'compute_toolset_schema_chars',
+    'count_message_multimodal_parts',
+    'estimate_tool_schema_chars',
+    'estimate_window_min_input_cost',
+    'measure_tool_schema_chars',
+    'parse_structured_json',
+    'select_context_groups',
+})
 
 _CORE_NON_PROVIDER_FORBIDDEN = (
         GLOBAL_DENYLIST
@@ -141,6 +154,14 @@ LAYER_ISOLATION_RULES: tuple[tuple[str, tuple[str, ...], frozenset[str]], ...] =
         }),
     ),
     (
+        'runtime_gate',
+        ('det_spine/runtime/gate.py',),
+        _CORE_NON_PROVIDER_FORBIDDEN | frozenset({
+            'det_spine.service',
+            'det_spine.builder',
+        }),
+    ),
+    (
         'runtime',
         (
             'det_spine/runtime/__init__.py',
@@ -185,7 +206,8 @@ def test_package_version_matches_pyproject_and_metadata() -> None:
 
 
 def test_public_exports_resolve_without_duplicates() -> None:
-    """Root and public subpackage __all__ lists resolve without duplicates and uphold the det_spine/domain facade boundary."""
+    """Root and public subpackage __all__ lists resolve without duplicates and uphold facade boundaries."""
+    all_public_exports: set[str] = set()
     for mod_name in ('det_spine', *PUBLIC_SUBPACKAGES):
         mod = importlib.import_module(mod_name)
         exports = getattr(mod, '__all__', None)
@@ -193,13 +215,24 @@ def test_public_exports_resolve_without_duplicates() -> None:
         assert len(exports) == len(set(exports)), f'Duplicate exports in {mod_name}.__all__'
         for name in exports:
             assert hasattr(mod, name), f'{mod_name}.{name} could not be resolved'
+        all_public_exports.update(exports)
 
     root_exports = set(det_spine.__all__)
     domain_exports = set(det_spine.domain.__all__)
+    context_exports = set(det_spine.context.__all__)
 
     assert domain_exports - root_exports == DOMAIN_ONLY_EXPORTS
     assert ROOT_ONLY_DOMAIN_TYPES <= root_exports
     assert ROOT_ONLY_DOMAIN_TYPES.isdisjoint(domain_exports)
+
+    # Preflight symbols belong exclusively to det_spine.context.__all__ (not root det_spine.__all__)
+    assert {'PreflightEstimate', 'estimate_preflight_cost'} <= context_exports
+    assert {'PreflightEstimate', 'estimate_preflight_cost'}.isdisjoint(root_exports)
+    assert not hasattr(det_spine, 'PreflightEstimate')
+    assert not hasattr(det_spine, 'estimate_preflight_cost')
+
+    # Internal cross-layer helpers remain outside every public __all__
+    assert INTERNAL_CROSS_LAYER_HELPERS.isdisjoint(all_public_exports)
 
 
 # ---------------------------------------------------------------------------

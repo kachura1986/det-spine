@@ -16,6 +16,7 @@ from _testing import (
     SyncReturningCoroEventSink,
     assert_free_slots,
     assert_no_resource_warnings,
+    echo_tool,
     make_budget_limits,
     make_mutable_binary_content,
     make_pydantic_runner,
@@ -23,13 +24,26 @@ from _testing import (
     read_jsonl,
     user_msg,
 )
-from pydantic_ai.messages import BinaryContent
+from pydantic import BaseModel
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RequestUsage
 
 from det_spine import (
     DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS,
     DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
     EVENT_SCHEMA_VERSION,
+    MIN_EXPECTED_TOKENS,
     TRACE_SCHEMA_VERSION,
+    UNSET,
     AgentPolicy,
     AgentQueueTimeoutError,
     AgentResult,
@@ -43,11 +57,12 @@ from det_spine._utils import stable_hash
 from det_spine.domain import (
     AgentEvent,
     FinishedEvent,
+    PostconditionCheckedEvent,
     RunStartedEvent,
     StepStartedEvent,
 )
 from det_spine.runner import StreamingAgentRunner
-from det_spine.service import DEFAULT_EVENT_QUEUE_SIZE, AgentEventStream, AgentService
+from det_spine.service import DEFAULT_EVENT_QUEUE_SIZE, AgentEventStream, AgentService, _QueueEventSink
 
 # ---------------------------------------------------------------------------
 # Basic streaming, synchronous validation, staging & lazy start
@@ -95,6 +110,298 @@ async def test_plain_agent_runner_emits_service_level_events_in_run_and_stream(s
     with pytest.raises(StopAsyncIteration):
         await stream.__anext__()
     await assert_free_slots(semaphore, 1)
+
+
+class _StreamProbeSchema(BaseModel):
+    intent: str
+    priority: str = 'medium'
+
+
+async def test_stream_output_schema_override_reaches_task_and_events(service_kwargs):
+    """stream() applies output_schema overrides to the Task and emits the standard lifecycle events."""
+    runner = FakeRunner()
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=asyncio.Semaphore(1),
+        agent_name="schema_agent",
+        output_schema=_StreamProbeSchema,
+        output_schema_name="default_schema",
+    )
+
+    streamed: list[AgentEvent] = []
+    async with service.stream(
+            [user_msg("via-stream-schema")],
+            output_schema=_StreamProbeSchema,
+            output_schema_name="run_schema",
+    ) as stream:
+        async for ev in stream:
+            streamed.append(ev)
+
+    assert len(runner.calls) == 1
+    task = runner.calls[0]["task"]
+    assert task.output_schema is _StreamProbeSchema
+    assert task.output_schema_name == "run_schema"
+    assert [ev.kind for ev in streamed] == ["run_started", "finished"]
+    assert isinstance(streamed[-1], FinishedEvent)
+    assert streamed[-1].status == "completed"
+    assert stream.result == streamed[-1].result
+
+    # UNSET inherits the service default schema and name.
+    async with service.stream([user_msg("via-stream-default")]) as stream2:
+        async for _ev in stream2:
+            pass
+    assert runner.calls[1]["task"].output_schema is _StreamProbeSchema
+    assert runner.calls[1]["task"].output_schema_name == "default_schema"
+
+
+async def test_stream_output_schema_with_pydantic_runner_emits_checked_event_and_populates_data(
+        service_kwargs,
+):
+    """stream() over a real PydanticAgentRunner emits PostconditionCheckedEvent and populates result.data."""
+    runner = make_pydantic_runner(
+        make_text_model('{"priority": "high", "intent": "support"}'),
+    )
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=asyncio.Semaphore(1),
+        agent_name="schema_stream_agent",
+    )
+
+    streamed: list[AgentEvent] = []
+    async with service.stream(
+            [user_msg("classify")],
+            output_schema=_StreamProbeSchema,
+            output_schema_name="run_schema",
+    ) as stream:
+        async for ev in stream:
+            streamed.append(ev)
+
+    assert [ev.kind for ev in streamed] == [
+        "run_started",
+        "step_started",
+        "postcondition_checked",
+        "finished",
+    ]
+    pc_event = streamed[2]
+    assert isinstance(pc_event, PostconditionCheckedEvent)
+    assert pc_event.rule == "output_schema:run_schema"
+    assert pc_event.status == "passed"
+
+    finished_event = streamed[-1]
+    assert isinstance(finished_event, FinishedEvent)
+    assert finished_event.status == "completed"
+    assert finished_event.result is not None
+    expected_data = {"intent": "support", "priority": "high"}
+    assert finished_event.result.data == expected_data
+    assert stream.result is not None
+    assert stream.result.data == expected_data
+    assert finished_event.result.data == stream.result.data
+
+
+@pytest.mark.parametrize(
+    ("bad_budget", "expected_exc", "expected_match"),
+    [
+        (None, TypeError, "budget_limits must be a BudgetLimits instance"),
+        (
+                {"max_steps": 2, "max_seconds": 30.0, "max_tokens": 1000, "max_cost": 0.5},
+                TypeError,
+                "budget_limits must be a BudgetLimits instance",
+        ),
+        (123, TypeError, "budget_limits must be a BudgetLimits instance"),
+        ("invalid", TypeError, "budget_limits must be a BudgetLimits instance"),
+        (make_budget_limits(max_tokens=MIN_EXPECTED_TOKENS - 1), ValueError, "MIN_EXPECTED_TOKENS"),
+    ],
+    ids=[
+        "budget_limits_none",
+        "budget_limits_dict",
+        "budget_limits_int",
+        "budget_limits_str",
+        "budget_limits_below_min_tokens",
+    ],
+)
+async def test_stream_rejects_invalid_budget_limits_synchronously_before_semaphore_and_trace(
+        service_kwargs,
+        trace_writer,
+        bad_budget: Any,
+        expected_exc: type[Exception],
+        expected_match: str,
+):
+    """AgentService.stream() validates budget_limits synchronously before slot acquisition and Trace creation."""
+    runner = FakeRunner()
+    semaphore = asyncio.Semaphore(1)
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=semaphore,
+        queue_timeout_seconds=0.05,
+    )
+
+    await semaphore.acquire()
+    try:
+        with pytest.raises(expected_exc, match=expected_match):
+            service.stream([user_msg()], budget_limits=bad_budget)
+    finally:
+        semaphore.release()
+
+    assert trace_writer.flush()
+    assert runner.calls == []
+    assert list(trace_writer.runs_dir.glob("*.jsonl")) == []
+    await assert_free_slots(semaphore, 1)
+
+
+async def test_stream_budget_limits_override_forwards_to_task_trace_and_controls_pydantic_runner_e2e(
+        service_kwargs,
+        trace_writer,
+):
+    """stream(budget_limits=...) forwards per-run limits to Task, t='start', and PydanticAgentRunner without altering the service default."""
+    # (A) Plain runner: override reaches Task and t='start'; omitted/UNSET inherit service default
+    plain_runner = FakeRunner()
+    default_limits = service_kwargs["budget_limits"]
+    override_limits = make_budget_limits(
+        max_steps=4,
+        max_seconds=45.0,
+        max_tokens=MIN_EXPECTED_TOKENS,
+        max_cost=0.25,
+    )
+    plain_service = AgentService(
+        **{**service_kwargs, "runner": plain_runner},
+        semaphore=asyncio.Semaphore(1),
+        agent_name="stream_budget_plain",
+    )
+
+    async with plain_service.stream([user_msg("override")], budget_limits=override_limits) as s1:
+        async for _ in s1:
+            pass
+    async with plain_service.stream([user_msg("default")]) as s2:
+        async for _ in s2:
+            pass
+    async with plain_service.stream([user_msg("unset")], budget_limits=UNSET) as s3:
+        async for _ in s3:
+            pass
+    assert trace_writer.flush()
+
+    assert plain_runner.calls[0]["task"].budget_limits == override_limits
+    assert plain_runner.calls[1]["task"].budget_limits == default_limits
+    assert plain_runner.calls[2]["task"].budget_limits == default_limits
+    assert read_jsonl(plain_runner.calls[0]["trace"].path)[0]["budget_limits"] == override_limits.model_dump()
+    assert read_jsonl(plain_runner.calls[1]["trace"].path)[0]["budget_limits"] == default_limits.model_dump()
+    assert read_jsonl(plain_runner.calls[2]["trace"].path)[0]["budget_limits"] == default_limits.model_dump()
+
+    # (B) PydanticAgentRunner: expanding and tightening max_steps on stream()
+    def _two_step_handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        has_tool_return = any(
+            isinstance(part, ToolReturnPart)
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+        )
+        if not has_tool_return:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="echo", args={"value": "step1"}, tool_call_id="c1")],
+                usage=RequestUsage(input_tokens=20, output_tokens=10),
+            )
+        return ModelResponse(
+            parts=[TextPart(content="stream-done-after-tool")],
+            usage=RequestUsage(input_tokens=20, output_tokens=10),
+        )
+
+    runner = make_pydantic_runner(
+        model=FunctionModel(_two_step_handler, model_name="fake-stream-budget"),
+        tools=[echo_tool()],
+        policy=AgentPolicy(empty_limit=2, repeat_limit=2, finalize_on_max_steps=False),
+        max_steps=1,
+    )
+    tight_service = AgentService(
+        runner=runner,
+        system_prompt="sys",
+        trace_writer=trace_writer,
+        budget_limits=make_budget_limits(max_steps=1, max_seconds=10.0, max_tokens=5000, max_cost=0.0),
+        semaphore=asyncio.Semaphore(1),
+        agent_name="stream_tight",
+    )
+    expanded_limits = make_budget_limits(max_steps=3, max_seconds=10.0, max_tokens=5000, max_cost=0.0)
+
+    async with tight_service.stream([user_msg("go")]) as s_default:
+        async for _ in s_default:
+            pass
+    async with tight_service.stream([user_msg("go")], budget_limits=expanded_limits) as s_expanded:
+        expanded_events = [ev async for ev in s_expanded]
+    assert trace_writer.flush()
+
+    assert s_default.result is not None
+    assert s_default.result.reason is TerminationReason.BUDGET_STEPS
+    assert s_default.result.steps == 1
+
+    assert s_expanded.result is not None
+    assert s_expanded.result.reason is TerminationReason.DONE_UNVERIFIED
+    assert s_expanded.result.answer == "stream-done-after-tool"
+    assert s_expanded.result.steps == 2
+    assert isinstance(expanded_events[-1], FinishedEvent)
+    assert expanded_events[-1].status == "completed"
+    assert s_expanded.result.trace_path is not None
+    assert read_jsonl(s_expanded.result.trace_path)[0]["budget_limits"] == expanded_limits.model_dump()
+
+    generous_service = AgentService(
+        runner=runner,
+        system_prompt="sys",
+        trace_writer=trace_writer,
+        budget_limits=make_budget_limits(max_steps=5, max_seconds=10.0, max_tokens=5000, max_cost=0.0),
+        semaphore=asyncio.Semaphore(1),
+        agent_name="stream_generous",
+    )
+    tightened_limits = make_budget_limits(max_steps=1, max_seconds=10.0, max_tokens=5000, max_cost=0.0)
+    async with generous_service.stream([user_msg("go")], budget_limits=tightened_limits) as s_tightened:
+        async for _ in s_tightened:
+            pass
+    assert trace_writer.flush()
+
+    assert s_tightened.result is not None
+    assert s_tightened.result.reason is TerminationReason.BUDGET_STEPS
+    assert s_tightened.result.steps == 1
+    assert s_tightened.result.trace_path is not None
+    assert read_jsonl(s_tightened.result.trace_path)[0]["budget_limits"] == tightened_limits.model_dump()
+
+
+async def test_non_streaming_runner_consumer_timeout_uses_per_run_budget_limits_override(
+        service_kwargs,
+        trace_writer,
+):
+    """_run_non_streaming_with_events() records stream_consumer_timeout using the per-run overridden budget_limits."""
+    plain_service = AgentService(
+        **{**service_kwargs, "runner": FakeRunner()},
+        semaphore=asyncio.Semaphore(1),
+        agent_name="plain_override_timeout_agent",
+    )
+    override_limits = make_budget_limits(
+        max_steps=7,
+        max_seconds=45.0,
+        max_tokens=5500,
+        max_cost=1.25,
+    )
+    q_plain: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
+    sink_plain = _QueueEventSink(q_plain, put_timeout_seconds=0.05)
+
+    with pytest.raises(asyncio.CancelledError):
+        await plain_service.run(
+            [user_msg("plain-stall")],
+            budget_limits=override_limits,
+            event_sink=sink_plain,
+        )
+
+    assert sink_plain.consumer_timed_out is True
+    plain_run_id = q_plain.get_nowait().run_id
+    assert trace_writer.flush()
+    records = read_jsonl(trace_writer.runs_dir / f"{plain_run_id}.jsonl")
+    assert [(r["t"], r.get("kind")) for r in records] == [
+        ("start", None),
+        ("error", "stream_consumer_timeout"),
+        ("unexpected_error", "CancelledError"),
+    ]
+    assert records[0]["budget_limits"] == override_limits.model_dump()
+    assert records[1]["budget"]["steps"] == "0/7"
+    assert records[1]["budget"]["tokens"] == "0/5500"
+    assert records[1]["budget"]["cost"] == "0.000000/1.25"
+    assert records[1]["budget"]["seconds"].endswith("/45.0")
 
 
 @pytest.mark.parametrize("bad_queue_size", BAD_POSITIVE_INTS)

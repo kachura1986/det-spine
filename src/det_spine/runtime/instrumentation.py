@@ -4,7 +4,6 @@ INTERNAL: this module is not part of the public ``det_spine`` API and is exclude
 backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
 """
 
-import json
 import logging
 import math
 from collections.abc import Mapping, Sequence
@@ -20,20 +19,21 @@ from pydantic_ai.tools import ToolDefinition
 
 from .._context import get_current_run_id
 from .._utils import UNKNOWN_TOOL_PLACEHOLDER, is_non_empty_str
-from ..context import ContextLimits, ContextOverflow
-from ..context.context_window import AgentContextWindow, estimate_message_size
+from ..context import ContextOverflow
+from ..context.context_window import AgentContextWindow
+from ..context.preflight import estimate_window_min_input_cost
 from ..domain import (
     MIN_EXPECTED_TOKENS,
     IncompleteReason,
     Reply,
     StepStartedEvent,
-    TariffRates,
     TerminationReason,
     ToolCall,
     emit_agent_event,
 )
 from ..tools import ToolRegistry
 from ..tools.errors import unknown_tool_result, validation_error_result
+from ..tools.tool import measure_tool_schema_chars
 from ._internal import (
     _DET_SPINE_TOOLSET_ATTR,
     _DISCARDED_RESPONSE_FLAG,
@@ -56,56 +56,6 @@ logger = logging.getLogger(__name__)
 
 _DISCARDED_RESPONSE_SENTINEL: Final[str] = '__det_spine_discarded__'
 _DET_SPINE_CONFIGURED_ATTR: Final[str] = '_det_spine_configured'
-_TOKENS_PER_MILLION: Final[float] = 1_000_000.0
-
-
-def _estimate_tool_definition_chars(tool_def: ToolDefinition) -> int:
-    """Approximate serialized character weight of a single visible ``ToolDefinition``."""
-    payload = {
-        'name': tool_def.name,
-        'description': tool_def.description,
-        'parameters_json_schema': tool_def.parameters_json_schema,
-        'strict': tool_def.strict,
-    }
-    try:
-        return len(json.dumps(payload, ensure_ascii=False, separators=(',', ':'), default=str))
-    except (TypeError, ValueError):
-        return len(repr(payload))
-
-
-def estimate_preflight_min_cost(
-        context_window: AgentContextWindow,
-        *,
-        tariff: TariffRates,
-        limits: ContextLimits,
-) -> float:
-    """
-    Estimate an approximate pre-flight input cost for ``context_window`` using character heuristics.
-
-    CONTRACT: heuristic approximation covering input text, multimodal weights, recorded ``tool_calls``, and
-    visible tool JSON schemas (excludes completion tokens). Divides estimated characters by
-    :attr:`~det_spine.context.ContextLimits.chars_per_token` and truncates to an integer token count (see
-    :class:`~det_spine.context.ContextLimits` for workload tuning); may overestimate on long repetitive ASCII
-    sequences where BPE merges repeated characters into fewer tokens.
-    """
-    window_chars = (
-        context_window.window_chars
-        if context_window.window_chars > 0 or not context_window.messages
-        else sum(
-            estimate_message_size(msg, limits=limits)
-            for msg in context_window.messages
-        )
-    )
-    estimated_chars = len(context_window.system) + window_chars + context_window.tool_schema_chars
-    estimated_in_tokens = int(estimated_chars / limits.chars_per_token)
-
-    min_input_rate = tariff.input_cost_per_million
-    if tariff.cached_input_cost_per_million is not None:
-        min_input_rate = min(min_input_rate, tariff.cached_input_cost_per_million)
-    if tariff.cache_write_cost_per_million is not None:
-        min_input_rate = min(min_input_rate, tariff.cache_write_cost_per_million)
-
-    return (estimated_in_tokens * min_input_rate) / _TOKENS_PER_MILLION
 
 
 def _discarded_model_response(response: ModelResponse) -> ModelResponse:
@@ -148,6 +98,16 @@ class InstrumentedModel(WrapperModel):
         self._deps = deps
         self._tool_def_chars_cache: dict[str, tuple[ToolDefinition, int]] = {}
 
+    @staticmethod
+    def _estimate_tool_definition_chars(tool_def: ToolDefinition) -> int:
+        """Approximate serialized character weight of a single visible ``ToolDefinition``."""
+        return measure_tool_schema_chars(
+            name=tool_def.name,
+            description=tool_def.description,
+            parameters_json_schema=tool_def.parameters_json_schema,
+            strict=tool_def.strict,
+        )
+
     def _estimate_visible_tool_schemas_chars(self, function_tools: Sequence[ToolDefinition]) -> int:
         """Compute cumulative serialized character weight of ``function_tools``, memoized per run by value."""
         total = 0
@@ -157,7 +117,7 @@ class InstrumentedModel(WrapperModel):
             if cached is not None and cached[0] == tool_def:
                 total += cached[1]
                 continue
-            chars = _estimate_tool_definition_chars(tool_def)
+            chars = self._estimate_tool_definition_chars(tool_def)
             cache[tool_def.name] = (tool_def, chars)
             total += chars
         return total
@@ -251,7 +211,7 @@ class InstrumentedModel(WrapperModel):
         remaining_cost = budget.remaining_cost()
         if not math.isinf(remaining_cost):
             estimated_min_cost = (
-                estimate_preflight_min_cost(
+                estimate_window_min_input_cost(
                     context_window,
                     tariff=tariff,
                     limits=deps.llm.context_limits,
@@ -382,7 +342,14 @@ class InstrumentedModel(WrapperModel):
                 tariff=llm.tariff,
                 strict_usage=llm.strict_usage,
             )
-            budget.record_llm(usage.in_tokens, usage.out_tokens, usage.cost)
+            budget.record_llm(
+                usage.in_tokens,
+                usage.out_tokens,
+                usage.cost,
+                cached_tokens=usage.cached_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                reasoning_tokens=usage.reasoning_tokens,
+            )
         except Exception as acc_exc:
             log_internal_exception('Failed to record LLM usage.', acc_exc, step=budget.steps)
             deps.trace.error(
@@ -432,6 +399,7 @@ class InstrumentedModel(WrapperModel):
                 dropped_msgs=context_window.dropped_msgs,
                 window_chars=context_window.window_chars,
                 tool_schema_chars=context_window.tool_schema_chars,
+                multimodal_parts=context_window.multimodal_parts,
             )
         except Exception as trace_exc:  # noqa: BLE001
             log_internal_exception('Failed to write step trace.', trace_exc, step=budget.steps)
@@ -447,6 +415,7 @@ class InstrumentedModel(WrapperModel):
             ):
                 candidate = cleaned_text
             deps.progress.last_text_candidate = candidate
+            deps.progress.last_parsed_data = None
             raise _TerminationAbort(exceeded, answer=candidate)
 
         return cleaned_response, reply, tool_calls
@@ -464,6 +433,7 @@ class InstrumentedModel(WrapperModel):
 
         if reply.incomplete_reason is not None:
             progress.last_text_candidate = None
+            progress.last_parsed_data = None
             reason_val = reply.incomplete_reason.value
             if reply.incomplete_reason is IncompleteReason.MAX_OUTPUT_TOKENS:
                 progress.truncation_steps_since_progress += 1
@@ -510,6 +480,7 @@ class InstrumentedModel(WrapperModel):
         max_calls = deps.policy.max_tool_calls_per_step
         if max_calls is not None and len(tool_calls) > max_calls:
             progress.last_text_candidate = None
+            progress.last_parsed_data = None
             progress.consecutive_no_progress_steps += 1
             logger.warning(
                 'Tool fan-out exceeded | step=%s | model=%s | tool_calls=%s | max_tool_calls_per_step=%s | '
@@ -539,6 +510,7 @@ class InstrumentedModel(WrapperModel):
 
         if not tool_calls and not reply.text.strip():
             progress.last_text_candidate = None
+            progress.last_parsed_data = None
             progress.consecutive_no_progress_steps += 1
             logger.warning(
                 'Empty LLM response | step=%s | model=%s | in_tokens=%s | out_tokens=%s | '
@@ -580,6 +552,7 @@ class InstrumentedModel(WrapperModel):
                 for c in tool_calls
         ):
             progress.last_text_candidate = None
+            progress.last_parsed_data = None
             logger.error(
                 'LLM returned malformed tool call envelope | step=%s',
                 budget.steps,
@@ -661,12 +634,14 @@ class InstrumentedModel(WrapperModel):
 
         if tool_calls:
             self._deps.progress.last_text_candidate = None
+            self._deps.progress.last_parsed_data = None
             await self._audit_unmanaged_tool_calls(tool_calls, model_request_parameters)
             self._deps.tools.tool_call_order = {}
             for idx, call in enumerate(tool_calls):
                 self._deps.tools.tool_call_order.setdefault(call['id'], (self._deps.budget.steps, idx))
         else:
             self._deps.progress.last_text_candidate = reply.text if reply.text.strip() else None
+            self._deps.progress.last_parsed_data = None
 
         return cleaned_response
 
@@ -686,7 +661,8 @@ def _validate_external_agent(agent: Agent[Any, str]) -> None:
     if getattr(agent, '_output_validators', None):
         raise ValueError(
             'External Agent must not define custom output_validators; '
-            'pass final-answer verifiers via Task.postcondition or AgentService(..., postcondition=...).'
+            'pass final-answer verifiers via Task.postcondition / Task.output_schema '
+            'or AgentService(..., postcondition=... / output_schema=...).'
         )
 
     fn_toolset = getattr(agent, '_function_toolset', None)

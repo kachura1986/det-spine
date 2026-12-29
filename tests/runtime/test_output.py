@@ -5,7 +5,16 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from _testing import assert_no_resource_warnings, async_verifier, make_budget_limits, make_run_deps, make_task
+from _testing import (
+    RecordingEventSink,
+    assert_no_resource_warnings,
+    async_verifier,
+    make_budget_limits,
+    make_run_deps,
+    make_task,
+)
+from pydantic import BaseModel, field_validator, model_serializer
+from pydantic_ai import ModelRetry
 from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
@@ -613,3 +622,357 @@ async def test_validate_output_propagates_cancelled_error_and_closes_unexpected_
     assert len(pc_err) == 1
     assert pc_err[0]['rule'] == 'sneaky_rule'
     assert pc_err[0]['message'] == 'TypeError'
+
+
+# ---------------------------------------------------------------------------
+# validate_output: output_schema stage (structured output)
+# ---------------------------------------------------------------------------
+
+class _OutputProbeSchema(BaseModel):
+    intent: str
+    priority: str = 'medium'
+    reason: str = 'ok'
+
+
+async def test_validate_output_schema_success_canonicalizes_and_stores_last_parsed_data(
+        trace_writer: TraceWriter,
+) -> None:
+    """A valid JSON answer is canonicalized (sorted keys), returned as candidate, stored in last_parsed_data, and traced under 'output_schema:<name>'."""
+    task = make_task(
+        output_schema=_OutputProbeSchema,
+        output_schema_name='classification',
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000),
+    )
+    with Trace(trace_writer) as trace:
+        deps, _ = make_run_deps(task=task, trace=trace, steps=1, empty_limit=2, repeat_limit=2)
+        deps.progress.last_parsed_data = {'stale': 'value'}
+        result = await validate_output(
+            SimpleNamespace(deps=deps),  # type: ignore[arg-type]
+            '{"reason": "ok", "intent": "support", "priority": "high"}',
+        )
+
+    assert result == '{"intent": "support", "priority": "high", "reason": "ok"}'
+    assert deps.progress.last_parsed_data == {
+        'intent': 'support',
+        'priority': 'high',
+        'reason': 'ok',
+    }
+    assert deps.progress.postcondition_attempts == 1
+
+    pc_recs = [r for r in trace.records() if r.get('t') == 'postcondition']
+    assert len(pc_recs) == 1
+    assert pc_recs[0]['rule'] == 'output_schema:classification'
+    assert pc_recs[0]['status'] == 'passed'
+    assert pc_recs[0]['attempt'] == 1
+
+
+async def test_validate_output_schema_failure_raises_model_retry_and_keeps_last_parsed_data_none(
+        trace_writer: TraceWriter,
+) -> None:
+    """An answer violating output_schema raises ModelRetry with 'Output schema not satisfied' and never populates last_parsed_data."""
+    task = make_task(
+        output_schema=_OutputProbeSchema,
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000),
+    )
+    with Trace(trace_writer) as trace:
+        deps, _ = make_run_deps(task=task, trace=trace, steps=1, empty_limit=2, repeat_limit=2)
+        with pytest.raises(ModelRetry) as exc_info:
+            await validate_output(SimpleNamespace(deps=deps), 'plain prose answer')  # type: ignore[arg-type]
+
+    assert 'Output schema not satisfied' in exc_info.value.message
+    assert deps.progress.last_parsed_data is None
+    assert deps.progress.postcondition_attempts == 1
+
+    pc_recs = [r for r in trace.records() if r.get('t') == 'postcondition']
+    assert len(pc_recs) == 1
+    # Without output_schema_name the rule falls back to the schema class name.
+    assert pc_recs[0]['rule'] == 'output_schema:_OutputProbeSchema'
+    assert pc_recs[0]['status'] == 'failed'
+
+
+async def test_validate_output_schema_and_postcondition_share_single_attempt(
+        trace_writer: TraceWriter,
+) -> None:
+    """output_schema + postcondition run in one step attempt: postcondition receives canonical JSON and postcondition_attempts increments once."""
+    seen_answers: list[str] = []
+
+    def _verifier(answer: str) -> tuple[bool, str]:
+        seen_answers.append(answer)
+        return '"intent": "support"' in answer, 'must contain intent'
+
+    task = make_task(
+        output_schema=_OutputProbeSchema,
+        output_schema_name='classification',
+        postcondition=_verifier,
+        postcondition_name='json_rule',
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000),
+    )
+    with Trace(trace_writer) as trace:
+        deps, _ = make_run_deps(task=task, trace=trace, steps=1, empty_limit=2, repeat_limit=2)
+        result = await validate_output(
+            SimpleNamespace(deps=deps),  # type: ignore[arg-type]
+            '{"intent": "support", "priority": "low"}',
+        )
+
+    assert result == '{"intent": "support", "priority": "low", "reason": "ok"}'
+    assert seen_answers == ['{"intent": "support", "priority": "low", "reason": "ok"}']
+    assert deps.progress.postcondition_attempts == 1
+    assert deps.progress.last_parsed_data == {
+        'intent': 'support',
+        'priority': 'low',
+        'reason': 'ok',
+    }
+
+    pc_recs = [r for r in trace.records() if r.get('t') == 'postcondition']
+    assert [(r['rule'], r['status']) for r in pc_recs] == [
+        ('output_schema:classification', 'passed'),
+        ('json_rule', 'passed'),
+    ]
+
+
+async def test_validate_output_schema_passes_but_postcondition_fails_keeps_data_none(
+        trace_writer: TraceWriter,
+) -> None:
+    """When output_schema passes but postcondition returns (False, ...), ModelRetry is raised, last_parsed_data stays None, attempts == 1, and trace records schema 'passed' + rule 'failed'."""
+
+    def _verifier(_answer: str) -> tuple[bool, str]:
+        return False, 'business rule failed'
+
+    task = make_task(
+        output_schema=_OutputProbeSchema,
+        output_schema_name='classification',
+        postcondition=_verifier,
+        postcondition_name='business_rule',
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000),
+    )
+    with Trace(trace_writer) as trace:
+        deps, _ = make_run_deps(task=task, trace=trace, steps=1, empty_limit=2, repeat_limit=2)
+        with pytest.raises(ModelRetry) as exc_info:
+            await validate_output(
+                SimpleNamespace(deps=deps),  # type: ignore[arg-type]
+                '{"intent": "support", "priority": "low"}',
+            )
+
+    assert 'Postcondition not satisfied' in exc_info.value.message
+    assert 'business rule failed' in exc_info.value.message
+    assert deps.progress.last_parsed_data is None
+    assert deps.progress.postcondition_attempts == 1
+
+    pc_recs = [r for r in trace.records() if r.get('t') == 'postcondition']
+    assert [(r['rule'], r['status'], r['attempt'], r['retries']) for r in pc_recs] == [
+        ('output_schema:classification', 'passed', 1, 0),
+        ('business_rule', 'failed', 1, 0),
+    ]
+
+
+async def test_validate_output_schema_failure_skips_postcondition_and_resets_last_parsed_data() -> None:
+    """When output_schema fails, the postcondition is not invoked and a stale last_parsed_data is cleared."""
+    called = False
+
+    def _verifier(_answer: str) -> tuple[bool, str]:
+        nonlocal called
+        called = True
+        return True, 'ok'
+
+    task = make_task(
+        output_schema=_OutputProbeSchema,
+        postcondition=_verifier,
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000),
+    )
+    deps, trace = make_run_deps(task=task, steps=1, empty_limit=2, repeat_limit=2)
+    deps.progress.last_parsed_data = {'stale': True}
+
+    with trace:
+        with pytest.raises(ModelRetry):
+            await validate_output(SimpleNamespace(deps=deps), 'not json')  # type: ignore[arg-type]
+
+    assert called is False
+    assert deps.progress.last_parsed_data is None
+
+
+async def test_validate_output_reasoning_tags_inside_json_string_preserve_canonical_integrity() -> None:
+    """Closed <think>...</think> inside a JSON string value is stripped before parsing; the canonical JSON stays valid."""
+    task = make_task(
+        output_schema=_OutputProbeSchema,
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000),
+    )
+    deps, trace = make_run_deps(task=task, steps=1, empty_limit=2, repeat_limit=2)
+
+    raw = '{"intent": "support", "priority": "high", "reason": "ok <think>SECRET</think> tail"}'
+    with trace:
+        result = await validate_output(SimpleNamespace(deps=deps), raw)  # type: ignore[arg-type]
+
+    assert result == '{"intent": "support", "priority": "high", "reason": "ok  tail"}'
+    assert deps.progress.last_parsed_data == {
+        'intent': 'support',
+        'priority': 'high',
+        'reason': 'ok  tail',
+    }
+
+
+async def test_validate_output_unclosed_think_inside_json_string_fails_closed() -> None:
+    """An unclosed <think> inside a JSON string value truncates the text, breaking JSON; the run retries instead of emitting corrupt data."""
+    task = make_task(
+        output_schema=_OutputProbeSchema,
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000),
+    )
+    deps, trace = make_run_deps(task=task, steps=1, empty_limit=2, repeat_limit=2)
+
+    raw = '{"intent": "support", "priority": "high", "reason": "partial <think>SECRET-PII'
+    with trace:
+        with pytest.raises(ModelRetry) as exc_info:
+            await validate_output(SimpleNamespace(deps=deps), raw)  # type: ignore[arg-type]
+
+    assert 'Output schema not satisfied' in exc_info.value.message
+    assert deps.progress.last_parsed_data is None
+
+
+async def test_validate_output_resets_last_parsed_data_when_no_rules_configured() -> None:
+    """last_parsed_data is cleared at the start of every validate_output call, even without output_schema/postcondition."""
+    task = make_task(budget_limits=make_budget_limits(max_steps=3, max_tokens=5000))
+    deps, trace = make_run_deps(task=task, steps=1, empty_limit=2, repeat_limit=2)
+    deps.progress.last_parsed_data = {'stale': True}
+
+    with trace:
+        result = await validate_output(SimpleNamespace(deps=deps), '  plain answer  ')  # type: ignore[arg-type]
+
+    assert result == 'plain answer'
+    assert deps.progress.last_parsed_data is None
+
+
+class _ExplodingSchema(BaseModel):
+    intent: str
+
+    @field_validator('intent')
+    @classmethod
+    def _boom(cls, value: str) -> str:
+        raise RuntimeError('SECRET-SCHEMA-BOOM')
+
+
+async def test_validate_output_schema_validator_runtime_error_maps_to_postcondition_error(
+        trace_writer: TraceWriter,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A RuntimeError raised inside a schema field validator is not a ValidationError: it aborts as POSTCONDITION_ERROR with cleaned answer preserved, last_parsed_data cleared, error event emitted, and no raw exception text in JSONL."""
+    sink = RecordingEventSink()
+    task = make_task(
+        output_schema=_ExplodingSchema,
+        output_schema_name='exploding',
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000),
+    )
+
+    with caplog.at_level(logging.ERROR, logger='det_spine.runtime.output'):
+        with Trace(trace_writer) as trace:
+            deps, _ = make_run_deps(
+                task=task,
+                trace=trace,
+                steps=1,
+                empty_limit=2,
+                repeat_limit=2,
+                event_sink=sink,
+            )
+            deps.progress.last_parsed_data = {'stale': True}
+            with pytest.raises(_PostconditionAbort) as exc_info:
+                await validate_output(SimpleNamespace(deps=deps), '{"intent": "support"}')  # type: ignore[arg-type]
+
+    assert exc_info.value.answer == '{"intent": "support"}'
+    assert deps.progress.last_parsed_data is None
+    assert deps.progress.postcondition_attempts == 1
+    assert any('Output schema verification failed.' in r.message for r in caplog.records)
+
+    recs = trace.records()
+    pc_err = [r for r in recs if r.get('kind') == 'postcondition_error']
+    assert len(pc_err) == 1
+    assert pc_err[0]['rule'] == 'output_schema:exploding'
+    assert pc_err[0]['message'] == 'RuntimeError'
+    assert pc_err[0]['attempt'] == 1
+
+    pc_events = [e for e in sink.events if getattr(e, 'kind', None) == 'postcondition_checked']
+    assert len(pc_events) == 1
+    assert pc_events[0].status == 'error'
+    assert pc_events[0].rule == 'output_schema:exploding'
+
+    assert trace.path is not None
+    raw_trace = trace.path.read_text(encoding='utf-8')
+    assert 'SECRET-SCHEMA-BOOM' not in raw_trace
+
+
+class _SecretUnserializableValue:
+    pass
+
+
+class _UnserializableSerializerSchema(BaseModel):
+    intent: str
+
+    @model_serializer
+    def _serialize(self) -> dict[str, Any]:
+        return {'intent': self.intent, 'bad': _SecretUnserializableValue()}
+
+
+class _UnserializableModelDumpSchema(BaseModel):
+    intent: str
+
+    def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        del args, kwargs
+        return {'intent': self.intent, 'bad': _SecretUnserializableValue()}
+
+
+@pytest.mark.parametrize(
+    ('schema_cls', 'expected_exc_name'),
+    [
+        (_UnserializableSerializerSchema, 'PydanticSerializationError'),
+        (_UnserializableModelDumpSchema, 'TypeError'),
+    ],
+    ids=['model_serializer_pydantic_error', 'model_dump_json_dumps_type_error'],
+)
+async def test_validate_output_schema_serialization_errors_map_to_postcondition_error(
+        trace_writer: TraceWriter,
+        caplog: pytest.LogCaptureFixture,
+        schema_cls: type[BaseModel],
+        expected_exc_name: str,
+) -> None:
+    """Serialization failures in model_dump(mode='json') or json.dumps() abort as POSTCONDITION_ERROR instead of ModelRetry."""
+    sink = RecordingEventSink()
+    task = make_task(
+        output_schema=schema_cls,
+        output_schema_name='unserializable',
+        budget_limits=make_budget_limits(max_steps=3, max_tokens=5000),
+    )
+
+    with caplog.at_level(logging.ERROR, logger='det_spine.runtime.output'):
+        with Trace(trace_writer) as trace:
+            deps, _ = make_run_deps(
+                task=task,
+                trace=trace,
+                steps=1,
+                empty_limit=2,
+                repeat_limit=2,
+                event_sink=sink,
+            )
+            deps.progress.last_parsed_data = {'stale': True}
+            with pytest.raises(_PostconditionAbort) as exc_info:
+                await validate_output(
+                    SimpleNamespace(deps=deps),  # type: ignore[arg-type]
+                    '<think>hidden</think>{"intent": "support"}',
+                )
+
+    assert exc_info.value.answer == '{"intent": "support"}'
+    assert deps.progress.last_parsed_data is None
+    assert deps.progress.postcondition_attempts == 1
+    assert any('Output schema verification failed.' in r.message for r in caplog.records)
+
+    recs = trace.records()
+    pc_err = [r for r in recs if r.get('kind') == 'postcondition_error']
+    assert len(pc_err) == 1
+    assert pc_err[0]['rule'] == 'output_schema:unserializable'
+    assert pc_err[0]['message'] == expected_exc_name
+    assert pc_err[0]['attempt'] == 1
+
+    pc_events = [e for e in sink.events if getattr(e, 'kind', None) == 'postcondition_checked']
+    assert len(pc_events) == 1
+    assert pc_events[0].status == 'error'
+    assert pc_events[0].rule == 'output_schema:unserializable'
+
+    assert trace.path is not None
+    raw_trace = trace.path.read_text(encoding='utf-8')
+    assert '_SecretUnserializableValue' not in raw_trace

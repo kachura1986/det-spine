@@ -21,7 +21,7 @@ from .builder import (
     select_tools,
     select_toolsets,
 )
-from .config import AgentConfig, ModelSettings, ToolSettings, load_agent_configs
+from .config import AgentConfig, ModelSettings, ToolSettings, load_agent_configs, parse_agent_configs
 from .context import DEFAULT_CONTEXT_LIMITS, DEFAULT_MAX_ATTACHMENT_BYTES, ContextLimits, ContextOverflow
 from .domain import (
     DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
@@ -139,6 +139,7 @@ __all__ = [
     'ModelSettings',
     'ToolSettings',
     'load_agent_configs',
+    'parse_agent_configs',
     'DEFAULT_EVENT_SINK_TIMEOUT_SECONDS',
     'DEFAULT_MAX_TOOL_CALLS_PER_STEP',
     'DEFAULT_REQUEST_TIMEOUT_SECONDS',

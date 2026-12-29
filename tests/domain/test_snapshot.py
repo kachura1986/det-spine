@@ -3,6 +3,7 @@ import array
 import asyncio
 import base64
 import binascii
+import hashlib
 import threading
 import urllib.parse
 from typing import Any, Literal
@@ -13,10 +14,12 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic_ai.messages import BinaryContent, ImageUrl
 
+import det_spine.domain as domain_mod
 import det_spine.domain._snapshot as snapshot_mod
 from det_spine import Task
 from det_spine.domain.task import (
     parse_user_content_mapping,
+    project_initial_messages_for_sizing,
     snapshot_initial_messages_async,
     stage_initial_messages,
     validate_initial_messages,
@@ -725,3 +728,99 @@ async def test_offloaded_buffer_freezing_waits_for_worker_thread_on_cancellation
         assert thread_finished.is_set()
     finally:
         release_thread.set()
+
+
+# ---------------------------------------------------------------------------
+# project_initial_messages_for_sizing: zero-copy / zero-hash SDK-free projection
+# ---------------------------------------------------------------------------
+
+def test_project_initial_messages_for_sizing_projects_all_forms_without_deepcopy_or_sha256(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """project_initial_messages_for_sizing converts str, None, tuple, OpenAI dicts, and native media without deepcopy or SHA-256."""
+    assert domain_mod.project_initial_messages_for_sizing is project_initial_messages_for_sizing
+
+    def _forbid_deepcopy(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise AssertionError('copy.deepcopy must not be called by project_initial_messages_for_sizing')
+
+    def _forbid_sha256(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise AssertionError('hashlib.sha256 must not be called by project_initial_messages_for_sizing')
+
+    monkeypatch.setattr(snapshot_mod.copy, 'deepcopy', _forbid_deepcopy)
+    monkeypatch.setattr(hashlib, 'sha256', _forbid_sha256)
+
+    ba_buf = bytearray(b'ba-raw')
+    mv_backing = bytearray(b'mv-raw')
+    messages: list[dict[str, Any]] = [
+        {'role': 'user', 'content': 'plain text'},
+        {'role': 'assistant', 'content': None},
+        {'role': 'user', 'content': None},
+        {
+            'role': 'user',
+            'content': (
+                'tuple text',
+                {'type': 'text', 'text': 'dict text'},
+                {'type': 'text', 'text': None},
+                {'type': 'image_url', 'image_url': 'https://example.test/direct.png'},
+                {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}},
+                ImageUrl(url='https://example.test/native.png'),
+                BinaryContent(data=b'bytes-raw', media_type='image/png'),
+                make_mutable_binary_content(ba_buf),
+                make_mutable_binary_content(memoryview(mv_backing)),
+            ),
+        },
+        {'role': 'assistant', 'content': 'reply'},
+    ]
+
+    projected = project_initial_messages_for_sizing(messages)
+
+    assert projected == [
+        {'role': 'user', 'content': 'plain text'},
+        {'role': 'assistant', 'content': ''},
+        {'role': 'user', 'content': ''},
+        {
+            'role': 'user',
+            'content': [
+                {'type': 'text', 'text': 'tuple text'},
+                {'type': 'text', 'text': 'dict text'},
+                {'type': 'text', 'text': ''},
+                {'type': 'image_url'},
+                {'type': 'image_url'},
+                {'type': 'ImageUrl'},
+                {'type': 'BinaryContent'},
+                {'type': 'BinaryContent'},
+                {'type': 'BinaryContent'},
+            ],
+        },
+        {'role': 'assistant', 'content': 'reply'},
+    ]
+    assert type(projected[3]['content']) is list
+
+
+def test_project_initial_messages_for_sizing_enforces_validation_and_max_attachment_bytes() -> None:
+    """project_initial_messages_for_sizing rejects invalid inputs and enforces cumulative max_attachment_bytes."""
+    for bad_msgs in ([], [{'role': 'system', 'content': 'sys'}], [{'role': 'user', 'content': [123]}]):
+        with pytest.raises(ValueError):
+            project_initial_messages_for_sizing(bad_msgs)  # type: ignore[arg-type]
+
+    int_arr = array.array('i', [1, 2, 3])
+    mv = memoryview(int_arr)
+    b64_uri = f"data:image/png;base64,{base64.b64encode(b'0123456789').decode('ascii')}"
+    total_bytes = mv.nbytes + 10
+    msgs = [
+        {
+            'role': 'user',
+            'content': (
+                make_mutable_binary_content(mv, media_type='application/octet-stream'),
+                {'type': 'image_url', 'image_url': {'url': b64_uri}},
+            ),
+        },
+    ]
+
+    projected = project_initial_messages_for_sizing(msgs, max_attachment_bytes=total_bytes)
+    assert len(projected) == 1
+
+    with pytest.raises(ValueError, match='max_attachment_bytes'):
+        project_initial_messages_for_sizing(msgs, max_attachment_bytes=total_bytes - 1)

@@ -151,6 +151,11 @@ class ChatRequest(BaseModel):
 class ChatUsage(BaseModel):
     steps: int
     tokens: int
+    in_tokens: int = 0
+    out_tokens: int = 0
+    cached_tokens: int = 0
+    cache_write_tokens: int = 0
+    reasoning_tokens: int = 0
     cost: float
     seconds: float
 
@@ -161,6 +166,7 @@ class ChatResponse(BaseModel):
     # Note: on budget_*, postcondition_failed, or postcondition_error, content may hold an
     # unverified candidate; always check `verified` before trusting the answer automatically.
     content: str | None
+    data: dict[str, Any] | None = None
     termination_reason: TerminationReason
     verified: bool
     finalization: Finalization
@@ -181,12 +187,18 @@ def serialize_agent_event(event: AgentEvent) -> dict[str, Any]:
             response_payload = ChatResponse(
                 run_id=res.run_id,
                 content=res.answer,
+                data=res.data,
                 termination_reason=res.reason,
                 verified=res.verified,
                 finalization=res.finalization,
                 usage=ChatUsage(
                     steps=res.steps,
                     tokens=res.tokens,
+                    in_tokens=res.in_tokens,
+                    out_tokens=res.out_tokens,
+                    cached_tokens=res.cached_tokens,
+                    cache_write_tokens=res.cache_write_tokens,
+                    reasoning_tokens=res.reasoning_tokens,
                     cost=res.cost,
                     seconds=res.seconds,
                 ),
@@ -387,12 +399,18 @@ async def chat(
     return ChatResponse(
         run_id=result.run_id,
         content=result.answer,
+        data=result.data,
         termination_reason=result.reason,
         verified=result.verified,
         finalization=result.finalization,
         usage=ChatUsage(
             steps=result.steps,
             tokens=result.tokens,
+            in_tokens=result.in_tokens,
+            out_tokens=result.out_tokens,
+            cached_tokens=result.cached_tokens,
+            cache_write_tokens=result.cache_write_tokens,
+            reasoning_tokens=result.reasoning_tokens,
             cost=result.cost,
             seconds=result.seconds,
         ),

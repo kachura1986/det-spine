@@ -5,7 +5,10 @@ from typing import Any
 import pytest
 from _testing import make_budget_limits, make_run_deps, make_task, make_text_model, user_req
 from pydantic_ai import ModelRetry
-from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RequestUsage
 
 from det_spine import (
     AgentPolicy,
@@ -214,3 +217,157 @@ def test_handle_no_progress_mixed_empty_and_truncation_series_use_independent_co
 
     assert exc_info.value.reason is expected_reason
     assert budget.steps == expected_steps
+
+
+# ---------------------------------------------------------------------------
+# progress.last_parsed_data reset guards across instrumentation branches
+# ---------------------------------------------------------------------------
+
+_STALE_PARSED_DATA: dict[str, Any] = {'stale': 'value'}
+
+
+@pytest.mark.parametrize(
+    ('reply', 'tool_calls'),
+    [
+        (
+                Reply(text='partial draft', incomplete_reason=IncompleteReason.MAX_OUTPUT_TOKENS),
+                [],
+        ),
+        (
+                Reply(text='partial', incomplete_reason=IncompleteReason.UNKNOWN),
+                [],
+        ),
+        (
+                Reply(text=''),
+                [
+                    {'id': 'c1', 'name': 'echo', 'arguments': {}},
+                    {'id': 'c2', 'name': 'echo', 'arguments': {}},
+                    {'id': 'c3', 'name': 'echo', 'arguments': {}},
+                ],
+        ),
+        (
+                Reply(text='   '),
+                [],
+        ),
+    ],
+    ids=['incomplete_truncated', 'incomplete_unknown', 'tool_fanout_exceeded', 'empty_reply'],
+)
+def test_handle_no_progress_clears_last_parsed_data(
+        reply: Reply,
+        tool_calls: list[dict[str, Any]],
+) -> None:
+    """Every discarded-reply branch of _handle_no_progress clears a stale progress.last_parsed_data."""
+    policy = AgentPolicy(empty_limit=2, repeat_limit=3, max_tool_calls_per_step=2)
+    dummy_model = make_text_model('ok', model_name='dummy', repeat_last=True)
+    deps, trace = make_run_deps(policy=policy, max_steps=4, max_tokens=5000, steps=1)
+    deps.progress.last_parsed_data = dict(_STALE_PARSED_DATA)
+
+    with trace:
+        instrumented = InstrumentedModel(dummy_model, deps)
+        discarded = instrumented._handle_no_progress(
+            ModelResponse(parts=[TextPart(content='raw')]),
+            reply,
+            tool_calls,  # type: ignore[arg-type]
+        )
+
+    assert discarded is not None
+    assert deps.progress.last_parsed_data is None
+
+
+def _static_response_model(response: ModelResponse) -> FunctionModel:
+    """Build a FunctionModel always returning the given response."""
+
+    async def _handler(messages: list[Any], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        return response
+
+    return FunctionModel(_handler, model_name='static')
+
+
+async def test_request_clears_last_parsed_data_on_text_and_tool_call_replies() -> None:
+    """request() clears a stale progress.last_parsed_data on both plain-text and tool-call replies."""
+    policy = AgentPolicy(empty_limit=2, repeat_limit=3)
+    params = ModelRequestParameters(function_tools=[], allow_text_output=True)
+
+    # (A) Plain text reply
+    deps_text, trace_text = make_run_deps(policy=policy, max_steps=4, max_tokens=5000, steps=0)
+    deps_text.progress.last_parsed_data = dict(_STALE_PARSED_DATA)
+    instrumented_text = InstrumentedModel(
+        _static_response_model(
+            ModelResponse(
+                parts=[TextPart(content='final answer')],
+                usage=RequestUsage(input_tokens=10, output_tokens=5),
+            )
+        ),
+        deps_text,
+    )
+    with trace_text:
+        await instrumented_text.request([user_req('hi')], None, params)
+    assert deps_text.progress.last_parsed_data is None
+
+    # (B) Tool-call reply (unregistered tool name exercises the audit path without aborting)
+    deps_tool, trace_tool = make_run_deps(policy=policy, max_steps=4, max_tokens=5000, steps=0)
+    deps_tool.progress.last_parsed_data = dict(_STALE_PARSED_DATA)
+    instrumented_tool = InstrumentedModel(
+        _static_response_model(
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='ghost_tool',
+                        args={'value': 'x'},
+                        tool_call_id='call_1',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=10, output_tokens=5),
+            )
+        ),
+        deps_tool,
+    )
+    with trace_tool:
+        await instrumented_tool.request([user_req('hi')], None, params)
+    assert deps_tool.progress.last_parsed_data is None
+
+
+async def test_request_clears_last_parsed_data_on_malformed_envelope_and_budget_exceeded() -> None:
+    """request() clears a stale progress.last_parsed_data on malformed tool envelopes and post-step budget overruns."""
+    policy = AgentPolicy(empty_limit=2, repeat_limit=3)
+    params = ModelRequestParameters(function_tools=[], allow_text_output=True)
+
+    # (A) Malformed tool-call envelope -> LLM_ERROR abort after clearing last_parsed_data
+    deps_bad, trace_bad = make_run_deps(policy=policy, max_steps=4, max_tokens=5000, steps=0)
+    deps_bad.progress.last_parsed_data = dict(_STALE_PARSED_DATA)
+    instrumented_bad = InstrumentedModel(
+        _static_response_model(
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='', args={}, tool_call_id='')],
+                usage=RequestUsage(input_tokens=10, output_tokens=5),
+            )
+        ),
+        deps_bad,
+    )
+    with trace_bad:
+        with pytest.raises(_TerminationAbort) as exc_bad:
+            await instrumented_bad.request([user_req('hi')], None, params)
+    assert exc_bad.value.reason is TerminationReason.LLM_ERROR
+    assert deps_bad.progress.last_parsed_data is None
+
+    # (B) Post-step token budget overrun -> BUDGET_TOKENS abort after clearing last_parsed_data
+    task_heavy = make_task(
+        budget_limits=make_budget_limits(max_steps=3, max_seconds=30.0, max_tokens=500, max_cost=0.5),
+    )
+    deps_heavy, trace_heavy = make_run_deps(task=task_heavy, policy=policy, steps=0)
+    deps_heavy.progress.last_parsed_data = dict(_STALE_PARSED_DATA)
+    instrumented_heavy = InstrumentedModel(
+        _static_response_model(
+            ModelResponse(
+                parts=[TextPart(content='heavy answer')],
+                usage=RequestUsage(input_tokens=400, output_tokens=200),
+            )
+        ),
+        deps_heavy,
+    )
+    with trace_heavy:
+        with pytest.raises(_TerminationAbort) as exc_heavy:
+            await instrumented_heavy.request([user_req('hi')], None, params)
+    assert exc_heavy.value.reason is TerminationReason.BUDGET_TOKENS
+    assert deps_heavy.progress.last_parsed_data is None

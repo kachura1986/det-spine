@@ -137,6 +137,9 @@ class _LLMUsage(BaseModel):
 
     in_tokens: int = Field(ge=0, strict=True)
     out_tokens: int = Field(ge=0, strict=True)
+    cached_tokens: int = Field(default=0, ge=0, strict=True)
+    cache_write_tokens: int = Field(default=0, ge=0, strict=True)
+    reasoning_tokens: int = Field(default=0, ge=0, strict=True)
     cost: float = Field(ge=0, allow_inf_nan=False)
 
 
@@ -193,6 +196,31 @@ class Budget(BaseModel):
         ),
     )
     tokens: int = Field(default=0, ge=0, description="Total tokens consumed.")
+    in_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Total input tokens consumed (includes cached read and cache write tokens).",
+    )
+    out_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Total output tokens consumed (includes reasoning tokens when reported by the provider).",
+    )
+    cached_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Total cache-read tokens included in in_tokens.",
+    )
+    cache_write_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Total cache-write tokens included in in_tokens.",
+    )
+    reasoning_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Total reasoning tokens included in out_tokens.",
+    )
     cost: float = Field(
         default=0.0,
         ge=0,
@@ -253,17 +281,58 @@ class Budget(BaseModel):
 
         return None
 
-    def record_llm(self, in_tokens: int, out_tokens: int, cost: float) -> None:
+    def record_llm(
+            self,
+            in_tokens: int,
+            out_tokens: int,
+            cost: float,
+            *,
+            cached_tokens: int = 0,
+            cache_write_tokens: int = 0,
+            reasoning_tokens: int = 0,
+    ) -> None:
         """
-        Record resource usage for a completed LLM call.
+        Record resource usage for a completed LLM call atomically.
 
         Raises:
             ValidationError: If any per-call value is negative, token counts are not strict ints, or ``cost``
             is not finite.
         """
-        usage = _LLMUsage(in_tokens=in_tokens, out_tokens=out_tokens, cost=cost)
-        self.tokens += usage.in_tokens + usage.out_tokens
-        self.cost += usage.cost
+        usage = _LLMUsage(
+            in_tokens=in_tokens,
+            out_tokens=out_tokens,
+            cached_tokens=cached_tokens,
+            cache_write_tokens=cache_write_tokens,
+            reasoning_tokens=reasoning_tokens,
+            cost=cost,
+        )
+        new_tokens = self.tokens + usage.in_tokens + usage.out_tokens
+        new_in_tokens = self.in_tokens + usage.in_tokens
+        new_out_tokens = self.out_tokens + usage.out_tokens
+        new_cached_tokens = self.cached_tokens + usage.cached_tokens
+        new_cache_write_tokens = self.cache_write_tokens + usage.cache_write_tokens
+        new_reasoning_tokens = self.reasoning_tokens + usage.reasoning_tokens
+        new_cost = self.cost + usage.cost
+        if not math.isfinite(new_cost):
+            _LLMUsage(in_tokens=0, out_tokens=0, cost=new_cost)
+
+        # Bypass repeated validate_assignment passes after single-pass _LLMUsage validation
+        object.__setattr__(self, 'tokens', new_tokens)
+        object.__setattr__(self, 'in_tokens', new_in_tokens)
+        object.__setattr__(self, 'out_tokens', new_out_tokens)
+        object.__setattr__(self, 'cached_tokens', new_cached_tokens)
+        object.__setattr__(self, 'cache_write_tokens', new_cache_write_tokens)
+        object.__setattr__(self, 'reasoning_tokens', new_reasoning_tokens)
+        object.__setattr__(self, 'cost', new_cost)
+        self.__pydantic_fields_set__.update((
+            'tokens',
+            'in_tokens',
+            'out_tokens',
+            'cached_tokens',
+            'cache_write_tokens',
+            'reasoning_tokens',
+            'cost',
+        ))
 
     def ratios(self) -> dict[str, float]:
         """Calculate utilization ratios for steps, time, tokens, and cost; values may exceed 1.0."""

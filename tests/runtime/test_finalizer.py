@@ -1,6 +1,14 @@
 """Unit tests for deterministic fallback, unpaired tool-call closing, and pre-flight cost checks in det_spine.runtime.finalizer."""
 import pytest
-from _testing import collect_tool_ids, make_run_deps, make_text_model, read_jsonl
+from _testing import (
+    collect_tool_ids,
+    make_budget_limits,
+    make_run_deps,
+    make_task,
+    make_text_model,
+    read_jsonl,
+)
+from pydantic import BaseModel
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -15,7 +23,7 @@ from pydantic_ai.usage import RequestUsage
 
 from det_spine import AgentPolicy, Finalization, TariffRates, Trace, TraceWriter
 from det_spine.runtime.deps import LLMRunConfig, ToolRunState
-from det_spine.runtime.finalizer import deterministic_fallback, finalize_after_max_steps
+from det_spine.runtime.finalizer import FINALIZE_ANCHOR, deterministic_fallback, finalize_after_max_steps
 from det_spine.runtime.history import messages_to_canonical_history
 
 # ---------------------------------------------------------------------------
@@ -197,6 +205,70 @@ async def test_finalize_after_max_steps_closes_unpaired_tool_calls(
     if "c1" in expected_ids:
         c1_return = next(part for part in return_parts if part.tool_call_id == "c1")
         assert c1_return.content == "PAYLOAD:one"
+
+
+# ---------------------------------------------------------------------------
+# Finalize warning: output_schema JSON instruction suffix
+# ---------------------------------------------------------------------------
+
+class _FinalizerProbeSchema(BaseModel):
+    intent: str
+
+
+@pytest.mark.parametrize('with_schema', [True, False], ids=['with_output_schema', 'without_output_schema'])
+async def test_finalize_after_max_steps_json_suffix_depends_on_output_schema(with_schema: bool) -> None:
+    """The finalize warning carries the raw-JSON instruction suffix only when task.output_schema is configured."""
+    sent_messages: list[ModelMessage] = []
+
+    def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        sent_messages.extend(messages)
+        return ModelResponse(
+            parts=[TextPart(content='{"intent": "support"}')],
+            usage=RequestUsage(input_tokens=20, output_tokens=10),
+        )
+
+    base_model = FunctionModel(_handler, model_name='fake-finalizer-schema')
+    policy = AgentPolicy(empty_limit=2, repeat_limit=3, finalize_on_max_steps=True)
+    task = make_task(
+        output_schema=_FinalizerProbeSchema if with_schema else None,
+        budget_limits=make_budget_limits(max_steps=1, max_tokens=5000),
+    )
+    deps, trace = make_run_deps(
+        task=task,
+        policy=policy,
+        tools=ToolRunState.from_policy(
+            policy,
+            has_tool_results=True,
+            last_tool_ok='PAYLOAD:one',
+        ),
+        max_steps=1,
+        max_tokens=5000,
+        steps=1,
+    )
+    with trace:
+        await finalize_after_max_steps(
+            base_model=base_model,
+            deps=deps,
+            captured=[
+                ModelRequest(parts=[UserPromptPart(content='run batch')]),
+                ModelResponse(parts=[
+                    ToolCallPart(tool_name='echo', args={'value': 'one'}, tool_call_id='c1'),
+                ]),
+                ModelRequest(parts=[
+                    ToolReturnPart(tool_name='echo', content='PAYLOAD:one', tool_call_id='c1'),
+                ]),
+            ],
+        )
+
+    instructions = '\n'.join(
+        msg.instructions
+        for msg in sent_messages
+        if isinstance(msg, ModelRequest) and getattr(msg, 'instructions', None)
+    )
+    assert FINALIZE_ANCHOR in instructions
+    has_json_suffix = 'single raw JSON object' in instructions
+    assert has_json_suffix is with_schema
 
 
 # ---------------------------------------------------------------------------

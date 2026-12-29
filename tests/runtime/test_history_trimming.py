@@ -9,6 +9,7 @@ from hypothesis import event, given, settings
 from hypothesis import strategies as st
 from pydantic_ai.messages import (
     BinaryContent,
+    ImageUrl,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -117,13 +118,14 @@ def test_active_incomplete_tool_turn_is_preserved_when_middle_turns_drop() -> No
 
 def test_prepare_model_history_tracks_dropped_msgs_across_trimming_cases() -> None:
     """prepare_model_history records exact dropped canonical message counts while trim_model_messages keeps list signature."""
-    # (A) Empty history -> dropped_msgs == 0, window_chars == 0, tool_schema_chars == 0
+    # (A) Empty history -> dropped_msgs == 0, window_chars == 0, tool_schema_chars == 0, multimodal_parts == 0
     trimmed_empty, win_empty = prepare_model_history([], system_prompt=SYSTEM)
     assert trimmed_empty == []
     assert win_empty.messages == []
     assert win_empty.dropped_msgs == 0
     assert win_empty.window_chars == 0
     assert win_empty.tool_schema_chars == 0
+    assert win_empty.multimodal_parts == 0
 
     # (B) Untrimmed history (even with discarded placeholder filtered out) -> dropped_msgs == 0
     discarded = _discarded_model_response(assistant_resp('ignored'))
@@ -131,6 +133,7 @@ def test_prepare_model_history_tracks_dropped_msgs_across_trimming_cases() -> No
     _, win_short = prepare_model_history(short_history, system_prompt=SYSTEM)
     assert len(win_short.messages) == 2
     assert win_short.dropped_msgs == 0
+    assert win_short.multimodal_parts == 0
     assert win_short.window_chars == sum(cw_mod.estimate_message_size(m) for m in win_short.messages)
 
     # (C) Dropping a middle tool group (4 canonical msgs) + plain middle turn (2 canonical msgs) -> dropped_msgs == 6
@@ -172,6 +175,63 @@ def test_prepare_model_history_tracks_dropped_msgs_across_trimming_cases() -> No
     )
     assert trimmed_g0 == [soft_pin_history[2], soft_pin_history[3]]
     assert win_g0.dropped_msgs == 2
+
+
+def test_prepare_model_history_tracks_multimodal_parts_across_eviction_and_system_prompt_dedup() -> None:
+    """prepare_model_history counts multimodal_parts across kept groups, eviction, soft-pin drop, and SystemPromptPart dedup."""
+    img_a = ImageUrl(url='https://example.test/a.png')
+    img_b = ImageUrl(url='https://example.test/b.png')
+    bin_a = BinaryContent(data=b'png-a', media_type='image/png')
+    bin_b = BinaryContent(data=b'png-b', media_type='image/png')
+    bin_c = BinaryContent(data=b'png-c', media_type='image/jpeg')
+
+    history: list[ModelMessage] = [
+        # Group 0: 1 multimodal part
+        ModelRequest(parts=[UserPromptPart(content=['first', img_a])]),
+        assistant_resp('a0'),
+        # Group 1 (middle): 2 multimodal parts
+        ModelRequest(parts=[UserPromptPart(content=['middle', bin_a, bin_b])]),
+        assistant_resp('a1'),
+        # Group 2 (active): 2 multimodal parts
+        ModelRequest(parts=[UserPromptPart(content=['active', img_b, bin_c])]),
+    ]
+
+    # (A) All groups kept -> 1 + 2 + 2 = 5 multimodal parts
+    _, win_all = prepare_model_history(history, system_prompt=SYSTEM)
+    assert win_all.multimodal_parts == 5
+    assert win_all.multimodal_parts == sum(cw_mod.count_message_multimodal_parts(m) for m in win_all.messages)
+
+    # (B) Middle group 1 evicted (max_messages=3 keeps group 0 + active group 2) -> 1 + 2 = 3 multimodal parts
+    trimmed_mid, win_mid = prepare_model_history(
+        history,
+        system_prompt=SYSTEM,
+        limits=ContextLimits(max_messages=3),
+    )
+    assert trimmed_mid == [history[0], history[1], history[4]]
+    assert win_mid.multimodal_parts == 3
+    assert win_mid.multimodal_parts == sum(cw_mod.count_message_multimodal_parts(m) for m in win_mid.messages)
+
+    # (C) Soft-pinned group 0 also dropped (max_messages=2 keeps only active group 2) -> 2 multimodal parts
+    trimmed_active, win_active = prepare_model_history(
+        history,
+        system_prompt=SYSTEM,
+        limits=ContextLimits(max_messages=2),
+    )
+    assert trimmed_active == [history[4]]
+    assert win_active.multimodal_parts == 2
+    assert win_active.multimodal_parts == sum(cw_mod.count_message_multimodal_parts(m) for m in win_active.messages)
+
+    # (D) SystemPromptPart deduplication branch (len(preserved) != len(trimmed)) recomputes multimodal_parts accurately
+    sys_part = SystemPromptPart(content='base system')
+    dup_sys_history: list[ModelMessage] = [
+        ModelRequest(parts=[sys_part]),
+        ModelRequest(parts=[sys_part, UserPromptPart(content=['look', img_a, bin_a])]),
+        assistant_resp('world'),
+    ]
+    trimmed_sys, win_sys = prepare_model_history(dup_sys_history, system_prompt=SYSTEM)
+    assert len(trimmed_sys) == 2
+    assert win_sys.multimodal_parts == 2
+    assert win_sys.multimodal_parts == sum(cw_mod.count_message_multimodal_parts(m) for m in win_sys.messages)
 
 
 def test_prepare_model_history_and_trim_account_for_tool_schema_chars_and_window_chars() -> None:
@@ -624,6 +684,7 @@ def test_property_trim_preserves_tool_pairing_active_tail_and_idempotence(
     assert window.window_chars <= history_budget_chars
     assert window.messages == messages_to_canonical_history(trimmed)
     assert window.window_chars == sum(cw_mod.estimate_message_size(m, limits=limits) for m in window.messages)
+    assert window.multimodal_parts == sum(cw_mod.count_message_multimodal_parts(m) for m in window.messages)
     assert window.tool_schema_chars == tool_schema_chars
     assert window.dropped_msgs >= 0
     assert len(window.messages) + window.dropped_msgs == orig_canonical_count
@@ -650,6 +711,7 @@ def test_property_trim_preserves_tool_pairing_active_tail_and_idempotence(
     assert re_trimmed == trimmed
     assert re_window.dropped_msgs == 0
     assert re_window.window_chars == window.window_chars
+    assert re_window.multimodal_parts == window.multimodal_parts
     assert re_window.tool_schema_chars == tool_schema_chars
 
 

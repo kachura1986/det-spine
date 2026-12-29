@@ -23,10 +23,10 @@ from pydantic_ai.models import Model, ModelRequestParameters
 
 from .._context import get_current_run_id
 from ..context import ContextOverflow
+from ..context.preflight import estimate_window_min_input_cost
 from ..domain import MIN_EXPECTED_TOKENS, Finalization, FinalizingEvent, Reply, emit_agent_event
 from .deps import PydanticRunDeps
 from .history import ensure_system_instructions, messages_to_canonical_history, prepare_model_history
-from .instrumentation import estimate_preflight_min_cost
 from .models import resolve_model_settings
 from .output import extract_response_usage, log_internal_exception, normalize_model_response
 from .retry import RetryFailure, execute_with_retry
@@ -36,6 +36,11 @@ logger = logging.getLogger(__name__)
 FINALIZE_ANCHOR: Final[str] = (
     'You have reached the final step. Provide the best final answer now using '
     'the information already collected. Do not call any tools.'
+)
+
+_FINALIZE_OUTPUT_SCHEMA_SUFFIX: Final[str] = (
+    ' Respond strictly with a single raw JSON object matching the required output schema, '
+    'without markdown fences or surrounding commentary.'
 )
 
 _CANCELLED_TOOL_CALL_CONTENT: Final[str] = 'Tool call was not executed because the step limit was reached.'
@@ -193,11 +198,17 @@ async def finalize_after_max_steps(
             )
         )
 
+    finalize_warning = (
+        f'{FINALIZE_ANCHOR}{_FINALIZE_OUTPUT_SCHEMA_SUFFIX}'
+        if deps.task.output_schema is not None
+        else FINALIZE_ANCHOR
+    )
+
     try:
         trimmed_messages, context_window = prepare_model_history(
             candidate_messages,
             system_prompt=deps.task.system_prompt,
-            warning=FINALIZE_ANCHOR,
+            warning=finalize_warning,
             limits=llm.context_limits,
             binary_hash_cache=deps.binary_hash_cache,
             tool_trim_cache=deps.tool_trim_cache,
@@ -213,7 +224,7 @@ async def finalize_after_max_steps(
         return fallback_only(deps=deps, captured=captured, message='context_overflow')
 
     if not math.isinf(remaining_cost) and llm.tariff is not None:
-        estimated_min_cost = estimate_preflight_min_cost(
+        estimated_min_cost = estimate_window_min_input_cost(
             context_window,
             tariff=llm.tariff,
             limits=llm.context_limits,
@@ -280,7 +291,14 @@ async def finalize_after_max_steps(
             tariff=llm.tariff,
             strict_usage=llm.strict_usage,
         )
-        budget.record_llm(usage.in_tokens, usage.out_tokens, usage.cost)
+        budget.record_llm(
+            usage.in_tokens,
+            usage.out_tokens,
+            usage.cost,
+            cached_tokens=usage.cached_tokens,
+            cache_write_tokens=usage.cache_write_tokens,
+            reasoning_tokens=usage.reasoning_tokens,
+        )
     except Exception as acc_exc:  # noqa: BLE001
         log_internal_exception('Failed to record finalization LLM usage.', acc_exc, step=budget.steps)
         return fallback_only(
@@ -348,6 +366,7 @@ async def finalize_after_max_steps(
             dropped_msgs=context_window.dropped_msgs,
             window_chars=context_window.window_chars,
             tool_schema_chars=0,
+            multimodal_parts=context_window.multimodal_parts,
         )
     except Exception as trace_exc:  # noqa: BLE001
         log_internal_exception('Failed to write finalize trace.', trace_exc, step=budget.steps)

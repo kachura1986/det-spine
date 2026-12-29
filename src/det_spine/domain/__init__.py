@@ -7,9 +7,10 @@ also re-exported from the root :mod:`det_spine` package.
 Facade boundary with :mod:`det_spine`:
 - Exported only from ``det_spine.domain`` (intentionally omitted from the root ``det_spine`` facade):
   ``guard_event_sink``, ``resolve_postcondition_name``, ``unpack_postcondition``, ``stage_initial_messages``,
-  ``StagedMessagesSnapshot``, ``parse_user_content_mapping``, ``LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``,
-  the low-level synchronous postcondition evaluator ``evaluate_postcondition``, and the sync-only
-  postcondition validator ``validate_postcondition``.
+  ``StagedMessagesSnapshot``, ``parse_user_content_mapping``, ``project_initial_messages_for_sizing``,
+  ``LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``, the low-level synchronous postcondition evaluator
+  ``evaluate_postcondition``, the sync-only postcondition validator ``validate_postcondition``, and the
+  structured-output schema validator ``validate_output_schema``.
 - Conversely, ``UNSET``, ``Unset``, ``MessageContent``, and ``MultimodalContentItem`` live in
   ``det_spine.domain.types`` and are re-exported from the root :mod:`det_spine` package rather than
   ``det_spine.domain``.
@@ -49,6 +50,7 @@ from .postcondition import (
     evaluate_postcondition_async,
     resolve_postcondition_name,
     unpack_postcondition,
+    validate_output_schema,
     validate_postcondition,
     validate_postcondition_input,
 )
@@ -59,6 +61,7 @@ from .task import (
     StagedMessagesSnapshot,
     Task,
     parse_user_content_mapping,
+    project_initial_messages_for_sizing,
     snapshot_initial_messages_async,
     stage_initial_messages,
     validate_initial_messages,
@@ -106,12 +109,14 @@ __all__ = [
     'evaluate_postcondition_async',
     'guard_event_sink',
     'parse_user_content_mapping',
+    'project_initial_messages_for_sizing',
     'resolve_postcondition_name',
     'snapshot_initial_messages_async',
     'stage_initial_messages',
     'unpack_postcondition',
     'validate_event_sink',
     'validate_initial_messages',
+    'validate_output_schema',
     'validate_postcondition',
     'validate_postcondition_input',
 ]

@@ -22,7 +22,37 @@ from det_spine._utils import (
     validate_non_negative_int,
     validate_positive_finite_number,
     validate_positive_int,
+    validation_hint,
 )
+from det_spine.tools.errors import validation_hint as errors_validation_hint
+
+
+def test_validation_hint_reexport_identity() -> None:
+    """det_spine.tools.errors.validation_hint is the same object as det_spine._utils.validation_hint."""
+    assert errors_validation_hint is validation_hint
+
+
+def test_validation_hint_custom_labels_and_empty_hint() -> None:
+    """Custom root_label/schema_label/empty_hint are honored for empty error lists and root-level errors."""
+    custom_empty = 'Return a single JSON object matching the output schema.'
+    assert validation_hint(
+        [],
+        root_label='Answer',
+        schema_label='output schema',
+        empty_hint=custom_empty,
+    ) == custom_empty
+
+    root_error = [{'type': 'json_invalid', 'loc': (), 'msg': 'Invalid JSON'}]
+    hint = validation_hint(
+        root_error,
+        root_label='Answer',
+        schema_label='output schema',
+        empty_hint=custom_empty,
+    )
+    assert hint.startswith('Answer:')
+    assert 'output schema' in hint
+    assert 'Arguments' not in hint
+    assert 'argument schema' not in hint
 
 
 @pytest.mark.parametrize(

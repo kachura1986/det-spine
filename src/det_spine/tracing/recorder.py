@@ -363,11 +363,13 @@ class Trace:
             dropped_msgs: int = 0,
             window_chars: int = 0,
             tool_schema_chars: int = 0,
+            multimodal_parts: int = 0,
     ) -> None:
         """Record a ``'step'`` or ``'finalize'`` call (priority: ``incomplete`` > ``tool_call`` > ``answer`` > ``empty``)."""
         validate_non_negative_int(dropped_msgs, label='dropped_msgs')
         validate_non_negative_int(window_chars, label='window_chars')
         validate_non_negative_int(tool_schema_chars, label='tool_schema_chars')
+        validate_non_negative_int(multimodal_parts, label='multimodal_parts')
 
         if not self._is_active:
             return
@@ -403,6 +405,7 @@ class Trace:
             'window_hash': stable_hash(window),
             'window_msgs': len(window),
             'window_chars': window_chars,
+            'multimodal_parts': multimodal_parts,
             'dropped_msgs': dropped_msgs,
             'system_hash': stable_hash(system_prompt),
             'system_chars': len(system_prompt),
@@ -427,6 +430,7 @@ class Trace:
             dropped_msgs: int = 0,
             window_chars: int = 0,
             tool_schema_chars: int = 0,
+            multimodal_parts: int = 0,
     ) -> None:
         """Record one LLM decision step without writing raw prompt or message text.
 
@@ -445,10 +449,11 @@ class Trace:
             dropped_msgs: Number of canonical history messages dropped by context trimming on this step.
             window_chars: Cumulative estimated character weight of ``window`` messages on this step.
             tool_schema_chars: Serialized character weight of visible tool schemas sent on this step.
+            multimodal_parts: Total count of non-text multimodal content parts present in ``window`` on this step.
 
         Raises:
-            ValueError: If ``dropped_msgs``, ``window_chars``, or ``tool_schema_chars`` is negative or not a
-                strict ``int``.
+            ValueError: If ``dropped_msgs``, ``window_chars``, ``tool_schema_chars``, or ``multimodal_parts`` is
+                negative or not a strict ``int``.
         """
         self._record_llm_call(
             'step',
@@ -462,6 +467,7 @@ class Trace:
             dropped_msgs=dropped_msgs,
             window_chars=window_chars,
             tool_schema_chars=tool_schema_chars,
+            multimodal_parts=multimodal_parts,
         )
 
     def finalize(
@@ -477,6 +483,7 @@ class Trace:
             dropped_msgs: int = 0,
             window_chars: int = 0,
             tool_schema_chars: int = 0,
+            multimodal_parts: int = 0,
     ) -> None:
         """
         Record the finalization call (tagged ``t='finalize'`` to separate it from decision steps in post-mortem).
@@ -485,8 +492,8 @@ class Trace:
         because finalization runs with tools disabled.
 
         Raises:
-            ValueError: If ``dropped_msgs``, ``window_chars``, or ``tool_schema_chars`` is negative or not a
-                strict ``int``.
+            ValueError: If ``dropped_msgs``, ``window_chars``, ``tool_schema_chars``, or ``multimodal_parts`` is
+                negative or not a strict ``int``.
         """
         self._record_llm_call(
             'finalize',
@@ -500,6 +507,7 @@ class Trace:
             dropped_msgs=dropped_msgs,
             window_chars=window_chars,
             tool_schema_chars=tool_schema_chars,
+            multimodal_parts=multimodal_parts,
         )
 
     def tool(self, n: int, call: Any, res: ToolResult, ms: int) -> None:
@@ -719,7 +727,8 @@ class Trace:
         Record the terminal run record.
 
         CONTRACT: only the answer's length (``answer_chars``) is stored — the answer text is never written to disk.
-        Writes numeric run totals (``steps``, ``tokens``, ``cost``, ``seconds``) alongside the stringified
+        Writes numeric run totals (``steps``, ``tokens``, ``in_tokens``, ``out_tokens``, ``cached_tokens``,
+        ``cache_write_tokens``, ``reasoning_tokens``, ``cost``, ``seconds``) alongside the stringified
         ``budget`` snapshot so downstream JSONL queries do not need string parsing.
 
         Args:
@@ -746,6 +755,11 @@ class Trace:
             'reason': reason.value,
             'steps': budget.steps,
             'tokens': budget.tokens,
+            'in_tokens': budget.in_tokens,
+            'out_tokens': budget.out_tokens,
+            'cached_tokens': budget.cached_tokens,
+            'cache_write_tokens': budget.cache_write_tokens,
+            'reasoning_tokens': budget.reasoning_tokens,
             'cost': round(budget.cost, 6),
             'seconds': round(elapsed, 2),
             'budget': budget.snapshot(elapsed_seconds=elapsed),

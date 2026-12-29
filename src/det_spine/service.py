@@ -8,16 +8,23 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Final, Literal, Protocol, Self
 
+from pydantic import BaseModel
+
 from ._context import bind_run_id
 from ._utils import (
     CONSUMER_TIMED_OUT_ATTR,
     is_non_empty_str,
+    is_non_negative_int,
+    is_positive_int,
     validate_positive_finite_number,
     validate_positive_int,
 )
+from .context import DEFAULT_CONTEXT_LIMITS, ContextLimits, PreflightEstimate, estimate_preflight_cost
 from .domain import (
     DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
+    MIN_EXPECTED_TOKENS,
     AgentEvent,
+    AgentPolicy,
     AgentResult,
     Budget,
     BudgetLimits,
@@ -26,6 +33,7 @@ from .domain import (
     PostconditionInput,
     RunStartedEvent,
     StagedMessagesSnapshot,
+    TariffRates,
     Task,
     emit_agent_event,
     guard_event_sink,
@@ -33,6 +41,7 @@ from .domain import (
     snapshot_initial_messages_async,
     stage_initial_messages,
     validate_event_sink,
+    validate_output_schema,
     validate_postcondition_input,
 )
 from .domain.types import UNSET, MessageContent, Unset
@@ -75,6 +84,10 @@ class _PreparedRunInputs:
     postcondition: PostconditionInput | None
     postcondition_name: str | None
     postcondition_disabled_for_run: bool
+    output_schema: type[BaseModel] | None
+    output_schema_name: str | None
+    output_schema_disabled_for_run: bool
+    budget_limits: BudgetLimits
     metadata: dict[str, Any]
 
 
@@ -444,6 +457,8 @@ class AgentService:
             *,
             max_attachment_bytes: int | None = None,
             sink_timeout_seconds: float | None | Unset = UNSET,
+            output_schema: type[BaseModel] | None = None,
+            output_schema_name: str | None = None,
     ) -> None:
         """
         Initialize the service.
@@ -482,15 +497,23 @@ class AgentService:
             sink_timeout_seconds: Optional per-event timeout in seconds enforced on user ``event_sink``
                 deliveries in :meth:`run` (``UNSET`` inherits ``runner.sink_timeout_seconds`` when present
                 or :data:`DEFAULT_EVENT_SINK_TIMEOUT_SECONDS`; ``None`` disables the per-event timeout).
+            output_schema: Optional default ``BaseModel`` subclass validated per
+                :func:`~det_spine.domain.validate_output_schema`, applied when ``run()`` / ``stream()``
+                does not specify an override (``None`` = no structured output verification).
+            output_schema_name: Optional rule identifier for the default ``output_schema``; requires
+                ``output_schema``.
 
         Raises:
             ValueError: If ``agent_name`` is provided and is not a non-empty string, ``agent_semaphore is semaphore``,
                 ``queue_timeout_seconds`` or ``sink_timeout_seconds`` (or ``runner.sink_timeout_seconds``) is not a
                 positive finite number, ``max_attachment_bytes`` (or ``runner.max_attachment_bytes``) is not a
-                positive ``int``, or ``postcondition_name`` is set without ``postcondition`` or fails
-                :func:`~det_spine.domain.validate_postcondition_input`.
-            TypeError: If ``system_prompt`` is not a ``str``, or ``postcondition`` fails
-                :func:`~det_spine.domain.validate_postcondition_input`.
+                positive ``int``, ``postcondition_name`` is set without ``postcondition`` or fails
+                :func:`~det_spine.domain.validate_postcondition_input`, ``output_schema_name`` is set without
+                ``output_schema``, or ``output_schema`` fails
+                :func:`~det_spine.domain.validate_output_schema`.
+            TypeError: If ``system_prompt`` is not a ``str``, ``postcondition`` fails
+                :func:`~det_spine.domain.validate_postcondition_input`, or ``output_schema`` is not a
+                ``BaseModel`` subclass.
         """
         if not isinstance(system_prompt, str):
             raise TypeError(f'system_prompt must be a str; got {type(system_prompt).__name__}.')
@@ -543,6 +566,8 @@ class AgentService:
             missing_postcondition_message='postcondition_name cannot be set when postcondition is None.',
         )
 
+        self._validate_output_schema_args(output_schema, output_schema_name)
+
         self._runner = runner
         self._system_prompt = system_prompt
         self._trace_writer = trace_writer
@@ -555,7 +580,10 @@ class AgentService:
         self._postcondition_name = postcondition_name
         self._max_attachment_bytes = effective_max_attachment_bytes
         self._sink_timeout_seconds = effective_sink_timeout_seconds
+        self._output_schema = output_schema
+        self._output_schema_name = output_schema_name
         self._postcondition_disabled_warned: bool = False
+        self._output_schema_disabled_warned: bool = False
 
     @staticmethod
     def _validate_postcondition_args(
@@ -573,15 +601,61 @@ class AgentService:
         if postcondition is not None:
             validate_postcondition_input(postcondition, name=postcondition_name)
 
+    @staticmethod
+    def _validate_output_schema_args(
+            output_schema: type[BaseModel] | None,
+            output_schema_name: str | None,
+    ) -> None:
+        if output_schema_name is not None:
+            if not is_non_empty_str(output_schema_name):
+                raise ValueError('output_schema_name must be a non-empty string.')
+            if output_schema is None:
+                raise ValueError('output_schema_name cannot be set when output_schema is None.')
+
+        if output_schema is not None:
+            validate_output_schema(output_schema, name=output_schema_name)
+
+    def _resolve_budget_limits(self, budget_limits: BudgetLimits | Unset) -> BudgetLimits:
+        """Resolve an optional per-run ``budget_limits`` override fail-fast."""
+        if budget_limits is UNSET:
+            return self._budget_limits
+
+        if not isinstance(budget_limits, BudgetLimits):
+            raise TypeError(
+                f'budget_limits must be a BudgetLimits instance; got {type(budget_limits).__name__}.'
+            )
+
+        if budget_limits.max_tokens < MIN_EXPECTED_TOKENS:
+            raise ValueError(
+                f'budget_limits.max_tokens={budget_limits.max_tokens} is below '
+                f'MIN_EXPECTED_TOKENS={MIN_EXPECTED_TOKENS}; '
+                'every LLM step would be rejected by the pre-flight token check.'
+            )
+
+        return budget_limits
+
     def _validate_and_resolve_run_args(
             self,
             messages: Sequence[Message],
             *,
             postcondition: PostconditionInput | None | Unset,
             postcondition_name: str | None,
+            output_schema: type[BaseModel] | None | Unset,
+            output_schema_name: str | None,
+            budget_limits: BudgetLimits | Unset,
             metadata: Mapping[str, Any] | None,
-    ) -> tuple[list[dict[str, Any]], PostconditionInput | None, str | None, bool, dict[str, Any]]:
-        """Validate messages envelope, postcondition override, and metadata synchronously."""
+    ) -> tuple[
+        list[dict[str, Any]],
+        PostconditionInput | None,
+        str | None,
+        bool,
+        type[BaseModel] | None,
+        str | None,
+        bool,
+        BudgetLimits,
+        dict[str, Any],
+    ]:
+        """Validate messages envelope, postcondition/output_schema/budget overrides, and metadata synchronously."""
         if not messages:
             raise ValueError('Messages cannot be empty.')
 
@@ -614,6 +688,29 @@ class AgentService:
             effective_postcondition = postcondition
             effective_postcondition_name = postcondition_name
 
+        output_schema_disabled_for_run = False
+        if output_schema is UNSET:
+            if output_schema_name is not None:
+                if not is_non_empty_str(output_schema_name):
+                    raise ValueError("output_schema_name must be a non-empty string.")
+                raise ValueError('output_schema_name requires an explicit output_schema override.')
+            effective_output_schema: type[BaseModel] | None = self._output_schema
+            effective_output_schema_name: str | None = self._output_schema_name
+        elif output_schema is None:
+            if output_schema_name is not None:
+                if not is_non_empty_str(output_schema_name):
+                    raise ValueError("output_schema_name must be a non-empty string.")
+                raise ValueError('output_schema_name cannot be set when output_schema is None.')
+            effective_output_schema = None
+            effective_output_schema_name = None
+            output_schema_disabled_for_run = self._output_schema is not None
+        else:
+            self._validate_output_schema_args(output_schema, output_schema_name)
+            effective_output_schema = output_schema
+            effective_output_schema_name = output_schema_name
+
+        effective_budget_limits = self._resolve_budget_limits(budget_limits)
+
         if metadata is not None and not isinstance(metadata, Mapping):
             raise TypeError(f'metadata must be a Mapping or None; got {type(metadata).__name__}.')
 
@@ -631,6 +728,10 @@ class AgentService:
             effective_postcondition,
             effective_postcondition_name,
             postcondition_disabled_for_run,
+            effective_output_schema,
+            effective_output_schema_name,
+            output_schema_disabled_for_run,
+            effective_budget_limits,
             metadata_snapshot,
         )
 
@@ -640,6 +741,9 @@ class AgentService:
             *,
             postcondition: PostconditionInput | None | Unset,
             postcondition_name: str | None,
+            output_schema: type[BaseModel] | None | Unset,
+            output_schema_name: str | None,
+            budget_limits: BudgetLimits | Unset,
             metadata: Mapping[str, Any] | None,
     ) -> _PreparedRunInputs:
         """Validate and snapshot run arguments asynchronously before acquiring concurrency slots."""
@@ -648,11 +752,18 @@ class AgentService:
             effective_postcondition,
             effective_postcondition_name,
             postcondition_disabled_for_run,
+            effective_output_schema,
+            effective_output_schema_name,
+            output_schema_disabled_for_run,
+            effective_budget_limits,
             metadata_snapshot,
         ) = self._validate_and_resolve_run_args(
             messages,
             postcondition=postcondition,
             postcondition_name=postcondition_name,
+            output_schema=output_schema,
+            output_schema_name=output_schema_name,
+            budget_limits=budget_limits,
             metadata=metadata,
         )
 
@@ -667,6 +778,10 @@ class AgentService:
             postcondition=effective_postcondition,
             postcondition_name=effective_postcondition_name,
             postcondition_disabled_for_run=postcondition_disabled_for_run,
+            output_schema=effective_output_schema,
+            output_schema_name=effective_output_schema_name,
+            output_schema_disabled_for_run=output_schema_disabled_for_run,
+            budget_limits=effective_budget_limits,
             metadata=metadata_snapshot,
         )
 
@@ -676,6 +791,9 @@ class AgentService:
             *,
             postcondition: PostconditionInput | None | Unset,
             postcondition_name: str | None,
+            output_schema: type[BaseModel] | None | Unset,
+            output_schema_name: str | None,
+            budget_limits: BudgetLimits | Unset,
             metadata: Mapping[str, Any] | None,
     ) -> _PreparedRunInputs:
         """Validate arguments and synchronously stage non-binary structures for :meth:`stream`."""
@@ -684,11 +802,18 @@ class AgentService:
             effective_postcondition,
             effective_postcondition_name,
             postcondition_disabled_for_run,
+            effective_output_schema,
+            effective_output_schema_name,
+            output_schema_disabled_for_run,
+            effective_budget_limits,
             metadata_snapshot,
         ) = self._validate_and_resolve_run_args(
             messages,
             postcondition=postcondition,
             postcondition_name=postcondition_name,
+            output_schema=output_schema,
+            output_schema_name=output_schema_name,
+            budget_limits=budget_limits,
             metadata=metadata,
         )
 
@@ -703,6 +828,10 @@ class AgentService:
             postcondition=effective_postcondition,
             postcondition_name=effective_postcondition_name,
             postcondition_disabled_for_run=postcondition_disabled_for_run,
+            output_schema=effective_output_schema,
+            output_schema_name=effective_output_schema_name,
+            output_schema_disabled_for_run=output_schema_disabled_for_run,
+            budget_limits=effective_budget_limits,
             metadata=metadata_snapshot,
         )
 
@@ -852,7 +981,9 @@ class AgentService:
                 initial_messages=history,
                 postcondition=prepared.postcondition,
                 postcondition_name=prepared.postcondition_name,
-                budget_limits=self._budget_limits,
+                output_schema=prepared.output_schema,
+                output_schema_name=prepared.output_schema_name,
+                budget_limits=prepared.budget_limits,
                 metadata=prepared.metadata,
             )
 
@@ -864,14 +995,14 @@ class AgentService:
                     None,
                     agent_name=self._agent_name,
                     model=runner_model_name,
-                    budget_limits=self._budget_limits,
+                    budget_limits=prepared.budget_limits,
                 )
             else:
                 trace = Trace(
                     self._trace_writer,
                     agent_name=self._agent_name,
                     model=runner_model_name,
-                    budget_limits=self._budget_limits,
+                    budget_limits=prepared.budget_limits,
                 )
 
             if isinstance(event_sink, _QueueEventSink):
@@ -900,6 +1031,27 @@ class AgentService:
                             'error_code': 'postcondition_disabled_for_run',
                             'agent': self._agent_name,
                             'rule': rule,
+                        },
+                    )
+                if (
+                        prepared.output_schema_disabled_for_run
+                        and self._output_schema is not None
+                        and not self._output_schema_disabled_warned
+                ):
+                    self._output_schema_disabled_warned = True
+                    schema_rule = (
+                        f"output_schema:{self._output_schema_name or self._output_schema.__name__}"
+                    )
+                    logger.warning(
+                        'Output schema disabled for run via explicit output_schema=None '
+                        '(agent=%r, rule=%r); further occurrences on this service instance will not be logged.',
+                        self._agent_name,
+                        schema_rule,
+                        extra={
+                            'run_id': trace.run_id,
+                            'error_code': 'output_schema_disabled_for_run',
+                            'agent': self._agent_name,
+                            'rule': schema_rule,
                         },
                     )
                 with trace:
@@ -948,6 +1100,9 @@ class AgentService:
             *,
             postcondition: PostconditionInput | None | Unset = UNSET,
             postcondition_name: str | None = None,
+            output_schema: type[BaseModel] | None | Unset = UNSET,
+            output_schema_name: str | None = None,
+            budget_limits: BudgetLimits | Unset = UNSET,
             metadata: Mapping[str, Any] | None = None,
             event_sink: EventSink | None = None,
     ) -> AgentResult:
@@ -956,7 +1111,9 @@ class AgentService:
 
         CONTRACT:
         - Validates ``event_sink``, ``messages``, ``postcondition`` / ``postcondition_name`` (per
-          :func:`~det_spine.domain.validate_postcondition_input`), and ``metadata`` (shallow-copied per
+          :func:`~det_spine.domain.validate_postcondition_input`), ``output_schema`` / ``output_schema_name`` (per
+          :func:`~det_spine.domain.validate_output_schema`), ``budget_limits`` (when not ``UNSET``, must be a
+          :class:`BudgetLimits` with ``max_tokens >= MIN_EXPECTED_TOKENS``), and ``metadata`` (shallow-copied per
           :attr:`~det_spine.domain.Task.metadata`), and deep-snapshots ``messages`` via
           :func:`~det_spine.domain.snapshot_initial_messages_async` using the effective ``max_attachment_bytes`` cap
           before acquiring concurrency slots, so invalid inputs never consume a slot and caller mutation while queued
@@ -974,6 +1131,15 @@ class AgentService:
           ``error_code='postcondition_disabled_for_run'`` when a service default ``postcondition`` is configured).
           A per-run ``postcondition`` override without ``postcondition_name`` resets the rule identifier to ``None``
           rather than inheriting the service default.
+        - ``output_schema`` follows the same ``UNSET`` / ``None`` / override semantics: ``UNSET`` inherits the
+          service default, ``None`` disables structured output verification for this run (one-shot ``WARNING``
+          with ``error_code='output_schema_disabled_for_run'`` when a service default is configured), and a
+          ``BaseModel`` subclass overrides it (validated pre-slot per
+          :func:`~det_spine.domain.validate_output_schema`; ``output_schema_name`` resets to ``None`` unless
+          explicitly provided).
+        - Omitting ``budget_limits`` (``UNSET``) inherits the service default; passing a :class:`BudgetLimits`
+          instance overrides the limits for this run (forwarded to :class:`Task`, ``Trace(..., budget_limits=...)``
+          for the ``t='start'`` header, and non-streaming event fallback accounting).
         - Falls back to a no-op ``Trace(None)`` if ``trace_writer`` is already closed. Owns the ``Trace`` lifecycle via
           ``with trace:`` inside a stdlib ``contextvars.ContextVar`` scope (``run_id`` readable via
           :func:`~det_spine.get_current_run_id`, restored on exit); unhandled runner exceptions are recorded as
@@ -987,6 +1153,11 @@ class AgentService:
                 :func:`~det_spine.domain.validate_postcondition_input` overrides the service default.
             postcondition_name: Optional rule identifier for an explicit per-run ``postcondition`` override
                 (validated per :func:`~det_spine.domain.validate_postcondition_input`).
+            output_schema: Optional per-run structured output schema: ``UNSET`` (default) inherits the service
+                default, ``None`` disables it for this run, and a ``BaseModel`` subclass overrides it.
+            output_schema_name: Optional rule identifier for an explicit per-run ``output_schema`` override.
+            budget_limits: Optional per-run :class:`BudgetLimits` override: ``UNSET`` (default) inherits the
+                service default; explicit overrides require ``max_tokens >= MIN_EXPECTED_TOKENS``.
             metadata: Optional host-supplied run metadata mapping (see :attr:`~det_spine.domain.Task.metadata`).
             event_sink: Optional non-blocking async :class:`~det_spine.domain.EventSink` receiving
                 lifecycle events during the run.
@@ -996,11 +1167,17 @@ class AgentService:
 
         Raises:
             ValueError: If ``messages`` fails :func:`~det_spine.domain.snapshot_initial_messages_async` (including
-                effective ``max_attachment_bytes``), or ``postcondition_name`` is passed when ``postcondition``
-                is ``UNSET`` or ``None`` or fails :func:`~det_spine.domain.validate_postcondition_input`.
+                effective ``max_attachment_bytes``), ``budget_limits`` (not ``UNSET``) has
+                ``max_tokens < MIN_EXPECTED_TOKENS``, or ``postcondition_name`` is passed when ``postcondition``
+                is ``UNSET`` or ``None`` or fails :func:`~det_spine.domain.validate_postcondition_input`, or
+                ``output_schema_name`` is passed when ``output_schema`` is ``UNSET`` or ``None``, or
+                ``output_schema`` (not ``UNSET``/``None``) fails
+                :func:`~det_spine.domain.validate_output_schema`.
             TypeError: If ``postcondition`` (not ``UNSET``/``None``) fails
-                :func:`~det_spine.domain.validate_postcondition_input`, ``metadata`` is not a ``Mapping`` or
-                ``None``, or ``event_sink`` fails :func:`~det_spine.domain.validate_event_sink`.
+                :func:`~det_spine.domain.validate_postcondition_input`, ``output_schema`` (not
+                ``UNSET``/``None``) is not a ``BaseModel`` subclass, ``budget_limits`` (not ``UNSET``) is not a
+                :class:`BudgetLimits` instance, ``metadata`` is not a ``Mapping`` or ``None``, or ``event_sink``
+                fails :func:`~det_spine.domain.validate_event_sink`.
             AgentQueueTimeoutError: If waiting for free semaphore slots exceeds ``queue_timeout_seconds``.
         """
         validated_sink = validate_event_sink(event_sink, allow_none=True)
@@ -1009,6 +1186,9 @@ class AgentService:
             messages,
             postcondition=postcondition,
             postcondition_name=postcondition_name,
+            output_schema=output_schema,
+            output_schema_name=output_schema_name,
+            budget_limits=budget_limits,
             metadata=metadata,
         )
         return await self._execute_prepared_run(prepared, event_sink=validated_sink)
@@ -1019,6 +1199,9 @@ class AgentService:
             *,
             postcondition: PostconditionInput | None | Unset = UNSET,
             postcondition_name: str | None = None,
+            output_schema: type[BaseModel] | None | Unset = UNSET,
+            output_schema_name: str | None = None,
+            budget_limits: BudgetLimits | Unset = UNSET,
             metadata: Mapping[str, Any] | None = None,
             max_queue_size: int = DEFAULT_EVENT_QUEUE_SIZE,
             queue_put_timeout_seconds: float | None = DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS,
@@ -1028,12 +1211,15 @@ class AgentService:
 
         CONTRACT:
         - Synchronously validates ``max_queue_size``, ``queue_put_timeout_seconds``, ``messages``, ``postcondition`` /
-          ``postcondition_name`` (same ``UNSET`` vs. ``None`` override semantics as :meth:`run`), and ``metadata``
+          ``postcondition_name`` and ``output_schema`` / ``output_schema_name`` (same ``UNSET`` vs. ``None``
+          override semantics as :meth:`run`), ``budget_limits`` (same ``UNSET`` vs. :class:`BudgetLimits` override
+          and ``MIN_EXPECTED_TOKENS`` floor as :meth:`run`), and ``metadata``
           (shallow-copied per :attr:`~det_spine.domain.Task.metadata`), and stages ``messages`` via
           :func:`~det_spine.domain.stage_initial_messages` using the effective ``max_attachment_bytes`` cap
           (completing any deferred buffer freezing when iteration starts, before slot acquisition).
         - Shares :meth:`_execute_prepared_run` with :meth:`run` (same semaphore order, ``Trace`` ownership, and
-          one-shot ``postcondition_disabled_for_run`` warning) inside a dedicated background ``asyncio.Task``,
+          one-shot ``postcondition_disabled_for_run`` / ``output_schema_disabled_for_run`` warnings) inside a
+          dedicated background ``asyncio.Task``,
           binding ``run_id`` strictly in that task's ``ContextVar`` scope. Always consume with
           ``async with service.stream(...) as stream:`` or ``contextlib.aclosing(...)`` so early exit cancels
           the producer and releases concurrency slots, ``Trace``, and ``ContextVar`` immediately.
@@ -1044,6 +1230,9 @@ class AgentService:
             postcondition: Optional per-run verifier (same override semantics as :meth:`run`).
             postcondition_name: Optional rule identifier for an explicit per-run ``postcondition`` override
                 (validated per :func:`~det_spine.domain.validate_postcondition_input`).
+            output_schema: Optional per-run structured output schema (same override semantics as :meth:`run`).
+            output_schema_name: Optional rule identifier for an explicit per-run ``output_schema`` override.
+            budget_limits: Optional per-run :class:`BudgetLimits` override (same override semantics as :meth:`run`).
             metadata: Optional host-supplied run metadata mapping (see :attr:`~det_spine.domain.Task.metadata`).
             max_queue_size: Maximum buffered events in the internal ``asyncio.Queue`` before applying
                 backpressure to the producer. Defaults to :data:`DEFAULT_EVENT_QUEUE_SIZE`.
@@ -1057,12 +1246,15 @@ class AgentService:
         Raises:
             ValueError: If ``max_queue_size`` is not a positive ``int``, ``queue_put_timeout_seconds`` is
                 provided and is not a positive finite number, ``messages`` fails
-                :func:`~det_spine.domain.stage_initial_messages`, or ``postcondition_name`` is passed when
-                ``postcondition`` is ``UNSET`` or ``None`` or fails
-                :func:`~det_spine.domain.validate_postcondition_input`.
+                :func:`~det_spine.domain.stage_initial_messages`, ``budget_limits`` (not ``UNSET``) has
+                ``max_tokens < MIN_EXPECTED_TOKENS``, or ``postcondition_name`` /
+                ``output_schema_name`` is passed when the corresponding override is ``UNSET`` or ``None`` or
+                fails :func:`~det_spine.domain.validate_postcondition_input` /
+                :func:`~det_spine.domain.validate_output_schema`.
             TypeError: If ``postcondition`` (not ``UNSET``/``None``) fails
-                :func:`~det_spine.domain.validate_postcondition_input` or ``metadata`` is not a ``Mapping`` or
-                ``None``.
+                :func:`~det_spine.domain.validate_postcondition_input`, ``output_schema`` (not
+                ``UNSET``/``None``) is not a ``BaseModel`` subclass, ``budget_limits`` (not ``UNSET``) is not a
+                :class:`BudgetLimits` instance, or ``metadata`` is not a ``Mapping`` or ``None``.
         """
         validate_positive_int(max_queue_size, label='max_queue_size')
         if queue_put_timeout_seconds is not None:
@@ -1074,6 +1266,9 @@ class AgentService:
             messages,
             postcondition=postcondition,
             postcondition_name=postcondition_name,
+            output_schema=output_schema,
+            output_schema_name=output_schema_name,
+            budget_limits=budget_limits,
             metadata=metadata,
         )
         return AgentEventStream(
@@ -1081,4 +1276,94 @@ class AgentService:
             prepared=prepared,
             max_queue_size=max_queue_size,
             queue_put_timeout_seconds=queue_put_timeout_seconds,
+        )
+
+    def estimate(
+            self,
+            messages: Sequence[Message],
+            *,
+            budget_limits: BudgetLimits | Unset = UNSET,
+    ) -> PreflightEstimate:
+        """
+        Synchronously estimate context fit, trimming impact, and heuristic token/cost bounds with zero I/O.
+
+        CONTRACT: advisory zero-I/O wrapper over :func:`~det_spine.context.estimate_preflight_cost`.
+        Validates ``messages`` and optional ``budget_limits`` using the same rules as :meth:`run` and
+        :meth:`stream`, enforces ``self._max_attachment_bytes`` without copying binary buffers or hashing
+        payloads, and reads runner metadata via read-only attributes without acquiring concurrency slots,
+        opening a ``Trace``, modifying ``ContextVar`` state, or invoking async dynamic toolset resolvers.
+        For external runners that do not expose tool schema sizes, ``assumptions`` includes
+        ``'tool_schema_chars_unavailable_for_external_runner'``.
+
+        Args:
+            messages: Non-empty sequence of :class:`Message` objects exposing ``.role`` and ``.content`` attributes
+                (not raw ``dict`` mappings).
+            budget_limits: Optional per-run :class:`BudgetLimits` override: ``UNSET`` (default) inherits the
+                service default; explicit overrides require ``max_tokens >= MIN_EXPECTED_TOKENS``.
+
+        Returns:
+            Frozen :class:`~det_spine.context.PreflightEstimate`.
+
+        Raises:
+            ValueError: If ``messages`` is empty, contains an unsupported role, fails attachment or structural
+                validation per :func:`~det_spine.domain.project_initial_messages_for_sizing`, or
+                ``budget_limits`` (not ``UNSET``) has ``max_tokens < MIN_EXPECTED_TOKENS``.
+            TypeError: If ``budget_limits`` (not ``UNSET``) is not a :class:`BudgetLimits` instance.
+        """
+        if not messages:
+            raise ValueError('Messages cannot be empty.')
+
+        for message in messages:
+            if message.role not in ('user', 'assistant'):
+                raise ValueError(f"unsupported role {message.role!r}; only 'user' and 'assistant' are allowed.")
+
+        effective_budget_limits = self._resolve_budget_limits(budget_limits)
+        raw_messages = [
+            {
+                'role': message.role,
+                'content': message.content,
+            }
+            for message in messages
+        ]
+
+        raw_context_limits = getattr(self._runner, 'context_limits', None)
+        context_limits = (
+            raw_context_limits
+            if isinstance(raw_context_limits, ContextLimits)
+            else DEFAULT_CONTEXT_LIMITS
+        )
+
+        raw_tariff = getattr(self._runner, 'tariff', None)
+        tariff = raw_tariff if isinstance(raw_tariff, TariffRates) else None
+
+        raw_policy = getattr(self._runner, 'policy', None)
+        policy = raw_policy if isinstance(raw_policy, AgentPolicy) else None
+
+        raw_max_output = getattr(self._runner, 'configured_max_tokens', None)
+        max_output_tokens_per_step = raw_max_output if is_positive_int(raw_max_output) else None
+
+        raw_base_chars = getattr(self._runner, 'base_tool_schema_chars', None)
+        raw_dynamic_chars = getattr(self._runner, 'dynamic_pool_schema_chars', None)
+        if is_non_negative_int(raw_base_chars) and is_non_negative_int(raw_dynamic_chars):
+            base_tool_schema_chars: int | None = raw_base_chars
+            dynamic_pool_schema_chars: int | None = raw_dynamic_chars
+        else:
+            base_tool_schema_chars = None
+            dynamic_pool_schema_chars = None
+
+        raw_has_dynamic = getattr(self._runner, 'has_dynamic_toolsets', None)
+        has_dynamic_toolsets: bool | None = raw_has_dynamic if isinstance(raw_has_dynamic, bool) else None
+
+        return estimate_preflight_cost(
+            self._system_prompt,
+            raw_messages,
+            context_limits=context_limits,
+            tariff=tariff,
+            budget_limits=effective_budget_limits,
+            policy=policy,
+            max_output_tokens_per_step=max_output_tokens_per_step,
+            base_tool_schema_chars=base_tool_schema_chars,
+            dynamic_pool_schema_chars=dynamic_pool_schema_chars,
+            has_dynamic_toolsets=has_dynamic_toolsets,
+            max_attachment_bytes=self._max_attachment_bytes,
         )

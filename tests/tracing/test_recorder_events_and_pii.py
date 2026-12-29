@@ -372,6 +372,7 @@ def test_step_finalize_and_finish_never_persist_raw_text(trace_writer):
     assert step_rec['reasoning_tokens'] == 3
     assert len(step_rec['window_hash']) == 12
     assert step_rec['window_chars'] == 0
+    assert step_rec['multimodal_parts'] == 0
     assert step_rec['dropped_msgs'] == 0
     assert step_rec['tool_schema_chars'] == 0
     assert step_rec['visible_tools'] is None
@@ -384,6 +385,7 @@ def test_step_finalize_and_finish_never_persist_raw_text(trace_writer):
     assert fin_rec['window_hash'] == stable_hash(history)
     assert fin_rec['window_msgs'] == len(history)
     assert fin_rec['window_chars'] == 0
+    assert fin_rec['multimodal_parts'] == 0
     assert fin_rec['dropped_msgs'] == 0
     assert fin_rec['tool_schema_chars'] == 0
     assert fin_rec['visible_tools'] is None
@@ -391,13 +393,18 @@ def test_step_finalize_and_finish_never_persist_raw_text(trace_writer):
     assert finish_rec['answer_chars'] == len('SECRET-FINAL-ANSWER-999')
     assert finish_rec['steps'] == 0
     assert finish_rec['tokens'] == 0
+    assert finish_rec['in_tokens'] == 0
+    assert finish_rec['out_tokens'] == 0
+    assert finish_rec['cached_tokens'] == 0
+    assert finish_rec['cache_write_tokens'] == 0
+    assert finish_rec['reasoning_tokens'] == 0
     assert finish_rec['cost'] == 0.0
     assert isinstance(finish_rec['seconds'], float)
     assert finish_rec['seconds'] >= 0.0
 
 
 def test_step_and_finalize_record_visible_tools_and_dropped_msgs(trace_writer):
-    """step() and finalize() record sorted unique visible_tools (distinguishing [] from None), dropped_msgs, window_chars, and tool_schema_chars."""
+    """step() and finalize() record sorted unique visible_tools (distinguishing [] from None), dropped_msgs, window_chars, tool_schema_chars, and multimodal_parts."""
     budget = Budget(limits=make_budget_limits(max_seconds=60.0, max_tokens=1000, max_cost=1.0))
     reply = Reply(text='ok', model='gpt-4o-mini', in_tokens=10, out_tokens=5, cost=0.001)
     window = [{'role': 'user', 'content': 'hi'}]
@@ -414,6 +421,7 @@ def test_step_and_finalize_record_visible_tools_and_dropped_msgs(trace_writer):
             dropped_msgs=4,
             window_chars=128,
             tool_schema_chars=512,
+            multimodal_parts=3,
         )
         t.finalize(
             1,
@@ -426,6 +434,7 @@ def test_step_and_finalize_record_visible_tools_and_dropped_msgs(trace_writer):
             dropped_msgs=2,
             window_chars=64,
             tool_schema_chars=0,
+            multimodal_parts=1,
         )
 
     start_rec, step_rec, fin_rec = t.records()
@@ -434,20 +443,28 @@ def test_step_and_finalize_record_visible_tools_and_dropped_msgs(trace_writer):
     assert step_rec['dropped_msgs'] == 4
     assert step_rec['window_chars'] == 128
     assert step_rec['tool_schema_chars'] == 512
+    assert step_rec['multimodal_parts'] == 3
     assert fin_rec['visible_tools'] == []
     assert fin_rec['dropped_msgs'] == 2
     assert fin_rec['window_chars'] == 64
     assert fin_rec['tool_schema_chars'] == 0
+    assert fin_rec['multimodal_parts'] == 1
 
 
 def test_trace_finish_records_numeric_totals_and_honors_elapsed_seconds(trace_writer, monkeypatch):
-    """Trace.finish() writes consistent numeric seconds and budget.seconds from a single elapsed sample."""
+    """Trace.finish() writes consistent numeric token breakdown, seconds, and budget.seconds from a single elapsed sample."""
     samples = iter([1.24, 1.26, 9.99])
     monkeypatch.setattr(Budget, 'elapsed', lambda self: next(samples))
     budget = Budget(limits=make_budget_limits(max_seconds=60.0, max_tokens=1000, max_cost=1.0))
     budget.steps = 3
-    budget.tokens = 420
-    budget.cost = 0.00123456
+    budget.record_llm(
+        in_tokens=300,
+        out_tokens=120,
+        cost=0.00123456,
+        cached_tokens=80,
+        cache_write_tokens=20,
+        reasoning_tokens=40,
+    )
 
     with Trace(trace_writer) as t:
         t.finish(TerminationReason.DONE, budget, 'ok', finalization=Finalization.NONE)
@@ -464,6 +481,11 @@ def test_trace_finish_records_numeric_totals_and_honors_elapsed_seconds(trace_wr
 
     assert rec_default['steps'] == 3
     assert rec_default['tokens'] == 420
+    assert rec_default['in_tokens'] == 300
+    assert rec_default['out_tokens'] == 120
+    assert rec_default['cached_tokens'] == 80
+    assert rec_default['cache_write_tokens'] == 20
+    assert rec_default['reasoning_tokens'] == 40
     assert rec_default['cost'] == round(0.00123456, 6)
     assert rec_default['seconds'] == 1.24
     assert rec_default['budget'] == budget.snapshot(elapsed_seconds=1.24)
@@ -471,6 +493,11 @@ def test_trace_finish_records_numeric_totals_and_honors_elapsed_seconds(trace_wr
 
     assert rec_explicit['steps'] == 3
     assert rec_explicit['tokens'] == 420
+    assert rec_explicit['in_tokens'] == 300
+    assert rec_explicit['out_tokens'] == 120
+    assert rec_explicit['cached_tokens'] == 80
+    assert rec_explicit['cache_write_tokens'] == 20
+    assert rec_explicit['reasoning_tokens'] == 40
     assert rec_explicit['cost'] == round(0.00123456, 6)
     assert rec_explicit['seconds'] == 1.24
     assert rec_explicit['budget'] == budget.snapshot(elapsed_seconds=1.236)
@@ -481,7 +508,7 @@ def test_trace_finish_records_numeric_totals_and_honors_elapsed_seconds(trace_wr
 
 
 @pytest.mark.parametrize('mode', ['active', 'noop', 'closed', 'capped'])
-@pytest.mark.parametrize('param_name', ['dropped_msgs', 'window_chars', 'tool_schema_chars'])
+@pytest.mark.parametrize('param_name', ['dropped_msgs', 'window_chars', 'tool_schema_chars', 'multimodal_parts'])
 @pytest.mark.parametrize('bad_value', [-1, True, False, 1.5, '0'], ids=['neg', 'true', 'false', 'float', 'str'])
 def test_step_and_finalize_reject_invalid_non_negative_int_params_even_when_inactive(
         trace_writer,
@@ -489,7 +516,7 @@ def test_step_and_finalize_reject_invalid_non_negative_int_params_even_when_inac
         param_name: str,
         bad_value: Any,
 ):
-    """step() and finalize() validate dropped_msgs, window_chars, and tool_schema_chars fail-fast before early-return on inactive traces."""
+    """step() and finalize() validate dropped_msgs, window_chars, tool_schema_chars, and multimodal_parts fail-fast before early-return on inactive traces."""
     budget = Budget(limits=make_budget_limits(max_seconds=60.0, max_tokens=1000, max_cost=1.0))
     reply = Reply(text='ok', model='gpt-4o-mini', in_tokens=10, out_tokens=5, cost=0.001)
     window = [{'role': 'user', 'content': 'hi'}]

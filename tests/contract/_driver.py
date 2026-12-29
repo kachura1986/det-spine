@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from _testing import assert_no_resource_warnings, make_agent_config, read_jsonl, user_msg
+from pydantic import BaseModel
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -194,6 +195,10 @@ async def run_contract_scenario(
         service_postcondition_name: str | None = None,
         run_postcondition: PostconditionInput | None | Unset = UNSET,
         run_postcondition_name: str | None = None,
+        output_schemas: dict[str, type[BaseModel]] | None = None,
+        service_output_schema: str | None = None,
+        run_output_schema: type[BaseModel] | None | Unset = UNSET,
+        run_output_schema_name: str | None = None,
 ) -> tuple[AgentResult, list[dict[str, Any]], str, EngineSpy]:
     """Execute a scripted scenario on PydanticAgentRunner and return ``(result, records, raw_jsonl, spy)``."""
     if finalize_step is not None and finalize_steps is not None:
@@ -219,6 +224,12 @@ async def run_contract_scenario(
         postconditions_catalog = {service_postcondition_name: service_postcondition}
         cfg = cfg.model_copy(update={'postcondition': service_postcondition_name})
 
+    if service_output_schema is not None:
+        assert output_schemas is not None and service_output_schema in output_schemas, (
+            f'service_output_schema {service_output_schema!r} must be present in output_schemas catalog'
+        )
+        cfg = cfg.model_copy(update={'output_schema': service_output_schema})
+
     messages = dialog if dialog is not None else [user_msg('ping')]
     runs_dir = tmp_path / 'runs'
     with assert_no_resource_warnings():
@@ -230,12 +241,15 @@ async def run_contract_scenario(
                 trace_writer=writer,
                 tools=tools,
                 postconditions=postconditions_catalog,
+                output_schemas=output_schemas,
                 max_concurrent_runs=1,
             )
             result = await services['agent'].run(
                 messages,
                 postcondition=run_postcondition,
                 postcondition_name=run_postcondition_name,
+                output_schema=run_output_schema,
+                output_schema_name=run_output_schema_name,
             )
             assert writer.flush()
 

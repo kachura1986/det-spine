@@ -1,11 +1,11 @@
 import logging
 import math
-from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import Any, Final
+from typing import Final
 
 from .._context import get_current_run_id
 from .._utils import extract_http_status_code, get_header_ci
+from .._utils import validation_hint as validation_hint
 from .tool import TemporaryFailureLogLevel, ToolDomainError, ToolError, ToolErrorCode, ToolResult, ToolStatus
 
 logger = logging.getLogger(__name__)
@@ -31,24 +31,6 @@ _TEMPORARY_EXCEPTION_NAMES = frozenset({
     'ServiceRequestError',
     'ServiceResponseError',
 })
-
-_TYPE_HINTS: dict[str, str] = {
-    'int_parsing': 'provide a value of the correct numeric type.',
-    'int_type': 'provide a value of the correct numeric type.',
-    'float_parsing': 'provide a value of the correct numeric type.',
-    'float_type': 'provide a value of the correct numeric type.',
-    'string_type': 'provide a string.',
-}
-
-_LIMIT_HINTS: dict[str, tuple[str, str]] = {
-    'string_too_short': ('min_length', 'provide a string at least {} characters long.'),
-    'string_too_long': ('max_length', 'shorten the string to at most {} characters.'),
-    'greater_than_equal': ('ge', 'the value must be greater than or equal to {}.'),
-    'less_than_equal': ('le', 'the value must be less than or equal to {}.'),
-    'greater_than': ('gt', 'the value must be greater than {}.'),
-    'less_than': ('lt', 'the value must be less than {}.'),
-}
-
 
 def _resolve_temporary_failure_log_level(level: TemporaryFailureLogLevel) -> int:
     """Validate ``temporary_failure_log_level`` and map it to a stdlib ``logging`` level."""
@@ -123,40 +105,6 @@ def log_exception(message: str, tool_name: str, exc: Exception, error_code: str)
             'error_code': error_code,
         },
     )
-
-
-def _format_single_error(error: Mapping[str, Any]) -> str:
-    """Format a single Pydantic error dict into an actionable hint for the LLM."""
-    location = '.'.join(str(x) for x in error.get('loc', ()))
-    field = f"Field '{location}'" if location else 'Arguments'
-    error_type = error.get('type', '')
-
-    if error_type == 'missing':
-        return f"Provide the required field '{location}'."
-
-    if error_type == 'extra_forbidden':
-        return f"Field '{location}' is not supported by the schema; remove it."
-
-    if error_type == 'value_error':
-        message = str(error.get('msg', 'Invalid value.')).removeprefix('Value error, ').rstrip('.')
-        return f"{field}: {message}."
-
-    if error_type in _LIMIT_HINTS:
-        ctx_key, template = _LIMIT_HINTS[error_type]
-        ctx = error.get('ctx') or {}
-        return f"{field}: {template.format(ctx.get(ctx_key))}"
-
-    if error_type in _TYPE_HINTS:
-        return f"{field}: {_TYPE_HINTS[error_type]}"
-
-    return f"{field}: the value does not match the argument schema."
-
-
-def validation_hint(errors: Sequence[Mapping[str, Any]]) -> str:
-    """Convert Pydantic validation errors into a hint for the LLM."""
-    hints = [_format_single_error(error) for error in errors]
-
-    return '; '.join(hints) or 'Correct the arguments according to the tool schema.'
 
 
 def validation_error_result(message: str, hint: str) -> ToolResult:

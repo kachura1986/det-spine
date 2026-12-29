@@ -17,6 +17,7 @@ from _testing import (
     make_budget_limits,
 )
 from contract._driver import extract_user_prompts, parse_sse_frames
+from pydantic import BaseModel, ConfigDict
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
@@ -45,16 +46,16 @@ def _load_fastapi_example_module() -> Any:
     return module
 
 
-def _build_fastapi_stream_scope(body_bytes: bytes) -> dict[str, Any]:
-    """Build a minimal ASGI HTTP POST /chat/stream scope for FastAPI integration tests."""
+def _build_fastapi_stream_scope(body_bytes: bytes, *, path: str = '/chat/stream') -> dict[str, Any]:
+    """Build a minimal ASGI HTTP POST scope for FastAPI integration tests."""
     return {
         'type': 'http',
         'asgi': {'version': '3.0', 'spec_version': '2.3'},
         'http_version': '1.1',
         'method': 'POST',
         'scheme': 'http',
-        'path': '/chat/stream',
-        'raw_path': b'/chat/stream',
+        'path': path,
+        'raw_path': path.encode('ascii'),
         'query_string': b'',
         'root_path': '',
         'headers': [
@@ -69,8 +70,8 @@ def _build_fastapi_stream_scope(body_bytes: bytes) -> dict[str, Any]:
     }
 
 
-async def _run_post(app: Any, body_bytes: bytes) -> list[dict[str, Any]]:
-    """Send a single ASGI POST /chat/stream request to ``app`` and return all sent ASGI messages."""
+async def _run_post(app: Any, body_bytes: bytes, *, path: str = '/chat/stream') -> list[dict[str, Any]]:
+    """Send a single ASGI POST request to ``app`` and return all sent ASGI messages."""
     reqs: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     await reqs.put({'type': 'http.request', 'body': body_bytes, 'more_body': False})
     sent: list[dict[str, Any]] = []
@@ -85,7 +86,7 @@ async def _run_post(app: Any, body_bytes: bytes) -> list[dict[str, Any]]:
         sent.append(message)
 
     await asyncio.wait_for(
-        app(_build_fastapi_stream_scope(body_bytes), _receive, _send),
+        app(_build_fastapi_stream_scope(body_bytes, path=path), _receive, _send),
         timeout=3.0,
     )
     return sent
@@ -179,6 +180,14 @@ async def test_fastapi_example_chat_stream_sse_and_disconnect(
             assert ok_frames[-1][1]['status'] == 'completed'
             assert ok_frames[-1][1]['response']['content'] == 'FastAPI SSE answer'
             assert ok_frames[-1][1]['response']['verified'] is True
+            assert ok_frames[-1][1]['response']['data'] is None
+            ok_usage = ok_frames[-1][1]['response']['usage']
+            assert ok_usage['tokens'] == 18
+            assert ok_usage['in_tokens'] == 12
+            assert ok_usage['out_tokens'] == 6
+            assert ok_usage['cached_tokens'] == 0
+            assert ok_usage['cache_write_tokens'] == 0
+            assert ok_usage['reasoning_tokens'] == 0
 
             # (B) Client disconnects mid-generation on POST /chat/stream
             generator_closed.clear()
@@ -347,3 +356,117 @@ async def test_fastapi_example_chat_stream_handles_unhandled_exceptions_after_st
                 ),
             ]
             assert 'SECRET-PRE-FINISHED-CRASH' not in repr(frames_before)
+
+
+class _SseProbeSchema(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    intent: str
+    priority: str
+
+
+async def test_fastapi_example_chat_stream_finished_frame_carries_structured_data(
+        tmp_path: Path,
+) -> None:
+    """POST /chat/stream and POST /chat expose canonical structured data and full token breakdown in ChatUsage."""
+    mod = _load_fastapi_example_module()
+
+    def _model_factory(settings: ModelSettings) -> FunctionModel:
+        async def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            del messages, info
+            return ModelResponse(
+                parts=[TextPart(content='{"priority": "high", "intent": "support"}')],
+                usage=RequestUsage(
+                    input_tokens=12,
+                    output_tokens=6,
+                    cache_read_tokens=4,
+                    cache_write_tokens=2,
+                    details={'reasoning_tokens': 3},
+                ),
+            )
+
+        return FunctionModel(_handler, model_name=settings.model_name)
+
+    cfg = make_agent_config(
+        budget={'max_steps': 4, 'max_seconds': 30.0, 'max_tokens': 10_000, 'max_cost': 0.5},
+        tools=[],
+        output_schema='classification',
+    )
+    cfg_plain = make_agent_config(
+        budget={'max_steps': 4, 'max_seconds': 30.0, 'max_tokens': 10_000, 'max_cost': 0.5},
+        tools=[],
+    )
+
+    with assert_no_resource_warnings(categories=(ResourceWarning, RuntimeWarning)):
+        with TraceWriter(tmp_path / 'runs_fastapi_data') as writer:
+            services = build_agent_services(
+                {'assistant': cfg, 'plain': cfg_plain},
+                model_factory=_model_factory,
+                trace_writer=writer,
+                tools=[],
+                output_schemas={'classification': _SseProbeSchema},
+                max_concurrent_runs=1,
+            )
+            body = json.dumps({'messages': [{'role': 'user', 'content': 'classify this'}]}).encode('utf-8')
+
+            mod.app.state.agent_service = services['assistant']
+            sent = await _run_post(mod.app, body)
+            chat_schema_sent = await _run_post(mod.app, body, path='/chat')
+
+            mod.app.state.agent_service = services['plain']
+            chat_plain_sent = await _run_post(mod.app, body, path='/chat')
+
+            assert writer.flush()
+            assert not writer._active_runs
+
+    assert sent[0]['type'] == 'http.response.start'
+    assert sent[0]['status'] == 200
+    frames = parse_sse_frames([
+        m['body'] for m in sent if m['type'] == 'http.response.body' and m.get('body')
+    ])
+    assert [name for name, _ in frames] == [
+        'run_started',
+        'step_started',
+        'postcondition_checked',
+        'finished',
+    ]
+    assert all(payload['schema_version'] == EVENT_SCHEMA_VERSION for _, payload in frames)
+    pc_frame = frames[2][1]
+    assert pc_frame['rule'] == 'output_schema:classification'
+    assert pc_frame['status'] == 'passed'
+
+    finished = frames[-1][1]
+    assert finished['status'] == 'completed'
+    response = finished['response']
+    assert response['verified'] is True
+    assert response['termination_reason'] == 'done'
+    assert response['content'] == '{"intent": "support", "priority": "high"}'
+    assert response['data'] == {'intent': 'support', 'priority': 'high'}
+
+    assert chat_schema_sent[0]['type'] == 'http.response.start'
+    assert chat_schema_sent[0]['status'] == 200
+    chat_schema_payload = json.loads(
+        b''.join(m['body'] for m in chat_schema_sent if m['type'] == 'http.response.body' and m.get('body'))
+    )
+    assert chat_schema_payload['verified'] is True
+    assert chat_schema_payload['termination_reason'] == 'done'
+    assert chat_schema_payload['content'] == '{"intent": "support", "priority": "high"}'
+    assert chat_schema_payload['data'] == {'intent': 'support', 'priority': 'high'}
+
+    assert chat_plain_sent[0]['type'] == 'http.response.start'
+    assert chat_plain_sent[0]['status'] == 200
+    chat_plain_payload = json.loads(
+        b''.join(m['body'] for m in chat_plain_sent if m['type'] == 'http.response.body' and m.get('body'))
+    )
+    assert chat_plain_payload['verified'] is False
+    assert chat_plain_payload['termination_reason'] == 'done_unverified'
+    assert chat_plain_payload['data'] is None
+
+    for payload in (response, chat_schema_payload, chat_plain_payload):
+        usage = payload['usage']
+        assert usage['tokens'] == 18
+        assert usage['in_tokens'] == 12
+        assert usage['out_tokens'] == 6
+        assert usage['cached_tokens'] == 4
+        assert usage['cache_write_tokens'] == 2
+        assert usage['reasoning_tokens'] == 3

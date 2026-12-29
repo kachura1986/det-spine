@@ -8,19 +8,39 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 import pytest
-from _testing import EchoArgs, make_run_deps, make_text_model, make_tool
+from _testing import (
+    EchoArgs,
+    make_budget_limits,
+    make_pydantic_runner,
+    make_run_deps,
+    make_task,
+    make_text_model,
+    make_tool,
+)
 from pydantic import BaseModel, ConfigDict
 from pydantic_ai import RunContext
-from pydantic_ai.messages import BinaryContent, ImageUrl, ModelRequest, UserPromptPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    ImageUrl,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 
 from det_spine import (
+    AgentPolicy,
     Budget,
     PydanticAgentRunner,
     TerminationReason,
     Tool,
+    ToolDomainError,
     ToolErrorCode,
     ToolFinishedEvent,
     ToolOutput,
@@ -597,3 +617,96 @@ async def test_dynamic_toolset_resolver_accepts_set_of_strings(
     assert isinstance(resolved['my_tool'], ToolsetTool)
     assert resolved['my_tool'].tool_def.name == 'my_tool'
     assert not any(r.get('kind') == 'toolset_resolve_error' for r in trace.records())
+
+
+# ---------------------------------------------------------------------------
+# Canary: FunctionToolset.max_retries vs per-run budget_limits.max_steps
+# ---------------------------------------------------------------------------
+
+
+async def test_function_toolset_max_retries_does_not_cap_per_run_budget_override_canary() -> None:
+    """Canary: runner built with max_steps=1, repeat_limit=1 (tool_retries=8) allows 10 distinct ModelRetry calls under budget_limits.max_steps=12."""
+    retry_calls: list[str] = []
+
+    async def _flaky_distinct(value: str = 'ok') -> str:
+        retry_calls.append(value)
+        raise ToolDomainError(f'transient retry for {value}', retryable=True)
+
+    flaky_tool = Tool(
+        name='flaky_distinct',
+        description='Always triggers ModelRetry',
+        fn=_flaky_distinct,
+        args_model=EchoArgs,
+    )
+
+    # Base runner: _compute_retry_limits(1, 1) -> FunctionToolset(max_retries=8)
+    step = 0
+
+    def _retry_handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        del messages, info
+        step += 1
+        if step <= 10:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='flaky_distinct',
+                        args={'value': f'arg_{step}'},
+                        tool_call_id=f'c{step}',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=20, output_tokens=10),
+            )
+        return ModelResponse(
+            parts=[TextPart(content='recovered-after-10-retries')],
+            usage=RequestUsage(input_tokens=20, output_tokens=10),
+        )
+
+    runner = make_pydantic_runner(
+        model=FunctionModel(_retry_handler, model_name='canary-tool-retries'),
+        tools=[flaky_tool],
+        policy=AgentPolicy(empty_limit=2, repeat_limit=1),
+        max_steps=1,
+    )
+    override_limits = make_budget_limits(max_steps=12, max_seconds=30.0, max_tokens=20_000, max_cost=0.5)
+    task = make_task(budget_limits=override_limits)
+
+    with Trace(None) as trace:
+        result = await runner.run(task, trace=trace)
+
+    assert result.reason is TerminationReason.DONE_UNVERIFIED
+    assert result.answer == 'recovered-after-10-retries'
+    assert result.steps == 11
+    assert retry_calls == [f'arg_{i}' for i in range(1, 11)]
+
+    # Control: repeating the exact same argument still trips REPEATED_ACTION via _preflight_tool_call
+    retry_calls.clear()
+    dup_step = 0
+
+    def _dup_handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal dup_step
+        del messages, info
+        dup_step += 1
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name='flaky_distinct',
+                    args={'value': 'same_arg'},
+                    tool_call_id=f'd{dup_step}',
+                )
+            ],
+            usage=RequestUsage(input_tokens=20, output_tokens=10),
+        )
+
+    dup_runner = make_pydantic_runner(
+        model=FunctionModel(_dup_handler, model_name='canary-dup-repeat'),
+        tools=[flaky_tool],
+        policy=AgentPolicy(empty_limit=2, repeat_limit=1),
+        max_steps=1,
+    )
+    with Trace(None) as trace_dup:
+        dup_result = await dup_runner.run(make_task(budget_limits=override_limits), trace=trace_dup)
+
+    assert dup_result.reason is TerminationReason.REPEATED_ACTION
+    assert dup_result.steps == 2
+    assert retry_calls == ['same_arg']

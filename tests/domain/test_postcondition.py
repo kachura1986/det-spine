@@ -1,9 +1,15 @@
 """Unit tests for det_spine.domain.postcondition: sync/async/PostconditionSpec validation, unpacking, naming, and evaluation."""
 import asyncio
+import json
 import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
 
 import pytest
 from _testing import assert_no_resource_warnings, async_verifier
+from pydantic import BaseModel, ConfigDict, Field, RootModel, computed_field, model_serializer
 
 from det_spine.domain import (
     PostconditionSpec,
@@ -11,9 +17,11 @@ from det_spine.domain import (
     evaluate_postcondition_async,
     resolve_postcondition_name,
     unpack_postcondition,
+    validate_output_schema,
     validate_postcondition,
     validate_postcondition_input,
 )
+from det_spine.domain.postcondition import parse_structured_json
 
 
 def _sync_verifier(answer: str) -> tuple[bool, str]:
@@ -356,3 +364,524 @@ async def test_evaluate_postcondition_async_closes_unexpected_coroutine_and_reje
 
     with pytest.raises(TypeError, match=r'\(bool, str\) tuple'):
         await evaluate_postcondition_async(bad_async_shape, 'candidate')  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# validate_output_schema
+# ---------------------------------------------------------------------------
+
+class _ProbeModel(BaseModel):
+    intent: str
+    priority: str = 'medium'
+    reason: str = Field(default='ok', description='why')
+
+
+class _RecursiveNode(BaseModel):
+    name: str
+    children: list['_RecursiveNode'] = Field(default_factory=list)
+
+
+_RecursiveNode.model_rebuild()
+
+
+class _JsonSchemaExtraSetModel(BaseModel):
+    name: str = Field(json_schema_extra={'type': 'set'})
+
+
+def test_validate_output_schema_accepts_plain_and_recursive_models():
+    """Plain object models, recursive models, and models with json_schema_extra={'type': 'set'} pass."""
+    assert validate_output_schema(_ProbeModel) is _ProbeModel
+    assert validate_output_schema(_RecursiveNode) is _RecursiveNode
+    assert validate_output_schema(_JsonSchemaExtraSetModel) is _JsonSchemaExtraSetModel
+    assert validate_output_schema(_ProbeModel, name='probe') is _ProbeModel
+
+
+@pytest.mark.parametrize(
+    'bad_schema',
+    ['not-a-class', 123, object(), list, int, _sync_verifier, None],
+    ids=['str', 'int', 'object_instance', 'list_type', 'int_type', 'function', 'none'],
+)
+def test_validate_output_schema_rejects_non_base_model_with_type_error(bad_schema):
+    """Non-BaseModel inputs (including non-class values) raise TypeError."""
+    with pytest.raises(TypeError, match='BaseModel subclass'):
+        validate_output_schema(bad_schema)
+
+
+@pytest.mark.parametrize(
+    'bad_schema',
+    [
+        RootModel[list[int]],
+        RootModel[str],
+        RootModel[int | str],
+    ],
+    ids=['root_list', 'root_str', 'root_union'],
+)
+def test_validate_output_schema_rejects_non_object_roots(bad_schema):
+    """RootModel[list/str/union] roots are rejected because AgentResult.data must be a dict."""
+    with pytest.raises(ValueError, match='object JSON Schema root'):
+        validate_output_schema(bad_schema)
+
+
+@pytest.mark.parametrize('blank_name', ['', '   ', '\n\t '])
+def test_validate_output_schema_rejects_blank_name(blank_name: str):
+    """A blank output_schema_name raises ValueError before schema inspection."""
+    with pytest.raises(ValueError, match='output_schema_name'):
+        validate_output_schema(_ProbeModel, name=blank_name)
+
+
+class _SetFieldModel(BaseModel):
+    tags: set[str]
+
+
+class _FrozenSetFieldModel(BaseModel):
+    tags: frozenset[int]
+
+
+class _NestedSetModel(BaseModel):
+    inner: _SetFieldModel
+
+
+class _UnionSetModel(BaseModel):
+    value: set[int] | str
+
+
+class _DictSetModel(BaseModel):
+    mapping: dict[str, set[int]]
+
+
+class _ListFrozenSetModel(BaseModel):
+    items: list[frozenset[int]]
+
+
+class _TupleSetModel(BaseModel):
+    pair: tuple[set[int], ...]
+
+
+class _RecursiveSetNode(BaseModel):
+    name: str
+    children: list['_RecursiveSetNode'] = Field(default_factory=list)
+    tags: set[str] = Field(default_factory=set)
+
+
+_RecursiveSetNode.model_rebuild()
+
+
+@pytest.mark.parametrize(
+    'bad_model',
+    [
+        _SetFieldModel,
+        _FrozenSetFieldModel,
+        _NestedSetModel,
+        _UnionSetModel,
+        _DictSetModel,
+        _ListFrozenSetModel,
+        _TupleSetModel,
+        _RecursiveSetNode,
+    ],
+    ids=[
+        'set_field',
+        'frozenset_field',
+        'nested_model',
+        'union_branch',
+        'dict_container',
+        'list_container',
+        'tuple_container',
+        'recursive_model',
+    ],
+)
+def test_validate_output_schema_rejects_unordered_set_fields(bad_model):
+    """set/frozenset fields are rejected at any depth: direct, nested, union, containers, recursive."""
+    with pytest.raises(ValueError, match='set or frozenset'):
+        validate_output_schema(bad_model)
+
+
+def test_validate_output_schema_resolves_ref_chain_root_model():
+    """RootModel[_RecursiveNode] resolves its top-level #/$defs$ref to an object root and passes; RootModel[_RecursiveSetNode] still finds the nested set field."""
+    assert validate_output_schema(RootModel[_RecursiveNode]) is not None
+    with pytest.raises(ValueError, match='set or frozenset'):
+        validate_output_schema(RootModel[_RecursiveSetNode])
+
+
+def test_validate_output_schema_rejects_bare_base_model() -> None:
+    """The bare BaseModel class itself is rejected rather than accepted as an output schema."""
+    with pytest.raises(ValueError, match='concrete BaseModel subclass'):
+        validate_output_schema(BaseModel)
+
+
+class _DefaultMetadataSetModel(BaseModel):
+    meta: dict[str, str] = Field(default={'type': 'set'})
+
+
+def test_validate_output_schema_ignores_default_metadata_type_set() -> None:
+    """A Field default containing {'type': 'set'} metadata must not trigger a false set/frozenset rejection."""
+    assert validate_output_schema(_DefaultMetadataSetModel) is _DefaultMetadataSetModel
+
+
+class _CallableFieldModel(BaseModel):
+    callback: Callable[[int], int]
+
+
+def test_validate_output_schema_rejects_callable_field() -> None:
+    """A Callable field cannot produce a JSON Schema and is rejected with ValueError."""
+    with pytest.raises(ValueError, match='cannot generate a valid JSON Schema'):
+        validate_output_schema(_CallableFieldModel)
+
+
+class _TwoHopRefModel(BaseModel):
+    @classmethod
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        del args, kwargs
+        return {
+            '$ref': '#/$defs/Hop1',
+            '$defs': {
+                'Hop1': {'$ref': '#/$defs/Hop2'},
+                'Hop2': {'type': 'object', 'properties': {'value': {'type': 'string'}}},
+            },
+        }
+
+
+class _TwoHopRefArrayModel(BaseModel):
+    @classmethod
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        del args, kwargs
+        return {
+            '$ref': '#/$defs/Hop1',
+            '$defs': {
+                'Hop1': {'$ref': '#/$defs/Hop2'},
+                'Hop2': {'type': 'array', 'items': {'type': 'string'}},
+            },
+        }
+
+
+def test_validate_output_schema_resolves_two_hop_ref_chain_root() -> None:
+    """A two-step #/$defs$ref chain resolves to the final node: object passes, array fails."""
+    assert validate_output_schema(_TwoHopRefModel) is _TwoHopRefModel
+    with pytest.raises(ValueError, match='object JSON Schema root'):
+        validate_output_schema(_TwoHopRefArrayModel)
+
+
+class _UnserializableSchema(BaseModel):
+    value: 'UndefinedForwardRef'  # type: ignore[name-defined]  # noqa: F821
+
+
+class _NonObjectSerializerModel(BaseModel):
+    items: list[int]
+
+    @model_serializer
+    def _serialize_as_list(self) -> list[int]:
+        return self.items
+
+
+def test_validate_output_schema_rejects_unserializable_and_non_object_serializer_schemas():
+    """Schemas that cannot generate a JSON Schema or serialize to a non-object root are rejected with ValueError."""
+    with pytest.raises(ValueError, match='cannot generate a valid JSON Schema'):
+        validate_output_schema(_UnserializableSchema)
+
+    with pytest.raises(ValueError, match='serialize to an object JSON Schema root'):
+        validate_output_schema(_NonObjectSerializerModel)
+
+
+# ---------------------------------------------------------------------------
+# parse_structured_json
+# ---------------------------------------------------------------------------
+
+class _ClassificationProbe(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    intent: str
+    priority: str
+    reason: str
+
+
+def test_parse_structured_json_accepts_clean_json_and_canonicalizes():
+    """Clean JSON parses to (True, canonical_data, canonical_json) with sorted keys and ensure_ascii=False."""
+    raw = '{"reason": "привет", "intent": "support", "priority": "high"}'
+    ok, data, canonical_json = parse_structured_json(raw, _ClassificationProbe)
+
+    assert ok is True
+    assert data == {'intent': 'support', 'priority': 'high', 'reason': 'привет'}
+    assert canonical_json == '{"intent": "support", "priority": "high", "reason": "привет"}'
+    assert list(json.loads(canonical_json).keys()) == ['intent', 'priority', 'reason']
+
+
+def test_parse_structured_json_accepts_single_json_fence_wrapping_whole_text():
+    """Exactly one outer ```json or ``` fence wrapping the entire text is unwrapped."""
+    body = '{"intent": "sales", "priority": "low", "reason": "quote"}'
+
+    for fenced in (f'```json\n{body}\n```', f'```\n{body}\n```', f'  ```JSON\n{body}\n```  '):
+        ok, data, _ = parse_structured_json(fenced, _ClassificationProbe)
+        assert ok is True
+        assert data['intent'] == 'sales'
+
+
+def test_parse_structured_json_accepts_single_line_fences() -> None:
+    """Single-line ```json {...}``` and ``` {...}``` fences wrapping the whole text parse successfully."""
+    body = '{"intent": "sales", "priority": "low", "reason": "quote"}'
+
+    for fenced in (f'```json {body}```', f'``` {body}```'):
+        ok, data, _ = parse_structured_json(fenced, _ClassificationProbe)
+        assert ok is True
+        assert data == {'intent': 'sales', 'priority': 'low', 'reason': 'quote'}
+
+
+@pytest.mark.parametrize('bad_text', ['[1, 2]', 'not json'])
+def test_parse_structured_json_rejects_non_object_json_with_answer_labels(bad_text: str) -> None:
+    """Non-object JSON and plain prose fail closed with answer-oriented hints, never tool-argument wording."""
+    ok, hint = parse_structured_json(bad_text, _ClassificationProbe)
+
+    assert ok is False
+    assert 'Answer' in hint or 'JSON object' in hint
+    assert 'Arguments' not in hint
+    assert 'argument schema' not in hint
+
+
+class _FloatProbeSchema(BaseModel):
+    score: float
+
+
+class _OptionalFloatProbeSchema(BaseModel):
+    score: float | None = None
+
+
+class _DecimalProbeSchema(BaseModel):
+    score: Decimal
+
+
+class _OptionalDecimalProbeSchema(BaseModel):
+    score: Decimal | None = None
+
+
+class _AllowInfNanDecimalSchema(BaseModel):
+    score: Decimal = Field(allow_inf_nan=True)
+
+
+@pytest.mark.parametrize(
+    'raw',
+    [
+        '{"score": "NaN"}',
+        '{"score": "Infinity"}',
+        '{"score": "-Infinity"}',
+        '{"score": NaN}',
+        '{"score": Infinity}',
+        '{"score": -Infinity}',
+    ],
+    ids=['nan_str', 'inf_str', 'neg_inf_str', 'nan_bare', 'inf_bare', 'neg_inf_bare'],
+)
+@pytest.mark.parametrize(
+    'schema',
+    [_FloatProbeSchema, _OptionalFloatProbeSchema],
+    ids=['float', 'optional_float'],
+)
+def test_parse_structured_json_rejects_non_finite_numbers(raw: str, schema: type[BaseModel]) -> None:
+    """NaN and Infinity values (quoted or bare) are rejected for float and optional float fields."""
+    ok, hint = parse_structured_json(raw, schema)
+
+    assert ok is False
+    assert 'NaN or Infinity' in hint
+
+
+@pytest.mark.parametrize(
+    'raw',
+    [
+        '{"score": "NaN"}',
+        '{"score": "Infinity"}',
+        '{"score": "-Infinity"}',
+    ],
+    ids=['decimal_nan', 'decimal_inf', 'decimal_neg_inf'],
+)
+@pytest.mark.parametrize(
+    'schema',
+    [_DecimalProbeSchema, _OptionalDecimalProbeSchema, _AllowInfNanDecimalSchema],
+    ids=['decimal', 'optional_decimal', 'allow_inf_nan_decimal'],
+)
+def test_parse_structured_json_rejects_non_finite_decimals(raw: str, schema: type[BaseModel]) -> None:
+    """Non-finite Decimal values ('NaN', 'Infinity', '-Infinity') are rejected fail-closed."""
+    ok, hint = parse_structured_json(raw, schema)
+
+    assert ok is False
+    assert 'NaN or Infinity' in hint
+
+
+class _ExtraAllowUntypedSchema(BaseModel):
+    model_config = ConfigDict(extra='allow')
+
+    intent: str
+
+
+class _ExtraAllowFloatSchema(BaseModel):
+    model_config = ConfigDict(extra='allow')
+    __pydantic_extra__: dict[str, float]
+
+    intent: str
+
+
+class _ExtraAllowDecimalSchema(BaseModel):
+    model_config = ConfigDict(extra='allow')
+    __pydantic_extra__: dict[str, Decimal]
+
+    intent: str
+
+
+@dataclass
+class _MetricDataclass:
+    score: float
+    amount: Decimal = Decimal('1.0')
+
+
+class _NestedDataclassSchema(BaseModel):
+    metric: _MetricDataclass
+
+
+class _ComputedFloatNaNSchema(BaseModel):
+    intent: str
+
+    @computed_field
+    @property
+    def score(self) -> float:
+        return float('nan')
+
+
+class _ComputedDecimalInfSchema(BaseModel):
+    intent: str
+
+    @computed_field
+    @property
+    def ratio(self) -> Decimal:
+        return Decimal('Infinity')
+
+
+@pytest.mark.parametrize(
+    ('schema', 'raw'),
+    [
+        (_ExtraAllowUntypedSchema, '{"intent": "support", "extra_score": NaN}'),
+        (_ExtraAllowUntypedSchema, '{"intent": "support", "extra_score": Infinity}'),
+        (_ExtraAllowUntypedSchema, '{"intent": "support", "extra_score": -Infinity}'),
+        (_ExtraAllowFloatSchema, '{"intent": "support", "extra_score": "NaN"}'),
+        (_ExtraAllowFloatSchema, '{"intent": "support", "extra_score": "Infinity"}'),
+        (_ExtraAllowFloatSchema, '{"intent": "support", "extra_score": "-Infinity"}'),
+        (_ExtraAllowDecimalSchema, '{"intent": "support", "extra_score": "NaN"}'),
+        (_ExtraAllowDecimalSchema, '{"intent": "support", "extra_score": "Infinity"}'),
+        (_ExtraAllowDecimalSchema, '{"intent": "support", "extra_score": "-Infinity"}'),
+        (_NestedDataclassSchema, '{"metric": {"score": "NaN"}}'),
+        (_NestedDataclassSchema, '{"metric": {"score": "Infinity"}}'),
+        (_NestedDataclassSchema, '{"metric": {"score": "-Infinity"}}'),
+        (_NestedDataclassSchema, '{"metric": {"score": 1.0, "amount": "NaN"}}'),
+        (_NestedDataclassSchema, '{"metric": {"score": 1.0, "amount": "Infinity"}}'),
+        (_NestedDataclassSchema, '{"metric": {"score": 1.0, "amount": "-Infinity"}}'),
+        (_ComputedFloatNaNSchema, '{"intent": "support"}'),
+        (_ComputedDecimalInfSchema, '{"intent": "support"}'),
+    ],
+    ids=[
+        'extra_allow_untyped_nan',
+        'extra_allow_untyped_inf',
+        'extra_allow_untyped_neg_inf',
+        'extra_allow_float_nan',
+        'extra_allow_float_inf',
+        'extra_allow_float_neg_inf',
+        'extra_allow_decimal_nan',
+        'extra_allow_decimal_inf',
+        'extra_allow_decimal_neg_inf',
+        'nested_dataclass_float_nan',
+        'nested_dataclass_float_inf',
+        'nested_dataclass_float_neg_inf',
+        'nested_dataclass_decimal_nan',
+        'nested_dataclass_decimal_inf',
+        'nested_dataclass_decimal_neg_inf',
+        'computed_field_float_nan',
+        'computed_field_decimal_inf',
+    ],
+)
+def test_parse_structured_json_rejects_non_finite_in_extra_dataclass_and_computed_fields(
+        schema: type[BaseModel],
+        raw: str,
+) -> None:
+    """Non-finite floats/Decimals inside extra='allow', nested @dataclass, and @computed_field fail closed."""
+    ok, hint = parse_structured_json(raw, schema)
+
+    assert ok is False
+    assert 'NaN or Infinity' in hint
+
+
+class _FloatKeyMappingSchema(BaseModel):
+    scores: dict[float, str]
+
+
+class _DecimalKeyMappingSchema(BaseModel):
+    scores: dict[Decimal, str]
+
+
+@pytest.mark.parametrize(
+    ('schema', 'raw'),
+    [
+        (_FloatKeyMappingSchema, '{"scores": {"NaN": "x"}}'),
+        (_FloatKeyMappingSchema, '{"scores": {"Infinity": "x"}}'),
+        (_FloatKeyMappingSchema, '{"scores": {"-Infinity": "x"}}'),
+        (_DecimalKeyMappingSchema, '{"scores": {"NaN": "x"}}'),
+        (_DecimalKeyMappingSchema, '{"scores": {"Infinity": "x"}}'),
+        (_DecimalKeyMappingSchema, '{"scores": {"-Infinity": "x"}}'),
+    ],
+    ids=[
+        'float_key_nan',
+        'float_key_inf',
+        'float_key_neg_inf',
+        'decimal_key_nan',
+        'decimal_key_inf',
+        'decimal_key_neg_inf',
+    ],
+)
+def test_parse_structured_json_rejects_non_finite_mapping_keys(
+        schema: type[BaseModel],
+        raw: str,
+) -> None:
+    """Non-finite float and Decimal keys in Mapping fields fail closed before model_dump(mode='json')."""
+    ok, hint = parse_structured_json(raw, schema)
+
+    assert ok is False
+    assert 'NaN or Infinity' in hint
+
+
+@pytest.mark.parametrize(
+    'bad_text',
+    [
+        'Here is the result:\n```json\n{"intent": "support", "priority": "high", "reason": "ok"}\n```\nDone.',
+        '```json\n{"intent": "support", "priority": "high", "reason": "ok"}\n```\ntrailing prose',
+        '```python\n{"intent": "support", "priority": "high", "reason": "ok"}\n```',
+        '````json\n{"intent": "support", "priority": "high", "reason": "ok"}\n````',
+        '',
+        '   ',
+        '{"intent": "support", "priority": "high", "reason": "ok"',
+        'not json at all',
+        '{"intent": "support", "priority": "high"}',
+        '{"intent": "support", "priority": "high", "reason": "ok", "extra": 1}',
+    ],
+    ids=[
+        'prose_around_fence',
+        'trailing_prose_after_fence',
+        'python_fence',
+        'double_backtick_fence',
+        'empty',
+        'whitespace',
+        'truncated_json',
+        'plain_prose',
+        'missing_field',
+        'extra_forbidden_field',
+    ],
+)
+def test_parse_structured_json_rejects_invalid_inputs(bad_text: str):
+    """Prose outside fences, wrong fence language, double fences, empty text, broken/missing/extra fields fail closed."""
+    ok, hint = parse_structured_json(bad_text, _ClassificationProbe)
+
+    assert ok is False
+    assert isinstance(hint, str) and hint.strip()
+
+
+def test_parse_structured_json_rejects_double_fences_and_never_extracts_from_prose():
+    """Nested/double fences and JSON embedded in prose are never extracted."""
+    body = '{"intent": "support", "priority": "high", "reason": "ok"}'
+    for text in (
+            f'```json\n```json\n{body}\n```\n```',
+            f'prefix {body} suffix',
+            f'```json\n{body}\n```\n```json\n{body}\n```',
+    ):
+        ok, _ = parse_structured_json(text, _ClassificationProbe)
+        assert ok is False

@@ -20,6 +20,7 @@ from contract._driver import (
     make_scripted_pydantic_model,
     run_contract_scenario,
 )
+from pydantic import BaseModel, ConfigDict
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from det_spine import (
@@ -432,3 +433,132 @@ async def test_concurrent_runs_on_shared_service_stay_isolated(
         assert res.verified is True
         assert res.answer == f'ANS:r{idx}'
         assert res.steps == 2
+
+
+# ---------------------------------------------------------------------------
+# output_schema end-to-end: catalog wiring, per-run disable, postcondition_limit
+# ---------------------------------------------------------------------------
+
+
+class _E2EProbeSchema(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    intent: str
+    priority: str
+    reason: str = 'ok'
+
+
+async def test_output_schema_and_postcondition_e2e_self_correction(tmp_path: Path) -> None:
+    """Service-level output_schema + postcondition catalogs wire through build_agent_services; a schema-invalid first answer retries and DONE carries canonical answer and data."""
+    res, records, raw_trace, _ = await run_contract_scenario(
+        tmp_path=tmp_path,
+        steps=[
+            ScriptStep(text='not json at all'),
+            ScriptStep(text='{"intent": "support", "priority": "high"}'),
+        ],
+        config=make_agent_config(tools=(),
+                                 budget={'max_steps': 5, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5}),
+        output_schemas={'classification': _E2EProbeSchema},
+        service_output_schema='classification',
+        service_postcondition=lambda answer: ('"intent"' in answer, 'must contain intent'),
+        service_postcondition_name='grounded',
+    )
+
+    assert res.reason is TerminationReason.DONE
+    assert res.verified is True
+    assert res.steps == 2
+    assert res.answer == '{"intent": "support", "priority": "high", "reason": "ok"}'
+    assert res.data == {'intent': 'support', 'priority': 'high', 'reason': 'ok'}
+    assert_zero_pii(raw_trace, ['not json at all'])
+
+    pc_records = [r for r in records if r['t'] == 'postcondition']
+    assert [(r['rule'], r['status'], r['attempt'], r['retries']) for r in pc_records] == [
+        ('output_schema:classification', 'failed', 1, 0),
+        ('output_schema:classification', 'passed', 2, 1),
+        ('grounded', 'passed', 2, 1),
+    ]
+
+
+async def test_output_schema_disabled_per_run_via_none_override(tmp_path: Path) -> None:
+    """run(output_schema=None) disables the service-level schema for one run: DONE_UNVERIFIED, raw answer, data=None."""
+    res, records, raw_trace, _ = await run_contract_scenario(
+        tmp_path=tmp_path,
+        steps=[ScriptStep(text='{"intent": "support", "priority": "high"}')],
+        config=make_agent_config(tools=(),
+                                 budget={'max_steps': 5, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5}),
+        output_schemas={'classification': _E2EProbeSchema},
+        service_output_schema='classification',
+        run_output_schema=None,
+    )
+
+    assert res.reason is TerminationReason.DONE_UNVERIFIED
+    assert res.verified is False
+    assert res.answer == '{"intent": "support", "priority": "high"}'
+    assert res.data is None
+    assert [r for r in records if r['t'] == 'postcondition'] == []
+    assert_zero_pii(raw_trace, ['{"intent": "support", "priority": "high"}'])
+
+
+async def test_output_schema_postcondition_limit_exhaustion_e2e(tmp_path: Path) -> None:
+    """Persistent schema violations with postcondition_limit=1 end POSTCONDITION_FAILED preserving the last cleaned answer and data=None."""
+    cfg = make_agent_config(
+        tools=(),
+        budget={'max_steps': 5, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
+        policy={'empty_limit': 2, 'repeat_limit': 3, 'postcondition_limit': 1},
+    )
+    res, records, raw_trace, _ = await run_contract_scenario(
+        tmp_path=tmp_path,
+        steps=[
+            ScriptStep(text='first bad answer'),
+            ScriptStep(text='second bad answer'),
+        ],
+        config=cfg,
+        output_schemas={'classification': _E2EProbeSchema},
+        service_output_schema='classification',
+    )
+
+    assert res.reason is TerminationReason.POSTCONDITION_FAILED
+    assert res.verified is False
+    assert res.steps == 2
+    assert res.answer == 'second bad answer'
+    assert res.data is None
+    assert_zero_pii(raw_trace, ['first bad answer', 'second bad answer'])
+
+    pc_records = [r for r in records if r['t'] == 'postcondition']
+    assert [(r['rule'], r['status'], r['attempt'], r['retries']) for r in pc_records] == [
+        ('output_schema:classification', 'failed', 1, 0),
+        ('output_schema:classification', 'failed', 2, 1),
+    ]
+
+
+async def test_output_schema_postcondition_limit_zero_stops_on_first_step_e2e(tmp_path: Path) -> None:
+    """With postcondition_limit=0, an invalid output_schema answer terminates on step 1 with POSTCONDITION_FAILED, verified=False, and data=None."""
+    cfg = make_agent_config(
+        tools=(),
+        budget={'max_steps': 5, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
+        policy={'empty_limit': 2, 'repeat_limit': 3, 'postcondition_limit': 0},
+    )
+    res, records, raw_trace, spy = await run_contract_scenario(
+        tmp_path=tmp_path,
+        steps=[
+            ScriptStep(text='invalid first answer'),
+            ScriptStep(text='{"intent": "support", "priority": "high"}'),
+        ],
+        config=cfg,
+        output_schemas={'classification': _E2EProbeSchema},
+        service_output_schema='classification',
+    )
+
+    assert res.reason is TerminationReason.POSTCONDITION_FAILED
+    assert res.verified is False
+    assert res.finalization is Finalization.NONE
+    assert res.steps == 1
+    assert spy.call_count == 1
+    assert res.answer == 'invalid first answer'
+    assert res.data is None
+    assert_zero_pii(raw_trace, ['invalid first answer'])
+
+    pc_records = [r for r in records if r['t'] == 'postcondition']
+    assert [(r['rule'], r['status'], r['attempt'], r['retries'], r['remaining_retries']) for r in pc_records] == [
+        ('output_schema:classification', 'failed', 1, 0, 0),
+    ]

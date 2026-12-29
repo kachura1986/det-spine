@@ -15,8 +15,17 @@ from _testing import (
     write_agents_yaml,
 )
 from contract._driver import ScriptStep, run_contract_scenario
+from pydantic import BaseModel, ConfigDict
 from pydantic_ai.exceptions import ModelHTTPError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetryFeedbackPart,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
@@ -33,7 +42,7 @@ from det_spine import (
     build_agent_services,
     build_agent_services_from_yaml,
 )
-from det_spine.runtime.finalizer import FINALIZE_ANCHOR
+from det_spine.runtime.finalizer import _FINALIZE_OUTPUT_SCHEMA_SUFFIX, FINALIZE_ANCHOR
 from det_spine.runtime.history import messages_to_canonical_history
 
 # ---------------------------------------------------------------------------
@@ -254,6 +263,61 @@ async def test_postcondition_failure_on_final_step_triggers_finalization_with_ob
         'Postcondition not satisfied: must include JSON summary' in str(msg.get('content') or '')
         for msg in finalize_msgs
     )
+
+
+class _FinalizeOutputSchema(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    intent: str
+    priority: str
+
+
+async def test_output_schema_failure_on_final_step_triggers_finalization_with_observation_and_json_suffix(
+        tmp_path: Path,
+) -> None:
+    """Failing output_schema on step == max_steps with tool history enters finalization carrying both the schema observation and JSON suffix, while keeping verified=False and data=None."""
+    cfg = make_agent_config(
+        budget={'max_steps': 2, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
+        policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
+        tools=['echo'],
+    )
+
+    res, records, _, spy = await run_contract_scenario(
+        tmp_path=tmp_path,
+        steps=[
+            ScriptStep(tool_calls=[{'id': 'c1', 'name': 'echo', 'arguments': {'value': 'collected_data'}}]),
+            ScriptStep(text='plain prose draft violating schema'),
+        ],
+        finalize_step=ScriptStep(text='{"intent": "support", "priority": "high"}'),
+        config=cfg,
+        tools=[echo_tool()],
+        output_schemas={'classification': _FinalizeOutputSchema},
+        service_output_schema='classification',
+    )
+
+    assert res.reason is TerminationReason.BUDGET_STEPS
+    assert res.verified is False
+    assert res.finalization is Finalization.LLM
+    assert res.answer == '{"intent": "support", "priority": "high"}'
+    assert res.data is None
+    assert spy.call_count == 3
+    assert any(r['t'] == 'finalize' for r in records)
+
+    pc_records = [r for r in records if r['t'] == 'postcondition']
+    assert [(r['rule'], r['status']) for r in pc_records] == [
+        ('output_schema:classification', 'failed'),
+    ]
+
+    finalize_messages = spy.messages[-1]
+    last_req = finalize_messages[-1]
+    assert isinstance(last_req, ModelRequest)
+    assert last_req.instructions is not None
+    assert FINALIZE_ANCHOR in last_req.instructions
+    assert _FINALIZE_OUTPUT_SCHEMA_SUFFIX in last_req.instructions
+
+    retry_parts = [part for part in last_req.parts if isinstance(part, RetryFeedbackPart)]
+    assert len(retry_parts) == 1
+    assert 'Output schema not satisfied:' in str(retry_parts[0].content)
 
 
 async def test_finalization_cost_semantics_free_and_paid_overrun(
@@ -552,12 +616,12 @@ async def test_finalization_accounting_failure_falls_back_without_retry(
     real_record = Budget.record_llm
     record_calls = 0
 
-    def _fail_on_second_record(self: Budget, in_tokens: int, out_tokens: int, cost: float) -> None:
+    def _fail_on_second_record(self: Budget, in_tokens: int, out_tokens: int, cost: float, **kwargs: Any) -> None:
         nonlocal record_calls
         record_calls += 1
         if record_calls == 2:
             raise RuntimeError('accounting failure')
-        real_record(self, in_tokens, out_tokens, cost)
+        real_record(self, in_tokens, out_tokens, cost, **kwargs)
 
     monkeypatch.setattr(Budget, 'record_llm', _fail_on_second_record)
     cfg = make_agent_config(
@@ -643,7 +707,7 @@ async def test_finalization_normalization_failure_falls_back_without_retry_and_l
 async def test_yaml_optional_tariffs_bill_identically_in_step_and_finalizer_and_trace(
         tmp_path: Path,
 ) -> None:
-    """YAML cached/cache-write/reasoning tariffs flow identically into instrumentation, finalizer, and JSONL trace."""
+    """YAML cached/cache-write/reasoning tariffs flow identically into instrumentation, finalizer, AgentResult, and JSONL trace."""
     yaml_path = write_agents_yaml(
         tmp_path,
         model={
@@ -705,18 +769,32 @@ async def test_yaml_optional_tariffs_bill_identically_in_step_and_finalizer_and_
     assert res.reason is TerminationReason.BUDGET_STEPS
     assert res.finalization is Finalization.LLM
     assert res.answer == 'Final synthesized answer'
+    assert res.tokens == 3000
+    assert res.in_tokens == 2000
+    assert res.out_tokens == 1000
+    assert res.cached_tokens == 800
+    assert res.cache_write_tokens == 200
+    assert res.reasoning_tokens == 400
     assert res.cost == pytest.approx(round(single_call_cost * 2, 6))
     assert res.trace_path is not None
 
     records = read_jsonl(res.trace_path)
     step_rec = [r for r in records if r['t'] == 'step'][0]
     fin_rec = [r for r in records if r['t'] == 'finalize'][0]
+    finish_rec = [r for r in records if r['t'] == 'finish'][0]
 
     for rec in (step_rec, fin_rec):
         assert rec['cached_tokens'] == 400
         assert rec['cache_write_tokens'] == 100
         assert rec['reasoning_tokens'] == 200
         assert rec['cost'] == pytest.approx(round(single_call_cost, 6))
+
+    assert finish_rec['tokens'] == 3000
+    assert finish_rec['in_tokens'] == 2000
+    assert finish_rec['out_tokens'] == 1000
+    assert finish_rec['cached_tokens'] == 800
+    assert finish_rec['cache_write_tokens'] == 200
+    assert finish_rec['reasoning_tokens'] == 400
 
 
 @pytest.mark.parametrize(
@@ -848,7 +926,7 @@ async def test_finalization_context_overflow_falls_back_cleanly(
     ) -> Any:
         nonlocal calls
         calls += 1
-        if warning == FINALIZE_ANCHOR:
+        if warning is not None and FINALIZE_ANCHOR in warning:
             raise cw_mod.ContextOverflow('finalize_overflow', 'Finalize context too large')
         return real_prepare_model_history(messages, system_prompt=system_prompt, warning=warning, **kwargs)
 

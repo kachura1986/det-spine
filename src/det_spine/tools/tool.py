@@ -1,4 +1,5 @@
 import copy
+import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -365,8 +366,9 @@ class Tool:
       via ``truncate_text`` with a ``…[truncated N chars]…`` marker, which breaks JSON validity; for structured JSON
       truncation (``truncate_for_model``) in :meth:`~det_spine.tools.registry.ToolRegistry.invoke`, ``fn`` should
       return a non-string structured object (``dict``, ``list``, Pydantic model, dataclass, etc., after unpacking
-      :class:`ToolOutput`). During subsequent history re-trimming to ``per_tool_msg_limit``, both raw ``dict`` /
-      ``list`` payloads and serialized JSON object/array strings are truncated structurally via ``truncate_for_model``.
+      :class:`ToolOutput`). During history trimming to ``per_tool_msg_limit`` before each model request, both raw
+      ``dict`` / ``list`` payloads and serialized JSON object/array strings are truncated structurally via
+      ``truncate_for_model``.
     - ``args_model`` should use ``ConfigDict(extra='forbid')``: with the default ``extra='ignore'``
       extra fields are silently dropped, while ``extra='allow'`` forwards them into ``fn(**args)`` and
       causes an unrecoverable ``EXECUTION_FAILED`` unless ``fn`` accepts ``**kwargs``.
@@ -434,3 +436,58 @@ class Tool:
     @property
     def parameters(self) -> dict[str, Any]:
         return self.args_model.model_json_schema()
+
+
+def measure_tool_schema_chars(
+        *,
+        name: str,
+        description: str | None,
+        parameters_json_schema: Mapping[str, Any],
+        strict: bool | None,
+) -> int:
+    """
+    Return the compact JSON character weight of a single prepared tool definition.
+
+    INTERNAL: cross-layer helper shared between pre-flight schema estimation and runtime
+    ``InstrumentedModel``; intentionally omitted from ``det_spine.tools.__all__`` and
+    ``det_spine.__all__``. Normalizes empty ``description=''`` to ``None`` so pre-flight
+    measurements stay byte-identical to PydanticAI ``ToolDefinition`` instances.
+    """
+    payload = {
+        'name': name,
+        'description': description or None,
+        'parameters_json_schema': parameters_json_schema,
+        'strict': strict,
+    }
+    try:
+        return len(json.dumps(payload, ensure_ascii=False, separators=(',', ':'), default=str))
+    except (TypeError, ValueError):
+        return len(repr(payload))
+
+
+def estimate_tool_schema_chars(tool: Tool) -> int:
+    """
+    Return the serialized character weight of ``tool`` using runtime schema normalization.
+
+    INTERNAL: prepares ``tool.parameters`` via :func:`normalize_strict_json_schema` when
+    ``tool.strict is True`` (matching ``_make_tool_prepare()`` in ``det_spine.runtime.toolset``)
+    and delegates to :func:`measure_tool_schema_chars`; intentionally omitted from
+    ``det_spine.tools.__all__`` and ``det_spine.__all__``.
+
+    Raises:
+        TypeError: If ``tool`` is not a :class:`Tool` instance.
+    """
+    if not isinstance(tool, Tool):
+        raise TypeError(f'tool must be a Tool instance; got {type(tool).__name__}.')
+
+    prepared_schema = (
+        normalize_strict_json_schema(tool.parameters)
+        if tool.strict is True
+        else dict(tool.parameters)
+    )
+    return measure_tool_schema_chars(
+        name=tool.name,
+        description=tool.description,
+        parameters_json_schema=prepared_schema,
+        strict=tool.strict,
+    )

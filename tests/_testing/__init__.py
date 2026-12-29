@@ -1,11 +1,13 @@
 from .adversarial import (
     MalformedMode,
     RateLimitFault,
+    StructuredOutputMode,
     TruncationMode,
     make_fanout_bomb_model,
     make_infinite_tool_loop_model,
     make_malformed_and_ungrounded_model,
     make_rate_limit_storm_model,
+    make_structured_output_adversarial_model,
     make_truncation_storm_model,
 )
 from .configs import (
@@ -72,11 +74,13 @@ from .stubs import (
 __all__ = [
     'MalformedMode',
     'RateLimitFault',
+    'StructuredOutputMode',
     'TruncationMode',
     'make_fanout_bomb_model',
     'make_infinite_tool_loop_model',
     'make_malformed_and_ungrounded_model',
     'make_rate_limit_storm_model',
+    'make_structured_output_adversarial_model',
     'make_truncation_storm_model',
     'OMIT',
     'agent_dict',

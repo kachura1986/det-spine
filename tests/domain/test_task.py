@@ -3,10 +3,11 @@ from typing import Any
 
 import pytest
 from _testing import async_verifier, make_budget_limits, make_mutable_binary_content, spy_to_thread
-from pydantic import ValidationError
+from pydantic import BaseModel, RootModel, ValidationError
 from pydantic_ai.messages import BinaryContent, ImageUrl
 
 import det_spine.domain._snapshot as snapshot_mod
+import det_spine.domain.task as task_mod
 from det_spine import PostconditionSpec, Task
 from det_spine.domain.task import validate_initial_messages
 
@@ -119,8 +120,11 @@ def test_task_initial_messages_accepts_valid_multimodal_items() -> None:
     ids=['bool_true', 'foreign_object', 'token_name_str'],
 )
 def test_task_model_validate_rejects_forged_prevalidated_context(forged_value: Any) -> None:
-    """Forged context values cannot bypass Task.initial_messages validation or deep-snapshotting."""
-    forged_context = {'_prevalidated_initial_messages': forged_value}
+    """Forged context values cannot bypass Task.initial_messages or Task.output_schema validation."""
+    forged_context = {
+        '_prevalidated_initial_messages': forged_value,
+        '_prevalidated_output_schema': forged_value,
+    }
 
     for bad_messages in ([], [{'role': 'system', 'content': 'sys'}]):
         with pytest.raises(ValidationError):
@@ -132,6 +136,28 @@ def test_task_model_validate_rejects_forged_prevalidated_context(forged_value: A
                 },
                 context=forged_context,
             )
+
+    with pytest.raises(TypeError, match='BaseModel subclass'):
+        Task.model_validate(
+            {
+                'system_prompt': 'sys',
+                'initial_messages': [{'role': 'user', 'content': 'hi'}],
+                'output_schema': 'not-a-class',
+                'budget_limits': _BUDGET_LIMITS,
+            },
+            context=forged_context,
+        )
+
+    with pytest.raises(ValidationError, match='object JSON Schema root'):
+        Task.model_validate(
+            {
+                'system_prompt': 'sys',
+                'initial_messages': [{'role': 'user', 'content': 'hi'}],
+                'output_schema': RootModel[list[int]],
+                'budget_limits': _BUDGET_LIMITS,
+            },
+            context=forged_context,
+        )
 
     img_part: dict[str, Any] = {'type': 'image_url', 'image_url': {'url': 'https://example.test/orig.png'}}
     ba_buf = bytearray(b'forged-buf')
@@ -268,6 +294,114 @@ def test_task_rejects_postcondition_name_without_postcondition() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Task.output_schema & Task.output_schema_name integration
+# ---------------------------------------------------------------------------
+
+class _TaskProbeSchema(BaseModel):
+    intent: str
+    priority: str = 'medium'
+
+
+def test_task_output_schema_accepts_base_model_and_name_by_identity() -> None:
+    """Task accepts a BaseModel subclass as output_schema preserving identity, with optional name."""
+    limits = make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0)
+    task_default = Task(
+        system_prompt='sys',
+        initial_messages=[{'role': 'user', 'content': 'hi'}],
+        budget_limits=limits,
+    )
+    assert task_default.output_schema is None
+    assert task_default.output_schema_name is None
+
+    task_schema = Task(
+        system_prompt='sys',
+        initial_messages=[{'role': 'user', 'content': 'hi'}],
+        output_schema=_TaskProbeSchema,
+        output_schema_name='classification',
+        budget_limits=limits,
+    )
+    assert task_schema.output_schema is _TaskProbeSchema
+    assert task_schema.output_schema_name == 'classification'
+
+    task_schema_unnamed = Task(
+        system_prompt='sys',
+        initial_messages=[{'role': 'user', 'content': 'hi'}],
+        output_schema=_TaskProbeSchema,
+        budget_limits=limits,
+    )
+    assert task_schema_unnamed.output_schema is _TaskProbeSchema
+    assert task_schema_unnamed.output_schema_name is None
+
+
+@pytest.mark.parametrize(
+    'bad_schema',
+    ['not-a-class', 123, object(), list],
+    ids=['str', 'int', 'object_instance', 'list_type'],
+)
+def test_task_output_schema_rejects_non_base_model_with_type_error(bad_schema: Any) -> None:
+    """Non-BaseModel output_schema inputs propagate TypeError unchanged (Pydantic does not wrap TypeError from validators)."""
+    with pytest.raises(TypeError, match='BaseModel subclass'):
+        Task(
+            system_prompt='sys',
+            initial_messages=[{'role': 'user', 'content': 'hi'}],
+            output_schema=bad_schema,  # type: ignore[arg-type]
+            budget_limits=make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0),
+        )
+
+
+class _TaskSetFieldSchema(BaseModel):
+    tags: set[str]
+
+
+@pytest.mark.parametrize(
+    ('bad_schema', 'expected_match'),
+    [
+        (RootModel[list[int]], 'object JSON Schema root'),
+        (RootModel[str], 'object JSON Schema root'),
+        (_TaskSetFieldSchema, 'set or frozenset'),
+    ],
+    ids=['root_list', 'root_str', 'set_field'],
+)
+def test_task_output_schema_rejects_invalid_schemas_with_validation_error(
+        bad_schema: Any,
+        expected_match: str,
+) -> None:
+    """ValueError failures inside validate_output_schema are wrapped by Pydantic into ValidationError."""
+    with pytest.raises(ValidationError, match=expected_match):
+        Task(
+            system_prompt='sys',
+            initial_messages=[{'role': 'user', 'content': 'hi'}],
+            output_schema=bad_schema,  # type: ignore[arg-type]
+            budget_limits=make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0),
+        )
+
+
+@pytest.mark.parametrize('blank_name', ['', '   ', '\n\t '])
+def test_task_rejects_blank_output_schema_name(blank_name: str) -> None:
+    """Blank or whitespace-only output_schema_name fails Task validation."""
+    with pytest.raises(ValidationError, match='output_schema_name'):
+        Task(
+            system_prompt='sys',
+            initial_messages=[{'role': 'user', 'content': 'hi'}],
+            output_schema=_TaskProbeSchema,
+            output_schema_name=blank_name,
+            budget_limits=make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0),
+        )
+
+
+def test_task_rejects_output_schema_name_without_output_schema() -> None:
+    """Setting output_schema_name when output_schema is None fails Task validation."""
+    with pytest.raises(ValidationError, match='output_schema_name cannot be set when output_schema is None'):
+        Task(
+            system_prompt='sys',
+            initial_messages=[{'role': 'user', 'content': 'hi'}],
+            output_schema=None,
+            output_schema_name='orphan_schema',
+            budget_limits=make_budget_limits(max_steps=3, max_tokens=1000, max_cost=0.0),
+        )
+
+
+# ---------------------------------------------------------------------------
 # Task.create_async & Task._from_validated
 # ---------------------------------------------------------------------------
 
@@ -350,6 +484,10 @@ async def test_task_create_async_builds_frozen_task_offloads_buffers_and_isolate
                 ValueError,
                 "conflicts with external name 'other_rule'",
         ),
+        ({'output_schema': 'not-a-class'}, TypeError, 'BaseModel subclass'),
+        ({'output_schema': RootModel[list[int]]}, ValueError, 'object JSON Schema root'),
+        ({'output_schema_name': 'orphan_schema'}, ValueError, 'output_schema is None'),
+        ({'output_schema_name': '   '}, ValueError, 'output_schema_name'),
     ],
     ids=[
         'system_prompt_none',
@@ -363,6 +501,10 @@ async def test_task_create_async_builds_frozen_task_offloads_buffers_and_isolate
         'postcondition_name_blank',
         'postcondition_name_orphan',
         'postcondition_name_conflict',
+        'output_schema_str',
+        'output_schema_root_list',
+        'output_schema_name_orphan',
+        'output_schema_name_blank',
     ],
 )
 async def test_task_create_async_preflight_validation_skips_to_thread_on_invalid_args(
@@ -389,6 +531,47 @@ async def test_task_create_async_preflight_validation_skips_to_thread_on_invalid
     assert to_thread_spy.calls == 0
 
 
+async def test_task_create_async_accepts_output_schema_and_preserves_identity() -> None:
+    """Task.create_async pre-validates output_schema/output_schema_name and preserves schema identity on the frozen task."""
+    task = await Task.create_async(
+        system_prompt='sys',
+        initial_messages=[{'role': 'user', 'content': 'hi'}],
+        output_schema=_TaskProbeSchema,
+        output_schema_name='classification',
+        budget_limits=_BUDGET_LIMITS,
+    )
+
+    assert task.output_schema is _TaskProbeSchema
+    assert task.output_schema_name == 'classification'
+
+
+async def test_task_create_async_validates_output_schema_once(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task.create_async invokes validate_output_schema once and skips redundant validation in _from_validated."""
+    calls = 0
+    real_validate = task_mod.validate_output_schema
+
+    def _spy_validate(schema: Any, *, name: str | None = None) -> type[BaseModel]:
+        nonlocal calls
+        calls += 1
+        return real_validate(schema, name=name)
+
+    monkeypatch.setattr(task_mod, 'validate_output_schema', _spy_validate)
+
+    task = await Task.create_async(
+        system_prompt='sys',
+        initial_messages=[{'role': 'user', 'content': 'hi'}],
+        output_schema=_TaskProbeSchema,
+        output_schema_name='classification',
+        budget_limits=_BUDGET_LIMITS,
+    )
+
+    assert task.output_schema is _TaskProbeSchema
+    assert task.output_schema_name == 'classification'
+    assert calls == 1
+
+
 def test_task_from_validated_preserves_frozen_and_remaining_validators() -> None:
     """Task._from_validated preserves frozen=True and remaining field/model validators."""
     prevalidated_task = Task._from_validated(
@@ -404,5 +587,13 @@ def test_task_from_validated_preserves_frozen_and_remaining_validators() -> None
             initial_messages=[{'role': 'user', 'content': 'hi'}],
             postcondition=None,
             postcondition_name='orphan',
+            budget_limits=_BUDGET_LIMITS,
+        )
+    with pytest.raises(ValidationError, match='output_schema_name'):
+        Task._from_validated(
+            system_prompt='sys',
+            initial_messages=[{'role': 'user', 'content': 'hi'}],
+            output_schema=None,
+            output_schema_name='orphan',
             budget_limits=_BUDGET_LIMITS,
         )

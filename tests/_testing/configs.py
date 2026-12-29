@@ -50,6 +50,7 @@ def agent_dict(
         tools: Any = OMIT,
         toolsets: Any = OMIT,
         postcondition: Any = OMIT,
+        output_schema: Any = OMIT,
         **extra: Any,
 ) -> dict[str, Any]:
     """Build a raw agent configuration mapping for Pydantic or YAML serialization.
@@ -105,6 +106,7 @@ def agent_dict(
         'tools': list(tools) if isinstance(tools, tuple) else tools,
         'toolsets': list(toolsets) if isinstance(toolsets, tuple) else toolsets,
         'postcondition': postcondition,
+        'output_schema': output_schema,
         **normalized_extra,
     }
     return {k: v for k, v in raw.items() if v is not OMIT}

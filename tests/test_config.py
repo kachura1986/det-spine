@@ -1,4 +1,7 @@
+import sys
+from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, get_args
 
 import pytest
@@ -22,6 +25,7 @@ from det_spine import (
     ContextLimits,
     ReasoningEffort,
     RetrySettings,
+    parse_agent_configs,
 )
 from det_spine.config import AgentConfig, ModelSettings, ToolSettings, load_agent_configs
 
@@ -46,11 +50,15 @@ def test_agent_config_optional_fields_default_to_none():
     assert cfg.model.tariff.reasoning_output_cost_per_million is None
     assert cfg.model.strict_usage is False
     assert cfg.model.request_timeout_seconds == DEFAULT_REQUEST_TIMEOUT_SECONDS
+    assert cfg.model.parallel_tool_calls is None
+    assert cfg.model.seed is None
+    assert cfg.model.extra_body is None
     assert cfg.retry == DEFAULT_RETRY_SETTINGS
     assert cfg.context == DEFAULT_CONTEXT_LIMITS
     assert cfg.tools is None
     assert cfg.toolsets == ()
     assert cfg.postcondition is None
+    assert cfg.output_schema is None
     assert cfg.max_concurrent_runs is None
 
 
@@ -120,6 +128,238 @@ def test_model_settings_rejects_blank_string_fields(field_name: str, blank_value
     """Empty or whitespace-only model_name or provider fails validation at startup."""
     with pytest.raises(ValidationError, match=field_name):
         ModelSettings.model_validate(model_dict(**{field_name: blank_value}))
+
+
+# ---------------------------------------------------------------------------
+# ModelSettings: gateway parameters (parallel_tool_calls, seed, extra_body)
+# ---------------------------------------------------------------------------
+
+class _SubStrKey(str):
+    pass
+
+
+class _KeyEnum(StrEnum):
+    PROVIDER = 'provider'
+
+
+@pytest.mark.parametrize('valid_value', [None, True, False], ids=['none', 'true', 'false'])
+def test_model_settings_parallel_tool_calls_accepts_strict_bool_or_none(valid_value: bool | None):
+    cfg = ModelSettings.model_validate(model_dict(parallel_tool_calls=valid_value))
+    assert cfg.parallel_tool_calls is valid_value
+
+
+@pytest.mark.parametrize(
+    'bad_value',
+    [1, 0, 'true', 'false', 'yes', 1.0, []],
+    ids=['int_1', 'int_0', 'str_true', 'str_false', 'str_yes', 'float_1', 'list'],
+)
+def test_model_settings_parallel_tool_calls_rejects_non_bool(bad_value: Any):
+    with pytest.raises(ValidationError, match='parallel_tool_calls'):
+        ModelSettings.model_validate(model_dict(parallel_tool_calls=bad_value))
+
+
+@pytest.mark.parametrize('valid_seed', [None, 0, 42, -1], ids=['none', 'zero', 'positive', 'negative'])
+def test_model_settings_seed_accepts_strict_int_or_none(valid_seed: int | None):
+    cfg = ModelSettings.model_validate(model_dict(seed=valid_seed))
+    assert cfg.seed == valid_seed
+    if valid_seed is not None:
+        assert type(cfg.seed) is int
+
+
+@pytest.mark.parametrize(
+    'bad_seed',
+    [True, False, 0.0, 1.0, 42.5, float('nan'), float('inf'), float('-inf'), '42'],
+    ids=['bool_true', 'bool_false', 'float_0', 'float_1', 'float_frac', 'nan', 'inf', 'neg_inf', 'str'],
+)
+def test_model_settings_seed_rejects_bool_float_and_non_int(bad_seed: Any):
+    with pytest.raises(ValidationError, match='seed'):
+        ModelSettings.model_validate(model_dict(seed=bad_seed))
+
+
+def test_model_settings_extra_body_accepts_json_structures_dag_and_stores_deep_copy():
+    """extra_body accepts None, empty/nested JSON dicts, and acyclic shared references while isolating mutations."""
+    assert ModelSettings.model_validate(model_dict(extra_body=None)).extra_body is None
+    assert ModelSettings.model_validate(model_dict(extra_body={})).extra_body == {}
+
+    shared_order = ['vllm', 'tgi']
+    raw_body: dict[str, Any] = {
+        'provider': {
+            'order': shared_order,
+            'fallback_order': shared_order,
+            'allow_fallbacks': False,
+        },
+        'top_k': 40,
+        'repetition_penalty': 1.05,
+        'nullable': None,
+        'nested_list': [{'k': [1, True, 'ok']}],
+    }
+
+    cfg = ModelSettings.model_validate(model_dict(extra_body=raw_body))
+    assert cfg.extra_body == raw_body
+    assert cfg.extra_body is not raw_body
+    assert cfg.extra_body is not None
+    assert cfg.extra_body['provider'] is not raw_body['provider']
+    assert cfg.extra_body['provider']['order'] is not shared_order
+
+    # Mutating caller-owned containers after construction must not affect ModelSettings.extra_body
+    raw_body['injected'] = True
+    raw_body['provider']['allow_fallbacks'] = True
+    shared_order.append('mutated')
+    raw_body['nested_list'][0]['k'].append('mutated')
+
+    assert 'injected' not in cfg.extra_body
+    assert cfg.extra_body['provider']['allow_fallbacks'] is False
+    assert cfg.extra_body['provider']['order'] == ['vllm', 'tgi']
+    assert cfg.extra_body['nested_list'] == [{'k': [1, True, 'ok']}]
+
+
+@pytest.mark.parametrize(
+    'bad_extra_body',
+    [
+        ['not', 'a', 'dict'],
+        '{"k": 1}',
+        123,
+        MappingProxyType({'k': 1}),
+        {'nested': MappingProxyType({'k': 1})},
+        {1: 'int_key'},
+        {True: 'bool_key'},
+        {None: 'none_key'},
+        {_SubStrKey('k'): 'subclass_key'},
+        {_KeyEnum.PROVIDER: 'enum_key'},
+        {'nested': {1: 'nested_int_key'}},
+        {'nested_list': [{_SubStrKey('k'): 'in_list'}]},
+        {'nan': float('nan')},
+        {'inf': float('inf')},
+        {'neg_inf': float('-inf')},
+        {'nested': {'items': [1, float('nan')]}},
+        {'bad_set': {1, 2}},
+        {'bad_bytes': b'raw'},
+        {'bad_path': Path('a.txt')},
+        {'bad_obj': object()},
+    ],
+    ids=[
+        'top_list',
+        'top_str',
+        'top_int',
+        'top_mapping_proxy',
+        'nested_mapping_proxy',
+        'int_key',
+        'bool_key',
+        'none_key',
+        'str_subclass_key',
+        'strenum_key',
+        'nested_int_key',
+        'list_dict_str_subclass_key',
+        'nan_value',
+        'inf_value',
+        'neg_inf_value',
+        'nested_nan_value',
+        'set_value',
+        'bytes_value',
+        'path_value',
+        'object_value',
+    ],
+)
+def test_model_settings_extra_body_rejects_invalid_keys_types_and_non_json_values(bad_extra_body: Any):
+    with pytest.raises(ValidationError, match='extra_body'):
+        ModelSettings.model_validate(model_dict(extra_body=bad_extra_body))
+
+
+def test_model_settings_extra_body_rejects_cyclic_structures():
+    """Direct dict cycles, list cycles, and mutual dict cycles fail fast with ValidationError."""
+    cyclic_dict: dict[str, Any] = {}
+    cyclic_dict['self'] = cyclic_dict
+
+    cyclic_list: list[Any] = []
+    cyclic_list.append(cyclic_list)
+
+    mutual_a: dict[str, Any] = {}
+    mutual_b: dict[str, Any] = {'a': mutual_a}
+    mutual_a['b'] = mutual_b
+
+    for payload in (cyclic_dict, {'items': cyclic_list}, mutual_a):
+        with pytest.raises(ValidationError, match='cyclic'):
+            ModelSettings.model_validate(model_dict(extra_body=payload))
+
+
+def test_model_settings_extra_body_rejects_deeply_nested_acyclic_structures():
+    """Deeply nested acyclic structures hitting RecursionError in copy.deepcopy convert to ValidationError."""
+    depth = max(450, sys.getrecursionlimit() // 2)
+    deep_body: dict[str, Any] = {'leaf': 1}
+    for _ in range(depth):
+        deep_body = {'nested': deep_body}
+
+    with pytest.raises(ValidationError, match='extra_body'):
+        ModelSettings.model_validate(model_dict(extra_body=deep_body))
+
+    with pytest.raises(ValidationError, match='extra_body') as exc_parse:
+        parse_agent_configs(
+            {'deep_gw': agent_dict(model={'extra_body': deep_body})},
+            source='inline',
+        )
+    assert "inline: agent 'deep_gw'" in exc_parse.value.__notes__
+
+
+def test_model_settings_gateway_params_yaml_round_trip_anchors_and_error_notes(tmp_path: Path):
+    """Gateway params survive YAML round-trip (including YAML anchors) and enrich ValidationError.__notes__."""
+    anchors_yaml = tmp_path / 'gateway_anchors.yaml'
+    anchors_yaml.write_text(
+        """
+gateway_agent:
+  model:
+    model_name: gpt-4o-mini
+    temperature: 0.0
+    reasoning_effort: null
+    max_tokens: 1024
+    parallel_tool_calls: false
+    seed: 0
+    extra_body:
+      shared_order: &route_order
+        - primary
+        - fallback
+      provider:
+        order: *route_order
+        allow_fallbacks: true
+      top_k: 40
+    tariff:
+      input_cost_per_million: 0.15
+      output_cost_per_million: 0.60
+  policy:
+    empty_limit: 2
+    repeat_limit: 3
+  budget:
+    max_steps: 5
+    max_seconds: 30
+    max_tokens: 10000
+    max_cost: 0.5
+  system_prompt: You are a test agent.
+  tools: []
+""",
+        encoding='utf-8',
+    )
+
+    configs = load_agent_configs(anchors_yaml)
+    model_cfg = configs['gateway_agent'].model
+    assert model_cfg.parallel_tool_calls is False
+    assert model_cfg.seed == 0
+    assert model_cfg.extra_body == {
+        'shared_order': ['primary', 'fallback'],
+        'provider': {'order': ['primary', 'fallback'], 'allow_fallbacks': True},
+        'top_k': 40,
+    }
+
+    # Invalid extra_body / seed through parse_agent_configs still surfaces ValidationError with agent note
+    with pytest.raises(ValidationError) as exc_parse:
+        parse_agent_configs(
+            {'bad_gw': agent_dict(model={'extra_body': {'bad': object()}})},
+            source='inline',
+        )
+    assert "inline: agent 'bad_gw'" in exc_parse.value.__notes__
+
+    bad_yaml = write_agents_yaml(tmp_path, filename='bad_seed.yaml', model={'seed': 1.5})
+    with pytest.raises(ValidationError) as exc_yaml:
+        load_agent_configs(bad_yaml)
+    assert f"{bad_yaml}: agent 'default_agent'" in exc_yaml.value.__notes__
 
 
 @pytest.mark.parametrize('field,value', [
@@ -385,6 +625,70 @@ def test_load_agent_configs_rejects_invalid_agent_names(tmp_path: Path, agent_ke
 
 
 # ---------------------------------------------------------------------------
+# parse_agent_configs: in-memory validation without file I/O
+# ---------------------------------------------------------------------------
+
+def test_parse_agent_configs_none_and_empty_mapping_return_empty_dict():
+    """None and {} both parse to an empty agent catalog without touching the filesystem."""
+    assert parse_agent_configs(None) == {}
+    assert parse_agent_configs({}) == {}
+
+
+def test_parse_agent_configs_valid_mapping_preserves_order():
+    """A valid multi-agent mapping returns AgentConfig instances keyed in insertion order."""
+    raw = {
+        'alpha': agent_dict(),
+        'beta': agent_dict(system_prompt='Second agent.'),
+    }
+
+    configs = parse_agent_configs(raw)
+
+    assert list(configs) == ['alpha', 'beta']
+    assert all(isinstance(cfg, AgentConfig) for cfg in configs.values())
+    assert configs['beta'].system_prompt == 'Second agent.'
+
+
+@pytest.mark.parametrize('raw', [['a'], 42, 'str', False], ids=['list', 'int', 'str', 'false'])
+@pytest.mark.parametrize('source', [None, 'inline'], ids=['no_source', 'inline_source'])
+def test_parse_agent_configs_rejects_non_mapping_root(raw: Any, source: str | None):
+    """Non-mapping roots raise ValueError with optional source prefix."""
+    with pytest.raises(ValueError, match='expected a YAML mapping at root') as exc_info:
+        parse_agent_configs(raw, source=source)
+
+    message = str(exc_info.value)
+    if source is None:
+        assert not message.startswith('None: ')
+    else:
+        assert message.startswith(f'{source}: ')
+
+
+@pytest.mark.parametrize('bad_name', ['', ' ', 123], ids=['empty', 'whitespace', 'int'])
+@pytest.mark.parametrize('source', [None, 'inline'], ids=['no_source', 'inline_source'])
+def test_parse_agent_configs_rejects_invalid_agent_names(bad_name: Any, source: str | None):
+    """Blank or non-string agent names raise ValueError with optional source prefix."""
+    with pytest.raises(ValueError, match='agent name must be a non-empty string') as exc_info:
+        parse_agent_configs({bad_name: agent_dict()}, source=source)
+
+    message = str(exc_info.value)
+    if source is None:
+        assert not message.startswith('None: ')
+    else:
+        assert message.startswith(f'{source}: ')
+
+
+@pytest.mark.parametrize('source', [None, 'inline'], ids=['no_source', 'inline_source'])
+def test_parse_agent_configs_enriches_validation_error_notes(source: str | None):
+    """Schema ValidationError gains an agent-name note with optional source prefix."""
+    with pytest.raises(ValidationError) as exc_info:
+        parse_agent_configs({'default_agent': agent_dict(tool=[])}, source=source)
+
+    expected_note = (
+        f"{source}: agent 'default_agent'" if source is not None else "agent 'default_agent'"
+    )
+    assert expected_note in exc_info.value.__notes__
+
+
+# ---------------------------------------------------------------------------
 # AgentConfig.tools, toolsets & tool_defaults: conditional per-agent tool configuration
 # ---------------------------------------------------------------------------
 
@@ -428,12 +732,24 @@ def test_agent_config_tools_and_toolsets_reject_invalid_names(field_name: str, n
 # Blank string fields
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize('field_name', ['system_prompt', 'postcondition'])
+@pytest.mark.parametrize('field_name', ['system_prompt', 'postcondition', 'output_schema'])
 @pytest.mark.parametrize('blank_value', BAD_BLANK_STRS)
 def test_agent_config_rejects_blank_string_fields(field_name: str, blank_value: str):
     """Empty or whitespace-only string fields are rejected with ValidationError."""
     with pytest.raises(ValidationError, match=field_name):
         AgentConfig.model_validate(agent_dict(**{field_name: blank_value}))
+
+
+def test_agent_config_output_schema_yaml_round_trip(tmp_path: Path):
+    """output_schema survives an agents.yaml write/load round-trip as a plain string reference."""
+    path = write_agents_yaml(tmp_path, output_schema='classification')
+
+    configs = load_agent_configs(path)
+
+    assert configs['default_agent'].output_schema == 'classification'
+
+    cfg = make_agent_config(output_schema='classification')
+    assert cfg.output_schema == 'classification'
 
 
 # ---------------------------------------------------------------------------

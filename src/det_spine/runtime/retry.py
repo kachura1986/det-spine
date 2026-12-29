@@ -7,10 +7,9 @@ backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
 import asyncio
 import inspect
 import time
-import warnings
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Literal
 
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings as PydanticModelSettings
@@ -71,27 +70,8 @@ def has_retry_budget(budget: Budget, settings: RetrySettings = DEFAULT_RETRY_SET
     return budget.remaining_tokens() >= MIN_EXPECTED_TOKENS
 
 
-def _operation_takes_timeout(operation: Callable[..., Any]) -> bool:
-    """Return True if ``operation`` declares two or more required positional parameters."""
-    try:
-        sig = inspect.signature(operation)
-    except (TypeError, ValueError):
-        return False
-
-    required_positional_count = sum(
-        1
-        for param in sig.parameters.values()
-        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        and param.default is inspect.Parameter.empty
-    )
-    return required_positional_count >= 2
-
-
 async def execute_with_retry[T](
-        operation: (
-                Callable[[PydanticModelSettings], Awaitable[T]]
-                | Callable[[PydanticModelSettings, float], Awaitable[T]]
-        ),
+        operation: Callable[[PydanticModelSettings], Awaitable[T]],
         *,
         model: Model,
         base_settings: PydanticModelSettings | None,
@@ -123,15 +103,6 @@ async def execute_with_retry[T](
       (if provided) is True, and :func:`has_retry_budget` allows it.
     - Invokes ``on_retry(exc, latency_ms)`` before sleeping only after a retry has been approved.
     """
-    takes_timeout = _operation_takes_timeout(operation)
-    if takes_timeout:
-        warnings.warn(
-            'Passing a 2-argument operation(settings, timeout) to execute_with_retry is deprecated; '
-            'use operation(settings) instead. Scheduled for removal in 0.12.0.',
-            DeprecationWarning,
-            stacklevel=2,
-        )
-
     for attempt in range(retry_settings.max_retries + 1):
         remaining = budget.remaining_seconds()
         if remaining <= 0:
@@ -158,16 +129,7 @@ async def execute_with_retry[T](
         try:
             async with asyncio.timeout(remaining) as budget_cm:
                 async with asyncio.timeout(request_timeout_seconds):
-                    if takes_timeout:
-                        value = await cast(
-                            Callable[[PydanticModelSettings, float], Awaitable[T]],
-                            operation,
-                        )(effective_settings, timeout)
-                    else:
-                        value = await cast(
-                            Callable[[PydanticModelSettings], Awaitable[T]],
-                            operation,
-                        )(effective_settings)
+                    value = await operation(effective_settings)
             return RetrySuccess(value=value, latency_ms=elapsed_ms(t0))
         except _RunnerAbort:
             raise

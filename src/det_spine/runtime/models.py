@@ -6,6 +6,7 @@ this module are INTERNAL and excluded from backward-compatibility guarantees
 (see ``docs/deprecation-policy.md``).
 """
 
+import copy
 from collections.abc import Iterator, Mapping
 from typing import Any, cast
 
@@ -153,6 +154,10 @@ def _prepare_openai_provider_and_settings(
         raw_settings['temperature'] = settings.temperature
     if settings.reasoning_effort is not None:
         raw_settings['openai_reasoning_effort'] = settings.reasoning_effort
+    if settings.parallel_tool_calls is not None:
+        raw_settings['parallel_tool_calls'] = settings.parallel_tool_calls
+    if settings.extra_body is not None:
+        raw_settings['extra_body'] = copy.deepcopy(settings.extra_body)
 
     return OpenAIProvider(openai_client=client), raw_settings
 
@@ -161,8 +166,10 @@ def create_openai_responses_model(settings: ModelSettings, *, client: AsyncOpenA
     """
     Build a PydanticAI ``OpenAIResponsesModel`` from ``det_spine`` :class:`ModelSettings`.
 
-    CONTRACT: validates ``AsyncOpenAI`` clients via :func:`~det_spine.providers.validate_openai_client` and enforces
-    ``openai_store=False`` so conversation payloads are not persisted upstream.
+    CONTRACT: validates ``AsyncOpenAI`` clients via :func:`~det_spine.providers.validate_openai_client`,
+    forwards ``parallel_tool_calls`` and a deep copy of ``extra_body`` when set, enforces ``openai_store=False``
+    so conversation payloads are not persisted upstream, and rejects ``settings.seed is not None`` fail-fast
+    because the OpenAI Responses API (``/v1/responses``) does not support ``seed``.
 
     Args:
         settings: Per-agent model configuration.
@@ -173,8 +180,14 @@ def create_openai_responses_model(settings: ModelSettings, *, client: AsyncOpenA
         Configured ``OpenAIResponsesModel`` instance.
 
     Raises:
-        ValueError: If ``client`` is an ``AsyncOpenAI`` instance with invalid retry or timeout settings.
+        ValueError: If ``settings.seed`` is not ``None``, or ``client`` is an ``AsyncOpenAI`` instance with
+            invalid retry or timeout settings.
     """
+    if settings.seed is not None:
+        raise ValueError(
+            'ModelSettings.seed is not supported by OpenAI Responses API (/v1/responses); '
+            'use create_openai_chat_model() or set seed=None.'
+        )
     provider, raw_settings = _prepare_openai_provider_and_settings(settings, client=client)
     raw_settings['openai_store'] = False
     return OpenAIResponsesModel(
@@ -193,7 +206,8 @@ def create_openai_chat_model(
     """
     Build a PydanticAI ``OpenAIChatModel`` (``/v1/chat/completions``) from ``det_spine`` :class:`ModelSettings`.
 
-    CONTRACT: validates ``AsyncOpenAI`` clients via :func:`~det_spine.providers.validate_openai_client`. Unlike
+    CONTRACT: validates ``AsyncOpenAI`` clients via :func:`~det_spine.providers.validate_openai_client` and
+    forwards ``parallel_tool_calls``, ``seed``, and a deep copy of ``extra_body`` when set. Unlike
     :func:`create_openai_responses_model`, does NOT inject ``openai_store=False`` because Chat Completions storage
     defaults to disabled on OpenAI and strict third-party OpenAI-compatible gateways (vLLM, Ollama, TGI, Mistral)
     reject an unknown ``store`` field with HTTP 400. Pass
@@ -214,6 +228,8 @@ def create_openai_chat_model(
         ValueError: If ``client`` is an ``AsyncOpenAI`` instance with invalid retry or timeout settings.
     """
     provider, raw_settings = _prepare_openai_provider_and_settings(settings, client=client)
+    if settings.seed is not None:
+        raw_settings['seed'] = settings.seed
     return OpenAIChatModel(
         settings.model_name,
         provider=provider,

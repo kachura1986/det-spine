@@ -1,4 +1,5 @@
 """Deterministic adversarial eval suite verifying runaway prevention, recovery rate, budgets, and Zero-PII."""
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,7 @@ from _testing import (
     EchoArgs,
     MalformedMode,
     RateLimitFault,
+    StructuredOutputMode,
     TruncationMode,
     assert_no_resource_warnings,
     echo_tool,
@@ -16,21 +18,25 @@ from _testing import (
     make_infinite_tool_loop_model,
     make_malformed_and_ungrounded_model,
     make_rate_limit_storm_model,
+    make_structured_output_adversarial_model,
     make_tool,
     make_truncation_storm_model,
     read_jsonl,
     user_msg,
 )
 from contract._driver import assert_zero_pii
+from pydantic import BaseModel, ConfigDict
 
 from det_spine import (
     TRACE_SCHEMA_VERSION,
+    UNSET,
     AgentResult,
     RetrySettings,
     TerminationReason,
     Tool,
     Toolset,
     TraceWriter,
+    Unset,
     build_agent_services,
 )
 
@@ -57,6 +63,9 @@ async def _run_adversarial_case(
         tools: list[Tool] | None = None,
         toolsets: list[Toolset] | None = None,
         postconditions: dict[str, Any] | None = None,
+        output_schemas: dict[str, type[BaseModel]] | None = None,
+        run_output_schema: type[BaseModel] | None | Unset = UNSET,
+        run_output_schema_name: str | None = None,
         prompt: str = 'SECRET-USER-PROMPT: run adversarial eval',
         provider: str | None = 'openai',
 ) -> _EvalRun:
@@ -74,9 +83,14 @@ async def _run_adversarial_case(
                 tools=tools if tools is not None else [],
                 toolsets=toolsets,
                 postconditions=postconditions,
+                output_schemas=output_schemas,
                 max_concurrent_runs=1,
             )
-            result = await services['eval_agent'].run([user_msg(prompt)])
+            result = await services['eval_agent'].run(
+                [user_msg(prompt)],
+                output_schema=run_output_schema,
+                output_schema_name=run_output_schema_name,
+            )
             assert writer.flush()
 
     assert result.trace_path is not None
@@ -499,3 +513,123 @@ async def test_adversarial_malformed_and_ungrounded_recovery_zero_pii(
             outcome.raw_trace,
             [secret, 'UNGROUNDED:', 'VERIFIED:grounded-answer', 'SECRET-PC-PASS-NOTE', 'SECRET-PC-FAIL-NOTE'],
         )
+
+
+# ---------------------------------------------------------------------------
+# 3. Structured output adversarial modes: self-correction vs postcondition_limit exhaustion
+# ---------------------------------------------------------------------------
+
+
+class _EvalStructuredSchema(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    intent: str
+    priority: str
+    reason: str
+
+
+_EVAL_VALID_PAYLOAD = {'intent': 'support', 'priority': 'high', 'reason': 'ok'}
+_STRUCTURED_MODES: tuple[StructuredOutputMode, ...] = (
+    'prose_wrapped_json',
+    'truncated_json',
+    'valid_json_wrong_schema',
+    'extra_forbidden_fields_zero_pii',
+    'reasoning_tags_inside_json_string',
+)
+
+
+def _structured_eval_config(*, postcondition_limit: int | None = None) -> Any:
+    policy: dict[str, Any] = {
+        'empty_limit': 2,
+        'repeat_limit': 3,
+        'finalize_on_max_steps': False,
+    }
+    if postcondition_limit is not None:
+        policy['postcondition_limit'] = postcondition_limit
+    return make_agent_config(
+        budget={'max_steps': 6, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
+        policy=policy,
+        tools=[],
+        output_schema='eval_schema',
+    )
+
+
+@pytest.mark.parametrize('mode', _STRUCTURED_MODES)
+async def test_adversarial_structured_output_self_correction_reaches_done_with_data(
+        tmp_path: Path,
+        mode: StructuredOutputMode,
+) -> None:
+    """Each StructuredOutputMode fails schema validation once, self-corrects, and returns DONE with populated data."""
+    secret = f'SECRET-STRUCT-{mode.upper()}'
+    model_calls: list[int] = []
+    outcome = await _run_adversarial_case(
+        tmp_path=tmp_path,
+        case_id=f'struct_ok_{mode}',
+        model=make_structured_output_adversarial_model(
+            mode,
+            schema=_EvalStructuredSchema,
+            secret=secret,
+            counter=model_calls,
+        ),
+        model_calls=model_calls,
+        config=_structured_eval_config(),
+        output_schemas={'eval_schema': _EvalStructuredSchema},
+    )
+
+    assert outcome.result.reason is TerminationReason.DONE
+    assert outcome.result.verified is True
+    assert outcome.result.steps == 2
+    assert outcome.model_calls == 2
+    assert outcome.result.data is not None
+    if mode == 'reasoning_tags_inside_json_string':
+        # Second attempt carries a closed <think> block inside the JSON string; canonicalization
+        # strips the reasoning block but preserves a valid object.
+        assert outcome.result.data['intent'] == 'ok  tail'
+    else:
+        assert outcome.result.data == _EVAL_VALID_PAYLOAD
+    assert outcome.result.answer == json.dumps(outcome.result.data, sort_keys=True, ensure_ascii=False)
+    pc_records = [r for r in outcome.records if r['t'] == 'postcondition']
+    assert [(r['rule'], r['status']) for r in pc_records] == [
+        ('output_schema:eval_schema', 'failed'),
+        ('output_schema:eval_schema', 'passed'),
+    ]
+    pii_secrets = [secret, 'debug_secret'] if mode == 'extra_forbidden_fields_zero_pii' else [secret]
+    assert_zero_pii(outcome.raw_trace, pii_secrets)
+
+
+@pytest.mark.parametrize('mode', _STRUCTURED_MODES)
+async def test_adversarial_structured_output_postcondition_limit_exhaustion(
+        tmp_path: Path,
+        mode: StructuredOutputMode,
+) -> None:
+    """With recover=False and postcondition_limit=1, persistent schema violations end POSTCONDITION_FAILED with data=None."""
+    secret = f'SECRET-STRUCT-{mode.upper()}'
+    model_calls: list[int] = []
+    outcome = await _run_adversarial_case(
+        tmp_path=tmp_path,
+        case_id=f'struct_exhaust_{mode}',
+        model=make_structured_output_adversarial_model(
+            mode,
+            schema=_EvalStructuredSchema,
+            recover=False,
+            secret=secret,
+            counter=model_calls,
+        ),
+        model_calls=model_calls,
+        config=_structured_eval_config(postcondition_limit=1),
+        output_schemas={'eval_schema': _EvalStructuredSchema},
+    )
+
+    assert outcome.result.reason is TerminationReason.POSTCONDITION_FAILED
+    assert outcome.result.verified is False
+    assert outcome.result.data is None
+    assert outcome.result.steps == 2
+    assert outcome.model_calls == 2
+    assert outcome.result.answer is not None
+    pc_records = [r for r in outcome.records if r['t'] == 'postcondition']
+    assert [(r['rule'], r['status'], r['attempt'], r['retries']) for r in pc_records] == [
+        ('output_schema:eval_schema', 'failed', 1, 0),
+        ('output_schema:eval_schema', 'failed', 2, 1),
+    ]
+    pii_secrets = [secret, 'debug_secret'] if mode == 'extra_forbidden_fields_zero_pii' else [secret]
+    assert_zero_pii(outcome.raw_trace, pii_secrets)

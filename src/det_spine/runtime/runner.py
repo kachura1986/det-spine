@@ -9,7 +9,7 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import Any
+from typing import Any, Final
 
 from pydantic_ai import Agent, UsageLimits, capture_run_messages
 from pydantic_ai.exceptions import AgentRunError, ModelHTTPError, UnexpectedModelBehavior, UsageLimitExceeded
@@ -21,9 +21,11 @@ from .._utils import (
     CONSUMER_TIMED_OUT_ATTR,
     is_non_empty_str,
     strip_reasoning_tags,
+    validate_non_negative_int,
     validate_positive_finite_number,
 )
 from ..context import DEFAULT_CONTEXT_LIMITS, ContextLimits, ContextOverflow
+from ..context.preflight import compute_toolset_schema_chars
 from ..domain import (
     DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -57,13 +59,14 @@ from .deps import LLMRunConfig, PydanticRunDeps
 from .finalizer import finalize_after_max_steps
 from .history import adapt_initial_messages, messages_to_canonical_history, prepare_model_history
 from .instrumentation import InstrumentedModel, ensure_agent_configured, mark_agent_configured, task_instructions
-from .models import infer_provider, resolve_model_name
+from .models import infer_provider, resolve_configured_max_tokens, resolve_model_name
 from .output import elapsed_ms, log_internal_exception, validate_output
 from .toolset import build_registry_toolset
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_POLICY = AgentPolicy(empty_limit=2, repeat_limit=3, finalize_on_max_steps=True)
+_TOOLSET_MAX_RETRIES_CEILING: Final[int] = 1_000_000
 
 _EXPECTED_GROUP_EXCEPTIONS: tuple[type[BaseException], ...] = (
     _PostconditionAbort,
@@ -139,13 +142,31 @@ def build_pydantic_runner(
     """
     Construct a singleton PydanticAI ``Agent`` and wrap it in :class:`PydanticAgentRunner`.
 
-    CONTRACT: called once per configured agent in the composition root (never per ``run()``). Sets ``retries['output']``
-    and ``retries['tools']`` / ``FunctionToolset.max_retries`` high enough (via :func:`_compute_retry_limits`) that
-    ``Budget`` and ``AgentPolicy`` remain the sole owners of global limits, ahead of PydanticAI's own retry caps.
+    CONTRACT: called once per configured agent in the composition root (never per ``run()``). Computes
+    ``base_tool_schema_chars``, ``dynamic_pool_schema_chars``, and ``has_dynamic_toolsets`` up front via
+    ``compute_toolset_schema_chars()`` so :meth:`~det_spine.service.AgentService.estimate` can size prompts
+    synchronously with zero I/O. Because the singleton ``FunctionToolset``'s ``max_retries`` caps per-tool
+    retries ahead of per-run ``agent.run(..., retries={'tools': ...})`` overrides, ``build_registry_toolset()``
+    is constructed with a high static safety ceiling (``max(tool_retries, _TOOLSET_MAX_RETRIES_CEILING)``) so
+    per-run ``BudgetLimits.max_steps`` overrides above the startup default are never preempted; authoritative
+    step, retry, and anti-loop limits remain enforced by ``Budget`` (``task.budget_limits.max_steps``), per-run
+    ``agent.run(..., retries=...)`` (sized via :func:`_compute_retry_limits`), and ``_preflight_tool_call``
+    (``action_counts[fp] > policy.repeat_limit``).
     """
+    base_tool_schema_chars, dynamic_pool_schema_chars, has_dynamic_toolsets = compute_toolset_schema_chars(
+        tools,
+        toolsets,
+    )
     tool_retries, output_retries = _compute_retry_limits(max_steps, policy.repeat_limit)
     managed_toolsets = (
-        [build_registry_toolset(tools, registry, max_retries=tool_retries, toolsets=toolsets)]
+        [
+            build_registry_toolset(
+                tools,
+                registry,
+                max_retries=max(tool_retries, _TOOLSET_MAX_RETRIES_CEILING),
+                toolsets=toolsets,
+            )
+        ]
         if (tools or toolsets)
         else []
     )
@@ -178,6 +199,9 @@ def build_pydantic_runner(
         retry_settings=retry_settings,
         activatable_tools=activatable_tools,
         sink_timeout_seconds=sink_timeout_seconds,
+        base_tool_schema_chars=base_tool_schema_chars,
+        dynamic_pool_schema_chars=dynamic_pool_schema_chars,
+        has_dynamic_toolsets=has_dynamic_toolsets,
     )
 
 
@@ -197,14 +221,20 @@ class PydanticAgentRunner:
             retry_settings: RetrySettings = DEFAULT_RETRY_SETTINGS,
             activatable_tools: frozenset[str] = frozenset(),
             sink_timeout_seconds: float | None = DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
+            base_tool_schema_chars: int | None = None,
+            dynamic_pool_schema_chars: int | None = None,
+            has_dynamic_toolsets: bool = False,
     ) -> None:
         """
         Initialize the runner around a PydanticAI ``Agent``.
 
         CONTRACT: validates ``tariff``, ``strict_usage``, ``request_timeout_seconds`` (via :class:`LLMRunConfig`),
-        and ``sink_timeout_seconds`` fail-fast before mutating ``agent`` in place via ``ensure_agent_configured`` —
-        ``task_instructions`` and ``validate_output`` hooks are attached, and agents carrying their own
-        ``output_validators`` or unmanaged toolsets are rejected.
+        ``sink_timeout_seconds``, and pre-flight tool schema metadata fail-fast before mutating ``agent`` in place
+        via ``ensure_agent_configured`` — ``task_instructions`` and ``validate_output`` hooks are attached, and
+        agents carrying their own ``output_validators`` or unmanaged toolsets are rejected. External
+        ``PydanticAgentRunner(agent)`` instances leave ``base_tool_schema_chars`` and ``dynamic_pool_schema_chars``
+        as ``None``, signaling :func:`~det_spine.context.estimate_preflight_cost` to emit
+        ``'tool_schema_chars_unavailable_for_external_runner'`` in ``assumptions``.
 
         Args:
             agent: PydanticAI ``Agent`` instance configured with a ``Model`` (without custom
@@ -224,12 +254,21 @@ class PydanticAgentRunner:
             sink_timeout_seconds: Optional per-event timeout in seconds enforced on unguarded ``event_sink``
                 deliveries in :meth:`run_streaming` (defaults to :data:`DEFAULT_EVENT_SINK_TIMEOUT_SECONDS`;
                 ``None`` disables the per-event timeout).
+            base_tool_schema_chars: Optional precomputed character weight of always-visible tool schemas
+                (populated by :func:`build_pydantic_runner`; ``None`` for external runners).
+            dynamic_pool_schema_chars: Optional precomputed character weight of remaining unique tools in
+                connected dynamic toolsets (populated by :func:`build_pydantic_runner`; ``None`` for external
+                runners).
+            has_dynamic_toolsets: Whether the runner is configured with at least one ``ToolsetMode.DYNAMIC``
+                toolset.
 
         Raises:
-            TypeError: If ``tariff`` is neither a :class:`TariffRates` instance nor ``None``, or
-                ``strict_usage`` is not a ``bool``.
-            ValueError: If ``request_timeout_seconds`` or ``sink_timeout_seconds`` is invalid, or ``agent``
-                carries unmanaged hooks/tools.
+            TypeError: If ``tariff`` is neither a :class:`TariffRates` instance nor ``None``,
+                ``strict_usage`` is not a ``bool``, or ``has_dynamic_toolsets`` is not a ``bool``.
+            ValueError: If ``request_timeout_seconds``, ``sink_timeout_seconds``, ``base_tool_schema_chars``,
+                or ``dynamic_pool_schema_chars`` is invalid, if only one schema size is ``None``, if
+                ``dynamic_pool_schema_chars`` is positive while ``has_dynamic_toolsets`` is ``False``, or if
+                ``agent`` carries unmanaged hooks/tools.
         """
         llm_config = LLMRunConfig(
             tariff=tariff,
@@ -241,12 +280,31 @@ class PydanticAgentRunner:
         )
         if sink_timeout_seconds is not None:
             validate_positive_finite_number(sink_timeout_seconds, label='sink_timeout_seconds')
+        if not isinstance(has_dynamic_toolsets, bool):
+            raise TypeError(
+                f'has_dynamic_toolsets must be a bool; got {type(has_dynamic_toolsets).__name__}.'
+            )
+        if base_tool_schema_chars is not None:
+            validate_non_negative_int(base_tool_schema_chars, label='base_tool_schema_chars')
+        if dynamic_pool_schema_chars is not None:
+            validate_non_negative_int(dynamic_pool_schema_chars, label='dynamic_pool_schema_chars')
+        if (base_tool_schema_chars is None) != (dynamic_pool_schema_chars is None):
+            raise ValueError(
+                'base_tool_schema_chars and dynamic_pool_schema_chars must both be ints or both be None.'
+            )
+        if not has_dynamic_toolsets and dynamic_pool_schema_chars not in (None, 0):
+            raise ValueError(
+                'dynamic_pool_schema_chars must be 0 or None when has_dynamic_toolsets is False.'
+            )
         ensure_agent_configured(agent)
         self._agent = agent
         self._policy = policy
         self._llm_config = llm_config
         self._activatable_tools = frozenset(activatable_tools)
         self._sink_timeout_seconds = sink_timeout_seconds
+        self._base_tool_schema_chars = base_tool_schema_chars
+        self._dynamic_pool_schema_chars = dynamic_pool_schema_chars
+        self._has_dynamic_toolsets = has_dynamic_toolsets
 
     @property
     def max_attachment_bytes(self) -> int | None:
@@ -257,6 +315,44 @@ class PydanticAgentRunner:
     def sink_timeout_seconds(self) -> float | None:
         """Per-event timeout in seconds applied to user ``EventSink`` deliveries, or ``None`` if uncapped."""
         return self._sink_timeout_seconds
+
+    @property
+    def context_limits(self) -> ContextLimits:
+        """Configured :class:`~det_spine.context.ContextLimits` used for context trimming and pre-flight estimates."""
+        return self._llm_config.context_limits
+
+    @property
+    def tariff(self) -> TariffRates | None:
+        """Configured :class:`~det_spine.domain.TariffRates` schedule, or ``None`` when unset."""
+        return self._llm_config.tariff
+
+    @property
+    def policy(self) -> AgentPolicy:
+        """Configured :class:`~det_spine.domain.AgentPolicy` governing retries and finalization."""
+        return self._policy
+
+    @property
+    def configured_max_tokens(self) -> int | None:
+        """Configured per-call ``max_tokens`` from ``self._agent.model`` without invoking ``infer_model()``, or ``None``."""
+        model = self._agent.model
+        if not isinstance(model, Model):
+            return None
+        return resolve_configured_max_tokens(model)
+
+    @property
+    def base_tool_schema_chars(self) -> int | None:
+        """Precomputed character weight of always-visible tool schemas, or ``None`` for external runners."""
+        return self._base_tool_schema_chars
+
+    @property
+    def dynamic_pool_schema_chars(self) -> int | None:
+        """Precomputed character weight of remaining dynamic tool schemas, or ``None`` for external runners."""
+        return self._dynamic_pool_schema_chars
+
+    @property
+    def has_dynamic_toolsets(self) -> bool:
+        """Whether this runner is configured with at least one dynamic toolset."""
+        return self._has_dynamic_toolsets
 
     @property
     def model_name(self) -> str | None:
@@ -422,6 +518,7 @@ class PydanticAgentRunner:
 
         reason: TerminationReason
         answer: str | None = None
+        data: dict[str, Any] | None = None
         finalization = Finalization.NONE
         # True when history_len needs +1 because the returned answer was never appended to capture_run_messages()
         # (finalize_after_max_steps() or post-step budget overrun; POSTCONDITION_FAILED is already captured — ADR 0005)
@@ -447,12 +544,16 @@ class PydanticAgentRunner:
                             raise unwrapped from group_exc
                         raise
 
-                    cleaned_output = strip_reasoning_tags(run_result.output)
-                    if task.postcondition is not None:
-                        answer = cleaned_output
+                    if task.output_schema is not None:
+                        # validate_output() already returned canonical JSON (sort_keys=True); do not re-strip
+                        answer = run_result.output
+                        reason = TerminationReason.DONE
+                        data = deps.progress.last_parsed_data
+                    elif task.postcondition is not None:
+                        answer = strip_reasoning_tags(run_result.output)
                         reason = TerminationReason.DONE
                     else:
-                        answer = cleaned_output
+                        answer = strip_reasoning_tags(run_result.output)
                         reason = TerminationReason.DONE_UNVERIFIED
 
                 except _PostconditionAbort as exc:
@@ -556,6 +657,7 @@ class PydanticAgentRunner:
                 answer=answer,
                 history_len=history_len,
                 finalization=finalization,
+                data=data,
             )
         except Exception:
             await self._close_active_tool_calls(
@@ -717,6 +819,7 @@ class PydanticAgentRunner:
             answer: str | None,
             history_len: int,
             finalization: Finalization = Finalization.NONE,
+            data: dict[str, Any] | None = None,
     ) -> AgentResult:
         elapsed = budget.elapsed()
         trace.finish(reason, budget, answer, finalization=finalization, elapsed_seconds=elapsed)
@@ -726,8 +829,14 @@ class PydanticAgentRunner:
             reason=reason,
             verified=(reason is TerminationReason.DONE),
             answer=answer,
+            data=data,
             steps=budget.steps,
             tokens=budget.tokens,
+            in_tokens=budget.in_tokens,
+            out_tokens=budget.out_tokens,
+            cached_tokens=budget.cached_tokens,
+            cache_write_tokens=budget.cache_write_tokens,
+            reasoning_tokens=budget.reasoning_tokens,
             cost=round(budget.cost, 6),
             seconds=round(elapsed, 2),
             history_len=history_len,

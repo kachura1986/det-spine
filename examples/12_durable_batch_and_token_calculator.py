@@ -25,7 +25,6 @@ Run:
 """
 
 import asyncio
-import json
 import logging
 import os
 import sqlite3
@@ -35,7 +34,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, assert_never
+from typing import assert_never
 
 from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -45,7 +44,6 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings as PydanticModelSettings
 
 from det_spine import (
-    TRACE_SCHEMA_VERSION,
     AgentConfig,
     AgentPolicy,
     AgentResult,
@@ -61,6 +59,7 @@ from det_spine import (
     create_openai_chat_model,
     create_openai_responses_model,
 )
+from det_spine.tracing import calibrate_chars_per_token
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
@@ -404,84 +403,30 @@ async def run_batch_pass(
 def calibrate_tokens_and_forecast(
         *,
         runs_dir: Path,
-        pure_text_run_ids: set[str],
+        completed_items: int,
         tariff: TariffRates,
         next_batch_size: int = 1_000,
 ) -> BatchCalibration:
     """
-    Calibrate `ContextLimits.chars_per_token` from pure-text `t='step'` JSONL records and forecast next-batch cost.
-
-    Uses `(system_chars + window_chars + tool_schema_chars) / in_tokens` strictly on completed pure-text
-    steps (`schema_version == TRACE_SCHEMA_VERSION`) without a preceding failed `postcondition` record
-    (`t='postcondition'`, `status='failed'`) in the same trace file, because rejected text drafts remain
-    in the provider request (`in_tokens`) while being omitted from canonical `window_chars`.
+    Calibrate `ContextLimits.chars_per_token` via `det_spine.tracing.calibrate_chars_per_token()`
+    and forecast next-batch cost.
     """
-    step_ratios: list[float] = []
-    total_chars = 0
-    total_in_tokens = 0
-    total_out_tokens = 0
-    steps_per_run: dict[str, int] = {}
-
-    for trace_file in sorted(runs_dir.glob("*.jsonl")):
-        has_failed_postcondition = False
-        for line in trace_file.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            rec: dict[str, Any] = json.loads(line)
-            if rec.get("schema_version") != TRACE_SCHEMA_VERSION:
-                continue
-            record_type = rec.get("t")
-            if record_type == "postcondition":
-                if rec.get("status") == "failed":
-                    has_failed_postcondition = True
-                continue
-            if record_type != "step" or has_failed_postcondition:
-                continue
-            run_id = rec.get("run_id")
-            if not isinstance(run_id, str) or run_id not in pure_text_run_ids:
-                continue
-            if rec.get("decision") not in ("answer", "tool_call"):
-                continue
-
-            in_tokens = int(rec.get("in_tokens") or 0)
-            out_tokens = int(rec.get("out_tokens") or 0)
-            if in_tokens <= 0:
-                continue
-
-            step_chars = (
-                    int(rec.get("system_chars") or 0)
-                    + int(rec.get("window_chars") or 0)
-                    + int(rec.get("tool_schema_chars") or 0)
-            )
-            if step_chars <= 0:
-                continue
-
-            step_ratios.append(step_chars / in_tokens)
-            total_chars += step_chars
-            total_in_tokens += in_tokens
-            total_out_tokens += out_tokens
-            steps_per_run[run_id] = steps_per_run.get(run_id, 0) + 1
-
-    if not step_ratios:
+    calibrations = calibrate_chars_per_token(
+        runs_dir,
+        agent_name="batch_normalizer",
+        exclude_legacy_without_multimodal_field=True,
+    )
+    cal = calibrations.get("batch_normalizer")
+    if cal is None:
         raise RuntimeError("No pure-text step records with in_tokens > 0 found for calibration.")
 
-    weighted_cpt = total_chars / total_in_tokens
-    # Lower percentile (p20 of sorted observed step densities, clamped >= 1.0) balances strict
-    # pre-flight protection against single short-prompt outliers (see docs/manual.md).
-    sorted_ratios = sorted(step_ratios)
-    p20_pos = (len(sorted_ratios) - 1) * 0.20
-    lo_idx = int(p20_pos)
-    hi_idx = min(lo_idx + 1, len(sorted_ratios) - 1)
-    frac = p20_pos - lo_idx
-    p20_cpt = sorted_ratios[lo_idx] * (1.0 - frac) + sorted_ratios[hi_idx] * frac
-    conservative_cpt = max(1.0, round(p20_cpt, 2))
     # Validate the calibrated value directly against ContextLimits.
-    calibrated_limits = ContextLimits(chars_per_token=conservative_cpt)
+    calibrated_limits = ContextLimits(chars_per_token=cal.recommended_chars_per_token)
 
-    pure_text_steps = len(step_ratios)
-    avg_chars_per_step = total_chars / pure_text_steps
-    avg_steps_per_item = pure_text_steps / max(len(steps_per_run), 1)
-    avg_out_tokens_per_step = total_out_tokens / pure_text_steps
+    pure_text_steps = cal.sample_steps
+    avg_chars_per_step = cal.total_chars / pure_text_steps
+    avg_steps_per_item = pure_text_steps / max(completed_items, 1)
+    avg_out_tokens_per_step = cal.total_out_tokens / pure_text_steps
 
     projected_total_steps = next_batch_size * avg_steps_per_item
     projected_in_tokens = int(projected_total_steps * (avg_chars_per_step / calibrated_limits.chars_per_token))
@@ -493,10 +438,10 @@ def calibrate_tokens_and_forecast(
 
     return BatchCalibration(
         pure_text_steps=pure_text_steps,
-        total_chars=total_chars,
-        total_in_tokens=total_in_tokens,
-        total_out_tokens=total_out_tokens,
-        weighted_chars_per_token=round(weighted_cpt, 2),
+        total_chars=cal.total_chars,
+        total_in_tokens=cal.total_in_tokens,
+        total_out_tokens=cal.total_out_tokens,
+        weighted_chars_per_token=round(cal.weighted_chars_per_token, 2),
         recommended_chars_per_token=calibrated_limits.chars_per_token,
         projected_batch_size=next_batch_size,
         projected_in_tokens=projected_in_tokens,
@@ -662,13 +607,9 @@ async def main() -> None:
                 )
                 assert r["status"] == "done" and r["verified"] == 1
 
-            # Collect pure-text run IDs (all executed runs in this text-only batch).
-            pure_text_run_ids = {
-                res.run_id for _, _, _, res in (*pass1_executed, *pass2_executed)
-            }
             calibration = calibrate_tokens_and_forecast(
                 runs_dir=runs_dir,
-                pure_text_run_ids=pure_text_run_ids,
+                completed_items=len(db_rows),
                 tariff=tariff,
                 next_batch_size=1_000,
             )

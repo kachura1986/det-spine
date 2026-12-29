@@ -19,6 +19,7 @@ from det_spine.context.context_window import (
     AgentContextWindow,
     ContextLimits,
     ContextOverflow,
+    count_message_multimodal_parts,
     estimate_message_size,
     prepare_context,
 )
@@ -39,6 +40,7 @@ def test_agent_context_window_defaults_telemetry_chars_to_zero():
     assert window.dropped_msgs == 0
     assert window.window_chars == 0
     assert window.tool_schema_chars == 0
+    assert window.multimodal_parts == 0
 
 
 @pytest.mark.parametrize("field_name", [
@@ -189,8 +191,51 @@ def test_prepare_context_rejects_invalid_tool_schema_chars(bad_value: Any):
 
 
 # ---------------------------------------------------------------------------
-# estimate_message_size: characters, multimodal weighting, and tool_calls
+# count_message_multimodal_parts & estimate_message_size
 # ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        ("hello", 0),
+        ("", 0),
+        (None, 0),
+        ([], 0),
+        ([{"type": "text", "text": "hi"}], 0),
+        ([{"type": "image_url", "image_url": {"url": "https://example.test/1.png"}}], 1),
+        ([{"type": "ImageUrl", "url_hash": "abcdef123456", "media_type": "image/png"}], 1),
+        ([{"type": "BinaryContent", "media_type": "image/png", "data_hash": "abcdef123456", "bytes": 42}], 1),
+        (
+                [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "https://example.test/1.png"}},
+                    {"type": "ImageUrl", "url_hash": "abcdef123456", "media_type": "image/png"},
+                    {"type": "BinaryContent", "media_type": "image/jpeg", "data_hash": "fedcba654321", "bytes": 128},
+                    "raw-string-part",
+                ],
+                3,
+        ),
+    ],
+    ids=[
+        "str",
+        "empty_str",
+        "none",
+        "empty_list",
+        "text_part_only",
+        "image_url",
+        "native_ImageUrl",
+        "native_BinaryContent",
+        "mixed_multimodal_and_text",
+    ],
+)
+def test_count_message_multimodal_parts(content: Any, expected: int):
+    """count_message_multimodal_parts counts non-text dict items in list content and returns 0 for str/None."""
+    assert count_message_multimodal_parts({"role": "user", "content": content}) == expected
+
+
+def test_count_message_multimodal_parts_missing_content_key():
+    assert count_message_multimodal_parts({"role": "user"}) == 0
+
 
 @pytest.mark.parametrize("content,expected", [
     ("hello", 5),

@@ -1,3 +1,5 @@
+import copy
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Self
@@ -38,6 +40,55 @@ def _validate_unique_names(values: tuple[str, ...], *, field_name: str) -> tuple
     return values
 
 
+def _validate_extra_body(value: Any) -> dict[str, Any]:
+    """Validate that ``extra_body`` is an acyclic, strictly JSON-serializable dict with ``str`` keys."""
+    if not isinstance(value, dict):
+        raise ValueError(f'extra_body must be a dict or None; got {type(value).__name__}.')
+
+    active: set[int] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, Mapping):
+            if not isinstance(node, dict):
+                raise ValueError(
+                    f'extra_body nested mappings must be dict instances; got {type(node).__name__}.'
+                )
+            node_id = id(node)
+            if node_id in active:
+                raise ValueError('extra_body must not contain cyclic references.')
+            active.add(node_id)
+            try:
+                for key, item in node.items():
+                    if type(key) is not str:
+                        raise ValueError(
+                            f'extra_body dict keys must be strict str; got {type(key).__name__}.'
+                        )
+                    _walk(item)
+            finally:
+                active.remove(node_id)
+        elif isinstance(node, (list, tuple)):
+            node_id = id(node)
+            if node_id in active:
+                raise ValueError('extra_body must not contain cyclic references.')
+            active.add(node_id)
+            try:
+                for item in node:
+                    _walk(item)
+            finally:
+                active.remove(node_id)
+
+    try:
+        _walk(value)
+    except RecursionError as exc:
+        raise ValueError('extra_body exceeds maximum nesting depth or contains cyclic references.') from exc
+
+    try:
+        json.dumps(value, allow_nan=False)
+        return copy.deepcopy(value)
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise ValueError(f'extra_body must be strictly JSON-serializable: {exc}') from exc
+
+
 class ModelSettings(BaseModel):
     """
     Per-agent LLM model settings.
@@ -48,7 +99,10 @@ class ModelSettings(BaseModel):
     disables HTTP 429 retries (when ``provider=None``, the agent inherits the global ``provider`` or falls back to
     :func:`~det_spine.runtime.models.infer_provider`; see :func:`~det_spine.builder.build_agent_services` for startup
     warning behavior and :func:`~det_spine.runtime.output.extract_response_usage` for ``strict_usage`` fail-closed
-    semantics).
+    semantics). ``parallel_tool_calls`` requires a strict ``bool | None``; ``seed`` requires a strict ``int | None``
+    (rejecting ``bool`` and ``float``) and is supported only on Chat Completions (rejected fail-fast by
+    :func:`~det_spine.runtime.models.create_openai_responses_model`); ``extra_body`` requires an acyclic, strictly
+    JSON-serializable ``dict`` with strict ``str`` keys (no ``NaN``/``Infinity``) and is stored as a deep copy.
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -97,6 +151,27 @@ class ModelSettings(BaseModel):
         allow_inf_nan=False,
         description="Per-call LLM request timeout in seconds (bounded by BudgetLimits.max_seconds).",
     )
+    parallel_tool_calls: bool | None = Field(
+        default=None,
+        description=(
+            "Optional flag controlling whether the model may emit multiple tool calls in parallel within one step; "
+            "None omits the parameter and uses the provider default."
+        ),
+    )
+    seed: int | None = Field(
+        default=None,
+        description=(
+            "Optional integer sampling seed for best-effort deterministic generation on Chat Completions gateways; "
+            "not supported by OpenAI Responses API (/v1/responses)."
+        ),
+    )
+    extra_body: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Optional strictly JSON-serializable object merged into the outgoing request body for OpenAI-compatible "
+            "multi-model gateways (deep-copied to preserve immutability)."
+        ),
+    )
 
     @field_validator('model_name')
     @classmethod
@@ -115,6 +190,31 @@ class ModelSettings(BaseModel):
             field_name='provider',
             suffix='; omit it to inherit global provider',
         )
+
+    @field_validator('parallel_tool_calls', mode='before')
+    @classmethod
+    def _check_parallel_tool_calls(cls, value: Any) -> bool | None:
+        if value is None:
+            return None
+        if not isinstance(value, bool):
+            raise ValueError('parallel_tool_calls must be a bool or None.')
+        return value
+
+    @field_validator('seed', mode='before')
+    @classmethod
+    def _check_seed(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError('seed must be an int or None.')
+        return value
+
+    @field_validator('extra_body', mode='before')
+    @classmethod
+    def _check_extra_body(cls, value: Any) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        return _validate_extra_body(value)
 
 
 class ToolSettings(BaseModel):
@@ -145,9 +245,10 @@ class AgentConfig(BaseModel):
     Immutable per-agent configuration for :func:`~det_spine.builder.build_agent_services` (constructed directly in
     Python or loaded from YAML via :func:`load_agent_configs` / :func:`~det_spine.builder.build_agent_services_from_yaml`).
 
-    Name existence for ``tools``, ``toolsets``, and ``postcondition`` is validated by the composition root, which owns
-    the catalogs. YAML trap for ``tools``: ``tools:`` with an empty value or ``tools: null`` yields the full catalog
-    (``None``), while disabling native tools requires a strict empty list ``tools: []``.
+    Name existence for ``tools``, ``toolsets``, ``postcondition``, and ``output_schema`` is validated by the
+    composition root, which owns the catalogs. YAML trap for ``tools``: ``tools:`` with an empty value or
+    ``tools: null`` yields the full catalog (``None``), while disabling native tools requires a strict empty
+    list ``tools: []``.
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -188,6 +289,13 @@ class AgentConfig(BaseModel):
             "None runs without verification (done_unverified)."
         ),
     )
+    output_schema: str | None = Field(
+        default=None,
+        description=(
+            "Optional name of the final-answer structured output schema from the output_schemas catalog; "
+            "None runs without schema verification."
+        ),
+    )
     max_concurrent_runs: int | None = Field(
         default=None,
         gt=0,
@@ -225,6 +333,18 @@ class AgentConfig(BaseModel):
             suffix='; omit it to disable verification',
         )
 
+    @field_validator('output_schema')
+    @classmethod
+    def _check_output_schema(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+
+        return _validate_non_empty_str(
+            value,
+            field_name='output_schema',
+            suffix='; omit it to disable schema verification',
+        )
+
     @field_validator('max_concurrent_runs', mode='before')
     @classmethod
     def _check_max_concurrent_runs(cls, value: Any) -> Any:
@@ -260,6 +380,39 @@ class AgentConfig(BaseModel):
         return self
 
 
+def parse_agent_configs(
+        raw: Any,
+        *,
+        source: str | Path | None = None,
+) -> dict[str, AgentConfig]:
+    """
+    Validate an already-loaded raw configuration mapping into AgentConfig instances.
+
+    Raises:
+        ValueError: If raw is not a mapping (and not None) or an agent name is not a non-empty string.
+        pydantic.ValidationError: If any agent configuration does not match the schema.
+    """
+    if raw is None:
+        return {}
+
+    prefix = f"{source}: " if source is not None else ""
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{prefix}expected a YAML mapping at root, got {type(raw).__name__}")
+
+    configs: dict[str, AgentConfig] = {}
+    for name, config in raw.items():
+        if not is_non_empty_str(name):
+            raise ValueError(f"{prefix}agent name must be a non-empty string, got {name!r}")
+
+        try:
+            configs[name] = AgentConfig.model_validate(config)
+        except ValidationError as exc:
+            exc.add_note(f"{source}: agent '{name}'" if source is not None else f"agent '{name}'")
+            raise
+
+    return configs
+
+
 def load_agent_configs(path: Path) -> dict[str, AgentConfig]:
     """
     Load and validate agent configurations from a YAML file.
@@ -272,21 +425,4 @@ def load_agent_configs(path: Path) -> dict[str, AgentConfig]:
     with path.open(encoding='utf-8') as fh:
         raw = yaml.safe_load(fh)
 
-    if raw is None:
-        return {}
-
-    if not isinstance(raw, Mapping):
-        raise ValueError(f"{path}: expected a YAML mapping at root, got {type(raw).__name__}")
-
-    configs: dict[str, AgentConfig] = {}
-    for name, config in raw.items():
-        if not is_non_empty_str(name):
-            raise ValueError(f"{path}: agent name must be a non-empty string, got {name!r}")
-
-        try:
-            configs[name] = AgentConfig.model_validate(config)
-        except ValidationError as exc:
-            exc.add_note(f"{path}: agent '{name}'")
-            raise
-
-    return configs
+    return parse_agent_configs(raw, source=path)

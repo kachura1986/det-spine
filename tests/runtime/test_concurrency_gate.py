@@ -1,4 +1,4 @@
-"""Unit, property-based, and stress tests for ToolConcurrencyGate in det_spine.runtime.toolset."""
+"""Unit, property-based, and stress tests for ToolConcurrencyGate in det_spine.runtime.gate."""
 import asyncio
 from typing import Any
 
@@ -6,7 +6,13 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from det_spine.runtime.gate import ToolConcurrencyGate as GateToolConcurrencyGate
 from det_spine.runtime.toolset import ToolConcurrencyGate
+
+
+def test_tool_concurrency_gate_reexport_identity() -> None:
+    """det_spine.runtime.toolset.ToolConcurrencyGate is the same object as det_spine.runtime.gate.ToolConcurrencyGate."""
+    assert ToolConcurrencyGate is GateToolConcurrencyGate
 
 
 @pytest.mark.parametrize('bad_limit', [0, -1, True, False], ids=['zero', 'neg', 'true', 'false'])

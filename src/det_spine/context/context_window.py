@@ -6,7 +6,7 @@ from typing import Any, Final, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .._utils import validate_non_negative_int
+from .._utils import validate_non_negative_int, validate_positive_int
 
 # Sizes are in *characters*, not tokens: a heuristic character-based estimate, not a hard guarantee that the
 # request fits the model's context. estimate_message_size counts 'content' and 'tool_calls' names/arguments,
@@ -111,8 +111,9 @@ class AgentContextWindow:
     CONTRACT: ``system`` holds the effective system instructions, ``messages`` holds the canonical dict
     representation of the kept conversation window (used for character-based sizing, cost heuristics, and
     trace window hashing), ``dropped_msgs`` counts how many canonical messages were omitted by trimming,
-    ``window_chars`` stores the cumulative estimated character weight of ``messages``, and
-    ``tool_schema_chars`` stores the serialized character weight of visible tool definitions on this call.
+    ``window_chars`` stores the cumulative estimated character weight of ``messages``,
+    ``tool_schema_chars`` stores the serialized character weight of visible tool definitions on this call,
+    and ``multimodal_parts`` counts non-text multimodal content parts present in ``messages``.
     """
 
     system: str
@@ -120,6 +121,7 @@ class AgentContextWindow:
     dropped_msgs: int = 0
     window_chars: int = 0
     tool_schema_chars: int = 0
+    multimodal_parts: int = 0
 
 
 class ContextOverflow(Exception):
@@ -184,6 +186,18 @@ def _estimate_tool_calls_size(tool_calls: Any) -> int:
     return total
 
 
+def count_message_multimodal_parts(message: dict[str, Any]) -> int:
+    """Count non-text multimodal content parts in a canonical message mapping."""
+    content = message.get('content')
+    if not isinstance(content, list):
+        return 0
+    return sum(
+        1
+        for part in content
+        if isinstance(part, dict) and part.get('type') != 'text'
+    )
+
+
 def estimate_message_size(message: dict[str, Any], *, limits: ContextLimits = DEFAULT_CONTEXT_LIMITS) -> int:
     """
     Approximate size of a message in characters.
@@ -216,6 +230,78 @@ def estimate_message_size(message: dict[str, Any], *, limits: ContextLimits = DE
 
     total += _estimate_tool_calls_size(message.get('tool_calls'))
     return total
+
+
+def select_context_groups(
+        group_stats: Sequence[tuple[int, int]],
+        *,
+        max_messages: int,
+        history_budget_chars: int,
+) -> set[int]:
+    """
+    Select kept turn-group indices under ``max_messages`` and ``history_budget_chars``.
+
+    INTERNAL: pure numeric selection core shared between pre-flight context estimation and runtime history
+    trimming (``det_spine.runtime.history.trimming``); intentionally omitted from ``det_spine.context.__all__``
+    and ``det_spine.__all__``. Hard-pins only the active (latest) group, soft-pins group 0 ahead of middle
+    groups while budget permits (dropping it cleanly before raising ``ContextOverflow``), and extends with a
+    contiguous recent tail (``break`` on the first non-fitting group).
+
+    Args:
+        group_stats: Per-group ``(canonical_message_count, estimated_chars)`` pairs in chronological order.
+        max_messages: Positive integer ceiling on total kept canonical messages.
+        history_budget_chars: Non-negative integer ceiling on total kept characters.
+
+    Returns:
+        Set of selected group indices.
+
+    Raises:
+        ValueError: If ``max_messages`` is not a positive ``int`` or ``history_budget_chars`` is not a
+            non-negative ``int``.
+        ContextOverflow: If the hard-pinned active group alone exceeds ``max_messages``
+            (``pinned_turns_too_many``) or ``history_budget_chars`` (``pinned_turns_too_large``).
+    """
+    validate_positive_int(max_messages, label='max_messages')
+    validate_non_negative_int(history_budget_chars, label='history_budget_chars')
+
+    if not group_stats:
+        return set()
+
+    active_idx = len(group_stats) - 1
+    pinned_msgs, pinned_chars = group_stats[active_idx]
+
+    if pinned_msgs > max_messages:
+        raise ContextOverflow('pinned_turns_too_many', 'Pinned turns exceed message limit')
+
+    if pinned_chars > history_budget_chars:
+        raise ContextOverflow('pinned_turns_too_large', 'Mandatory turns exceed budget')
+
+    keep: set[int] = {active_idx}
+    kept_msgs = pinned_msgs
+    kept_chars = pinned_chars
+
+    # Soft-pin group 0: retain the initial turn while budget allows, but drop it before ContextOverflow
+    if 0 not in keep:
+        g0_msgs, g0_chars = group_stats[0]
+        if kept_msgs + g0_msgs <= max_messages and kept_chars + g0_chars <= history_budget_chars:
+            keep.add(0)
+            kept_msgs += g0_msgs
+            kept_chars += g0_chars
+
+    # Extend with a continuous recent tail; ``break`` avoids gaps in recent reasoning
+    for idx in range(len(group_stats) - 2, 0, -1):
+        if idx in keep:
+            continue
+        group_msgs, group_chars = group_stats[idx]
+        if kept_msgs + group_msgs > max_messages:
+            break
+        if kept_chars + group_chars > history_budget_chars:
+            break
+        keep.add(idx)
+        kept_chars += group_chars
+        kept_msgs += group_msgs
+
+    return keep
 
 
 def prepare_context(

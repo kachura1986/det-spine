@@ -119,6 +119,8 @@ def make_task(
         initial_messages: list[dict[str, Any]] | None = None,
         postcondition: PostconditionInput | None = None,
         postcondition_name: str | None = None,
+        output_schema: type[BaseModel] | None = None,
+        output_schema_name: str | None = None,
         budget_limits: BudgetLimits | None = None,
         metadata: dict[str, Any] | None = None,
 ) -> Task:
@@ -128,6 +130,8 @@ def make_task(
         initial_messages=initial_messages if initial_messages is not None else [{'role': 'user', 'content': 'hi'}],
         postcondition=postcondition,
         postcondition_name=postcondition_name,
+        output_schema=output_schema,
+        output_schema_name=output_schema_name,
         budget_limits=budget_limits if budget_limits is not None else make_budget_limits(),
         metadata=metadata if metadata is not None else {},
     )

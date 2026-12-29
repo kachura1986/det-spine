@@ -6,7 +6,7 @@ import openai
 import pytest
 from _testing import make_budget_limits, make_text_model, model_dict
 from pydantic_ai.models import Model
-from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.settings import ModelSettings as PydanticModelSettings
@@ -197,6 +197,123 @@ async def test_create_openai_chat_model_maps_settings_profile_and_lazy_export() 
         assert 'temperature' not in minimal_model.settings
         assert 'openai_reasoning_effort' not in minimal_model.settings
         assert 'openai_store' not in minimal_model.settings
+        assert 'parallel_tool_calls' not in minimal_model.settings
+        assert 'seed' not in minimal_model.settings
+        assert 'extra_body' not in minimal_model.settings
+
+
+async def test_create_openai_chat_model_forwards_gateway_settings_and_deep_copies_extra_body() -> None:
+    """create_openai_chat_model forwards parallel_tool_calls, seed (including 0), and an isolated deep copy of extra_body."""
+    async with openai.AsyncOpenAI(api_key='test-key', timeout=None, max_retries=0) as client:
+        settings = ModelSettings.model_validate(
+            model_dict(
+                model_name='gpt-6-luna',
+                temperature=None,
+                reasoning_effort=None,
+                max_tokens=512,
+                parallel_tool_calls=False,
+                seed=0,
+                extra_body={'provider': {'order': ['vllm']}, 'top_k': 40},
+            )
+        )
+        model_a = create_openai_chat_model(settings, client=client)
+        model_b = create_openai_chat_model(settings, client=client)
+
+        assert model_a.settings == {
+            'max_tokens': 512,
+            'parallel_tool_calls': False,
+            'seed': 0,
+            'extra_body': {'provider': {'order': ['vllm']}, 'top_k': 40},
+        }
+        assert model_a.settings is not None and model_b.settings is not None
+        assert settings.extra_body is not None
+        body_a = model_a.settings['extra_body']
+        body_b = model_b.settings['extra_body']
+        assert isinstance(body_a, dict) and isinstance(body_b, dict)
+        assert body_a is not settings.extra_body
+        assert body_a is not body_b
+        assert body_a['provider'] is not settings.extra_body['provider']
+        assert body_a['provider']['order'] is not body_b['provider']['order']
+
+        # Mutating one model's settings must not leak into ModelSettings or sibling models
+        body_a['provider']['order'].append('mutated')
+        assert settings.extra_body['provider']['order'] == ['vllm']
+        assert body_b['provider']['order'] == ['vllm']
+
+        # Empty extra_body={} and parallel_tool_calls=True are forwarded verbatim (not dropped as falsy)
+        empty_body_settings = ModelSettings.model_validate(
+            model_dict(
+                model_name='gpt-6-luna',
+                temperature=None,
+                reasoning_effort=None,
+                max_tokens=256,
+                parallel_tool_calls=True,
+                seed=42,
+                extra_body={},
+            )
+        )
+        empty_body_model = create_openai_chat_model(empty_body_settings, client=client)
+        assert empty_body_model.settings == {
+            'max_tokens': 256,
+            'parallel_tool_calls': True,
+            'seed': 42,
+            'extra_body': {},
+        }
+
+
+async def test_create_openai_responses_model_forwards_gateway_settings_and_deep_copies_extra_body() -> None:
+    """create_openai_responses_model forwards parallel_tool_calls and a deep copy of extra_body alongside openai_store=False."""
+    async with openai.AsyncOpenAI(api_key='test-key', timeout=None, max_retries=0) as client:
+        minimal = ModelSettings.model_validate(
+            model_dict(
+                model_name='gpt-6-luna',
+                temperature=None,
+                reasoning_effort=None,
+                max_tokens=256,
+            )
+        )
+        minimal_model = create_openai_responses_model(minimal, client=client)
+        assert isinstance(minimal_model, OpenAIResponsesModel)
+        assert minimal_model.settings == {'max_tokens': 256, 'openai_store': False}
+
+        settings = ModelSettings.model_validate(
+            model_dict(
+                model_name='gpt-6-luna',
+                temperature=None,
+                reasoning_effort=None,
+                max_tokens=512,
+                parallel_tool_calls=False,
+                extra_body={'provider': {'order': ['primary']}, 'top_k': 30},
+            )
+        )
+        model_a = create_openai_responses_model(settings, client=client)
+        model_b = create_openai_responses_model(settings, client=client)
+
+        assert model_a.settings == {
+            'max_tokens': 512,
+            'parallel_tool_calls': False,
+            'extra_body': {'provider': {'order': ['primary']}, 'top_k': 30},
+            'openai_store': False,
+        }
+        assert model_a.settings is not None and model_b.settings is not None
+        assert settings.extra_body is not None
+        body_a = model_a.settings['extra_body']
+        body_b = model_b.settings['extra_body']
+        assert isinstance(body_a, dict) and isinstance(body_b, dict)
+        assert body_a is not settings.extra_body
+        assert body_a is not body_b
+        body_a['provider']['order'].append('mutated')
+        assert settings.extra_body['provider']['order'] == ['primary']
+        assert body_b['provider']['order'] == ['primary']
+
+
+@pytest.mark.parametrize('seed_value', [0, 42, -1], ids=['zero', 'positive', 'negative'])
+async def test_create_openai_responses_model_rejects_seed_fail_fast(seed_value: int) -> None:
+    """create_openai_responses_model raises fail-fast ValueError whenever settings.seed is not None (including 0)."""
+    settings = ModelSettings.model_validate(model_dict(model_name='gpt-6-luna', seed=seed_value))
+    async with openai.AsyncOpenAI(api_key='test-key', timeout=None, max_retries=0) as client:
+        with pytest.raises(ValueError, match=r'seed.*/v1/responses'):
+            create_openai_responses_model(settings, client=client)
 
 
 # ---------------------------------------------------------------------------

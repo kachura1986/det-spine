@@ -14,6 +14,7 @@ from _testing import (
     read_jsonl,
     user_msg,
 )
+from pydantic import BaseModel
 
 from det_spine import (
     TRACE_SCHEMA_VERSION,
@@ -308,6 +309,188 @@ async def test_postcondition_none_logs_oneshot_warning_when_service_default_conf
     with caplog.at_level(logging.WARNING, logger="det_spine.service"):
         await unverified_service.run([user_msg(content="q3")], postcondition=None)
     assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+
+# ---------------------------------------------------------------------------
+# output_schema: precedence and per-run overrides
+# ---------------------------------------------------------------------------
+
+class _LifecycleSchemaA(BaseModel):
+    intent: str
+
+
+class _LifecycleSchemaB(BaseModel):
+    priority: str
+
+
+async def test_output_schema_default_and_override_isolation(service_kwargs):
+    """Omitting output_schema or passing UNSET inherits service default; None disables it; a BaseModel override resets output_schema_name to None."""
+    runner = FakeRunner()
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=asyncio.Semaphore(1),
+        output_schema=_LifecycleSchemaA,
+        output_schema_name="service_default_schema",
+    )
+
+    await service.run([user_msg(content="q1")])
+    await service.run([user_msg(content="q2")], output_schema=UNSET)
+    await service.run([user_msg(content="q3")], output_schema=None)
+    await service.run([user_msg(content="q4")], output_schema=_LifecycleSchemaB)
+    await service.run(
+        [user_msg(content="q5")],
+        output_schema=_LifecycleSchemaB,
+        output_schema_name="explicit_override_schema",
+    )
+
+    assert runner.calls[0]["task"].output_schema is _LifecycleSchemaA
+    assert runner.calls[0]["task"].output_schema_name == "service_default_schema"
+    assert runner.calls[1]["task"].output_schema is _LifecycleSchemaA
+    assert runner.calls[1]["task"].output_schema_name == "service_default_schema"
+    assert runner.calls[2]["task"].output_schema is None
+    assert runner.calls[2]["task"].output_schema_name is None
+    assert runner.calls[3]["task"].output_schema is _LifecycleSchemaB
+    assert runner.calls[3]["task"].output_schema_name is None
+    assert runner.calls[4]["task"].output_schema is _LifecycleSchemaB
+    assert runner.calls[4]["task"].output_schema_name == "explicit_override_schema"
+
+
+async def test_output_schema_none_logs_oneshot_warning_when_service_default_configured(
+        service_kwargs,
+        caplog,
+):
+    """Explicit output_schema=None on a service with a default schema logs a single WARNING per instance."""
+    runner = FakeRunner()
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=asyncio.Semaphore(1),
+        agent_name="structured_agent",
+        output_schema=_LifecycleSchemaA,
+        output_schema_name="service_default_schema",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="det_spine.service"):
+        # Validation failure before acquiring a slot must not burn the one-shot warning flag.
+        with pytest.raises(ValueError, match="Messages cannot be empty"):
+            await service.run([], output_schema=None)
+        assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+        await service.run([user_msg(content="q1")], output_schema=None)
+        await service.run([user_msg(content="q2")], output_schema=None)
+
+    warnings_logged = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings_logged) == 1
+    rec = warnings_logged[0]
+    assert rec.error_code == "output_schema_disabled_for_run"
+    assert rec.agent == "structured_agent"
+    assert rec.rule == "output_schema:service_default_schema"
+    assert rec.run_id == runner.calls[0]["trace"].run_id
+
+    # Control: a service without a default output_schema stays silent on output_schema=None.
+    caplog.clear()
+    plain_service = AgentService(
+        **{**service_kwargs, "runner": FakeRunner()},
+        semaphore=asyncio.Semaphore(1),
+        agent_name="plain_agent",
+    )
+    with caplog.at_level(logging.WARNING, logger="det_spine.service"):
+        await plain_service.run([user_msg(content="q3")], output_schema=None)
+    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+    # Without output_schema_name the warning rule falls back to the schema class name.
+    caplog.clear()
+    unnamed_service = AgentService(
+        **{**service_kwargs, "runner": FakeRunner()},
+        semaphore=asyncio.Semaphore(1),
+        agent_name="unnamed_schema_agent",
+        output_schema=_LifecycleSchemaA,
+    )
+    with caplog.at_level(logging.WARNING, logger="det_spine.service"):
+        await unnamed_service.run([user_msg(content="q4")], output_schema=None)
+
+    unnamed_warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(unnamed_warnings) == 1
+    assert unnamed_warnings[0].error_code == "output_schema_disabled_for_run"
+    assert unnamed_warnings[0].rule == "output_schema:_LifecycleSchemaA"
+
+
+async def test_stream_output_schema_none_logs_oneshot_warning_when_service_default_configured(
+        service_kwargs,
+        caplog,
+):
+    """Explicit output_schema=None on stream() logs a single WARNING per service instance."""
+    runner = FakeRunner()
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=asyncio.Semaphore(1),
+        agent_name="stream_structured_agent",
+        output_schema=_LifecycleSchemaA,
+        output_schema_name="service_default_schema",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="det_spine.service"):
+        async with service.stream([user_msg(content="q1")], output_schema=None) as stream1:
+            async for _ in stream1:
+                pass
+        async with service.stream([user_msg(content="q2")], output_schema=None) as stream2:
+            async for _ in stream2:
+                pass
+
+    assert len(runner.calls) == 2
+    assert runner.calls[0]["task"].output_schema is None
+    assert runner.calls[0]["task"].output_schema_name is None
+    assert runner.calls[1]["task"].output_schema is None
+    assert runner.calls[1]["task"].output_schema_name is None
+
+    warnings_logged = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings_logged) == 1
+    rec = warnings_logged[0]
+    assert rec.error_code == "output_schema_disabled_for_run"
+    assert rec.agent == "stream_structured_agent"
+    assert rec.rule == "output_schema:service_default_schema"
+    assert rec.run_id == runner.calls[0]["trace"].run_id
+
+
+async def test_output_schema_and_postcondition_disable_independently(service_kwargs, caplog):
+    """Disabling output_schema=None leaves default postcondition intact, and disabling postcondition=None leaves default output_schema intact."""
+
+    def init_verifier(_answer: str) -> tuple[bool, str]:
+        return True, "ok"
+
+    runner = FakeRunner()
+    service = AgentService(
+        **{**service_kwargs, "runner": runner},
+        semaphore=asyncio.Semaphore(1),
+        agent_name="dual_verified_agent",
+        postcondition=init_verifier,
+        postcondition_name="service_default_rule",
+        output_schema=_LifecycleSchemaA,
+        output_schema_name="service_default_schema",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="det_spine.service"):
+        await service.run([user_msg(content="disable-schema-only")], output_schema=None)
+        await service.run([user_msg(content="disable-postcondition-only")], postcondition=None)
+
+    task_no_schema = runner.calls[0]["task"]
+    assert task_no_schema.output_schema is None
+    assert task_no_schema.output_schema_name is None
+    assert task_no_schema.postcondition is init_verifier
+    assert task_no_schema.postcondition_name == "service_default_rule"
+
+    task_no_pc = runner.calls[1]["task"]
+    assert task_no_pc.postcondition is None
+    assert task_no_pc.postcondition_name is None
+    assert task_no_pc.output_schema is _LifecycleSchemaA
+    assert task_no_pc.output_schema_name == "service_default_schema"
+
+    warnings_logged = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert [r.error_code for r in warnings_logged] == [
+        "output_schema_disabled_for_run",
+        "postcondition_disabled_for_run",
+    ]
+    assert warnings_logged[0].rule == "output_schema:service_default_schema"
+    assert warnings_logged[1].rule == "service_default_rule"
 
 
 # ---------------------------------------------------------------------------

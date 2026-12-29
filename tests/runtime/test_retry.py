@@ -171,33 +171,6 @@ def test_has_retry_budget_honors_custom_settings(monkeypatch: pytest.MonkeyPatch
 # execute_with_retry: isolated execution contract
 # ---------------------------------------------------------------------------
 
-async def test_execute_with_retry_deprecated_two_arg_operation_warns_and_passes_timeout() -> None:
-    observed: list[tuple[Any, float]] = []
-
-    async def _legacy_op(settings: Any, timeout: float) -> str:
-        observed.append((settings, timeout))
-        return 'legacy-ok'
-
-    with pytest.warns(DeprecationWarning, match=r'2-argument operation\(settings, timeout\)'):
-        outcome = await execute_with_retry(
-            _legacy_op,
-            model=make_text_model('ok', model_name='dummy', repeat_last=True),
-            base_settings=None,
-            budget=_make_budget(max_seconds=100.0),
-            retry_settings=RetrySettings(max_retries=1, backoff_seconds=0.0, min_timeout_seconds=0.01),
-            request_timeout_seconds=7.5,
-            provider='openai',
-            log_prefix='Legacy call',
-        )
-
-    assert isinstance(outcome, RetrySuccess)
-    assert outcome.value == 'legacy-ok'
-    assert len(observed) == 1
-    effective_settings, passed_timeout = observed[0]
-    assert passed_timeout == pytest.approx(7.5)
-    assert effective_settings['timeout'] == pytest.approx(7.5)
-
-
 @pytest.mark.parametrize(
     'case_kind',
     [

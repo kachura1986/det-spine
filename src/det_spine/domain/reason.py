@@ -5,10 +5,10 @@ class TerminationReason(StrEnum):
     """Normalized terminal outcome explaining why an agent run stopped."""
 
     DONE = 'done'
-    """Task completed and the configured postcondition was verified successfully."""
+    """Task completed and all configured verification (``output_schema`` and/or ``postcondition``) passed successfully."""
 
     DONE_UNVERIFIED = 'done_unverified'
-    """Task completed without postcondition verification (not configured or disabled for this run via ``postcondition=None``)."""
+    """Task completed without output_schema/postcondition verification (none configured, or disabled for this run via ``output_schema=None`` / ``postcondition=None``)."""
 
     BUDGET_STEPS = 'budget_steps'
     """The maximum number of LLM decision steps has been reached."""
@@ -41,10 +41,10 @@ class TerminationReason(StrEnum):
     """The LLM request failed while execution time remained, usage extraction/accounting failed (``extract_response_usage`` including ``strict_usage=True``, or ``budget.record_llm``), response normalization or ``Reply`` construction failed (``normalize_model_response``), a discarded placeholder leaked to output validation (``discarded_response_leak``), the model returned a malformed ``tool_calls`` envelope (missing ``id`` or ``name``), or a dynamic toolset resolver failed with ``on_resolve_error='fail'``."""
 
     POSTCONDITION_FAILED = 'postcondition_failed'
-    """Postcondition verification failed past ``policy.postcondition_limit``; the last cleaned candidate answer (after ``strip_reasoning_tags``) is preserved."""
+    """Output schema or postcondition verification failed past ``policy.postcondition_limit``; the last cleaned candidate answer (after ``strip_reasoning_tags``) is preserved."""
 
     POSTCONDITION_ERROR = 'postcondition_error'
-    """Postcondition verification raised an exception, returned an invalid shape, or hit ``PostconditionSpec.timeout_seconds``; the cleaned candidate answer (after ``strip_reasoning_tags``) is preserved."""
+    """Output schema parsing or postcondition verification raised an exception, returned an invalid shape, or hit ``PostconditionSpec.timeout_seconds``; the cleaned candidate answer (after ``strip_reasoning_tags``) is preserved."""
 
     CONTEXT_OVERFLOW = 'context_overflow'
     """The context (system prompt, visible tool JSON schemas via ``tool_schema_chars`` / ``tool_schemas_too_large``, or pinned turns) exceeded the configured budget; shorten the dialog, narrow visible tools, or raise ``ContextLimits``."""

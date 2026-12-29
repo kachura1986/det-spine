@@ -195,7 +195,7 @@ class _CallableTolerantJsonSchemaGenerator(GenerateJsonSchema):
     """Allow JSON Schema generation for in-process models (Task) carrying Python Callable fields."""
 
     def handle_invalid_for_json_schema(self, schema: Any, error_info: str) -> JsonSchemaValue:
-        if error_info == 'core_schema.CallableSchema':
+        if error_info in ('core_schema.CallableSchema', 'core_schema.IsSubclassSchema'):
             return {}
         return super().handle_invalid_for_json_schema(schema, error_info)
 

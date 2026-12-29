@@ -6,7 +6,7 @@ backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Self
+from typing import Any, Self
 
 from .._utils import validate_positive_finite_number
 from ..context import DEFAULT_CONTEXT_LIMITS, ContextLimits
@@ -22,9 +22,7 @@ from ..domain import (
     TerminationReason,
 )
 from ..tracing import Trace
-
-if TYPE_CHECKING:
-    from .toolset import ToolConcurrencyGate
+from .gate import ToolConcurrencyGate
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +64,7 @@ class StepProgressState:
     truncation_steps_since_progress: int = 0
     budget_warning_emitted: bool = False
     last_text_candidate: str | None = None
+    last_parsed_data: dict[str, Any] | None = None
     pending_retry_observation: str | None = None
     pending_postcondition_observation: str | None = None
     termination_reason: TerminationReason | None = None
@@ -88,7 +87,7 @@ class ToolRunState:
     ``active_tool_calls`` maps ``seq -> (step, tool_call_id, tool_name, monotonic_t0)``.
     """
 
-    gate: 'ToolConcurrencyGate'
+    gate: ToolConcurrencyGate
     activatable_tools: frozenset[str] = frozenset()
     action_counts: dict[str, int] = field(default_factory=dict)
     failed_actions: set[str] = field(default_factory=set)
@@ -112,11 +111,9 @@ class ToolRunState:
             **overrides: Any,
     ) -> Self:
         """
-        Construct a :class:`ToolRunState` with a :class:`~det_spine.runtime.toolset.ToolConcurrencyGate`
+        Construct a :class:`ToolRunState` with a :class:`~det_spine.runtime.gate.ToolConcurrencyGate`
         sized from ``policy``.
         """
-        from .toolset import ToolConcurrencyGate
-
         return cls(
             gate=ToolConcurrencyGate(policy.max_concurrent_tools),
             activatable_tools=activatable_tools,

@@ -18,7 +18,7 @@ from _testing import (
     read_jsonl,
     user_msg,
 )
-from contract._wire import DIALECTS, WireDialect, _chat_wire_payload
+from contract._wire import DIALECTS, WireDialect, _chat_tool_call, _chat_wire_payload
 from pydantic import BaseModel, ConfigDict
 from pydantic_ai.messages import (
     ModelMessage,
@@ -148,6 +148,140 @@ async def test_chat_wire_legacy_max_tokens_profile() -> None:
     assert ''.join(p.content for p in response.parts if isinstance(p, TextPart)) == 'chat legacy ok'
 
 
+@pytest.mark.parametrize('dialect', DIALECTS, ids=lambda d: d.name)
+@pytest.mark.parametrize('parallel_tool_calls', [False, True, None], ids=['ptc_false', 'ptc_true', 'ptc_none'])
+async def test_wire_gateway_parallel_tool_calls_and_extra_body_for_both_dialects(
+        tmp_path: Path,
+        dialect: WireDialect,
+        parallel_tool_calls: bool | None,
+) -> None:
+    """parallel_tool_calls and merged extra_body reach outgoing HTTP JSON bodies on both /v1/responses and /v1/chat/completions."""
+    captured_bodies: list[dict[str, Any]] = []
+    wire_payload = dialect.text_payload('gateway wire ok')
+
+    async def _handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == 'POST'
+        assert request.url.path == dialect.path
+        captured_bodies.append(json.loads(request.content))
+        return httpx2.Response(200, json=wire_payload)
+
+    extra_body = (
+        {'provider': {'order': ['primary', 'fallback']}, 'top_k': 40}
+        if parallel_tool_calls is not None
+        else None
+    )
+    cfg = make_agent_config(
+        model={
+            'model_name': 'gpt-6-luna',
+            'temperature': None,
+            'reasoning_effort': 'none',
+            'max_tokens': 256,
+            'parallel_tool_calls': parallel_tool_calls,
+            'extra_body': extra_body,
+        },
+        tools=['echo'],
+    )
+
+    async with mock_openai_client(_handler) as client:
+        with assert_no_resource_warnings():
+            with TraceWriter(tmp_path / f'{dialect.name}_gw_{parallel_tool_calls}') as writer:
+                services = build_agent_services(
+                    {'gw_agent': cfg},
+                    model_factory=lambda s: dialect.build_model(s, client=client),
+                    trace_writer=writer,
+                    tools=[echo_tool()],
+                    max_concurrent_runs=1,
+                )
+                res = await services['gw_agent'].run([user_msg('ping')])
+                assert writer.flush()
+
+    assert res.reason is TerminationReason.DONE_UNVERIFIED
+    assert res.answer == 'gateway wire ok'
+    assert len(captured_bodies) == 1
+    body = captured_bodies[0]
+    dialect.assert_store_contract(body)
+    assert 'seed' not in body
+
+    if parallel_tool_calls is None:
+        assert 'parallel_tool_calls' not in body
+        assert 'provider' not in body
+        assert 'top_k' not in body
+    else:
+        assert body['parallel_tool_calls'] is parallel_tool_calls
+        assert body['provider'] == {'order': ['primary', 'fallback']}
+        assert body['top_k'] == 40
+
+
+@pytest.mark.parametrize('seed', [0, 12345], ids=['seed_zero', 'seed_positive'])
+async def test_wire_chat_seed_and_extra_body_preserved_across_step_and_finalizer(
+        tmp_path: Path,
+        seed: int,
+) -> None:
+    """Chat Completions wire requests preserve seed (including 0) and extra_body across regular steps and finalize_after_max_steps."""
+    captured_bodies: list[dict[str, Any]] = []
+    wire_responses = [
+        _chat_wire_payload(
+            content=None,
+            tool_calls=[_chat_tool_call('call_gw_1', 'echo', '{"value": "saved"}')],
+            in_tokens=40,
+            out_tokens=15,
+        ),
+        _chat_wire_payload(
+            content='Finalized with seed',
+            in_tokens=60,
+            out_tokens=20,
+        ),
+    ]
+
+    async def _handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == 'POST'
+        assert request.url.path == '/v1/chat/completions'
+        captured_bodies.append(json.loads(request.content))
+        return httpx2.Response(200, json=wire_responses.pop(0))
+
+    cfg = make_agent_config(
+        model={
+            'model_name': 'gpt-6-luna',
+            'temperature': 0.0,
+            'reasoning_effort': 'none',
+            'max_tokens': 256,
+            'parallel_tool_calls': False,
+            'seed': seed,
+            'extra_body': {'provider': {'allow_fallbacks': False}, 'top_k': 20},
+        },
+        budget={'max_steps': 1, 'max_seconds': 30, 'max_tokens': 10_000, 'max_cost': 0.5},
+        policy={'empty_limit': 2, 'repeat_limit': 3, 'finalize_on_max_steps': True},
+        tools=['echo'],
+    )
+
+    async with mock_openai_client(_handler) as client:
+        with assert_no_resource_warnings():
+            with TraceWriter(tmp_path / f'chat_seed_{seed}') as writer:
+                services = build_agent_services(
+                    {'chat_agent': cfg},
+                    model_factory=lambda s: create_openai_chat_model(s, client=client),
+                    trace_writer=writer,
+                    tools=[echo_tool()],
+                    max_concurrent_runs=1,
+                )
+                res = await services['chat_agent'].run([user_msg('run tool then finalize')])
+                assert writer.flush()
+
+    assert res.reason is TerminationReason.BUDGET_STEPS
+    assert res.finalization is Finalization.LLM
+    assert res.answer == 'Finalized with seed'
+    assert len(captured_bodies) == 2
+
+    step_body, fin_body = captured_bodies
+    assert step_body['parallel_tool_calls'] is False
+    assert not fin_body.get('tools')
+    for body in (step_body, fin_body):
+        assert 'store' not in body
+        assert body['seed'] == seed
+        assert body['provider'] == {'allow_fallbacks': False}
+        assert body['top_k'] == 20
+
+
 # ---------------------------------------------------------------------------
 # E2E wire runs: tool roundtrip, token clamping, tool_call pairing & Tool.strict
 # ---------------------------------------------------------------------------
@@ -232,6 +366,11 @@ async def test_wire_e2e_tool_roundtrip_think_stripping_and_tiered_billing(
     assert res.answer == 'Final wire answer'
     assert res.steps == 2
     assert res.tokens == 420
+    assert res.in_tokens == 320
+    assert res.out_tokens == 100
+    assert res.cached_tokens == 70
+    assert res.cache_write_tokens == 0
+    assert res.reasoning_tokens == 35
     assert res.cost == expected_cost
     assert res.trace_path is not None
 
@@ -241,6 +380,13 @@ async def test_wire_e2e_tool_roundtrip_think_stripping_and_tiered_billing(
         (120, 40, 20, 15),
         (200, 60, 50, 20),
     ]
+    finish_rec = [r for r in records if r['t'] == 'finish'][0]
+    assert finish_rec['tokens'] == 420
+    assert finish_rec['in_tokens'] == 320
+    assert finish_rec['out_tokens'] == 100
+    assert finish_rec['cached_tokens'] == 70
+    assert finish_rec['cache_write_tokens'] == 0
+    assert finish_rec['reasoning_tokens'] == 35
 
 
 @pytest.mark.parametrize('dialect', DIALECTS, ids=lambda d: d.name)

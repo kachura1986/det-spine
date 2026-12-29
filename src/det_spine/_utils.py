@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import re
+from collections.abc import Mapping, Sequence
 from typing import Any, Final, TypeGuard
 
 logger = logging.getLogger(__name__)
@@ -13,6 +14,78 @@ RE_REASONING_TAGS = re.compile(r'<(reasoning|think)>.*?(?:</\1>|$)', flags=re.DO
 STABLE_HASH_CHARS: Final[int] = 12
 UNKNOWN_TOOL_PLACEHOLDER: Final[str] = '<unknown>'
 CONSUMER_TIMED_OUT_ATTR: Final[str] = '_det_spine_consumer_timed_out'
+
+
+_TYPE_HINTS: dict[str, str] = {
+    'int_parsing': 'provide a value of the correct numeric type.',
+    'int_type': 'provide a value of the correct numeric type.',
+    'float_parsing': 'provide a value of the correct numeric type.',
+    'float_type': 'provide a value of the correct numeric type.',
+    'finite_number': 'provide a finite number (not NaN or Infinity).',
+    'string_type': 'provide a string.',
+}
+
+_LIMIT_HINTS: dict[str, tuple[str, str]] = {
+    'string_too_short': ('min_length', 'provide a string at least {} characters long.'),
+    'string_too_long': ('max_length', 'shorten the string to at most {} characters.'),
+    'greater_than_equal': ('ge', 'the value must be greater than or equal to {}.'),
+    'less_than_equal': ('le', 'the value must be less than or equal to {}.'),
+    'greater_than': ('gt', 'the value must be greater than {}.'),
+    'less_than': ('lt', 'the value must be less than {}.'),
+}
+
+
+def _format_single_error(
+        error: Mapping[str, Any],
+        *,
+        root_label: str = 'Arguments',
+        schema_label: str = 'argument schema',
+) -> str:
+    """Format a single Pydantic error dict into an actionable hint for the LLM."""
+    location = '.'.join(str(x) for x in error.get('loc', ()))
+    field = f"Field '{location}'" if location else root_label
+    error_type = error.get('type', '')
+
+    if error_type == 'missing':
+        return f"Provide the required field '{location}'."
+
+    if error_type == 'extra_forbidden':
+        return f"Field '{location}' is not supported by the schema; remove it."
+
+    if error_type == 'value_error':
+        message = str(error.get('msg', 'Invalid value.')).removeprefix('Value error, ').rstrip('.')
+        return f"{field}: {message}."
+
+    if error_type in _LIMIT_HINTS:
+        ctx_key, template = _LIMIT_HINTS[error_type]
+        ctx = error.get('ctx') or {}
+        return f"{field}: {template.format(ctx.get(ctx_key))}"
+
+    if error_type in _TYPE_HINTS:
+        return f"{field}: {_TYPE_HINTS[error_type]}"
+
+    return f"{field}: the value does not match the {schema_label}."
+
+
+def validation_hint(
+        errors: Sequence[Mapping[str, Any]],
+        *,
+        root_label: str = 'Arguments',
+        schema_label: str = 'argument schema',
+        empty_hint: str = 'Correct the arguments according to the tool schema.',
+) -> str:
+    """
+    Convert Pydantic validation errors into a hint for the LLM.
+
+    ``root_label`` / ``schema_label`` / ``empty_hint`` default to tool-argument wording;
+    structured-output callers pass answer-oriented labels instead.
+    """
+    hints = [
+        _format_single_error(error, root_label=root_label, schema_label=schema_label)
+        for error in errors
+    ]
+
+    return '; '.join(hints) or empty_hint
 
 
 def extract_http_status_code(exc: BaseException, *, include_status_attr: bool = False) -> int | None:

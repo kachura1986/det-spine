@@ -11,7 +11,7 @@ This document defines the rules governing changes to the public API, YAML config
 * **Public Python API:**
   * all symbols exported in `det_spine.__all__`;
   * all symbols exported in the `__all__` lists of public subpackages (`det_spine.domain`, `det_spine.context`, `det_spine.tools`, `det_spine.tracing`, `det_spine.providers`, and `det_spine.runtime`);
-  * documented public classes and helpers in root modules (`det_spine.builder`, `det_spine.config`, `det_spine.runner`, and `det_spine.service`) as well as explicitly documented public runtime primitives such as `det_spine.runtime.toolset.ToolConcurrencyGate`.
+  * documented public classes and helpers in root modules (`det_spine.builder`, `det_spine.config`, `det_spine.runner`, and `det_spine.service`) as well as explicitly documented public runtime primitives such as `det_spine.runtime.gate.ToolConcurrencyGate` (also re-exported as `det_spine.runtime.toolset.ToolConcurrencyGate`).
 * **YAML Configuration (`agents.yaml`):** the field structure and validation rules of `AgentConfig` and its nested `frozen=True, extra='forbid'` Pydantic models.
 * **Versioned Data Schemas:**
   * the `AgentEvent` streaming wire contract, governed by `EVENT_SCHEMA_VERSION`;

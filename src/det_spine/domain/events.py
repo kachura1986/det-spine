@@ -74,7 +74,7 @@ class ToolFinishedEvent:
 
 @dataclass(frozen=True, slots=True)
 class PostconditionCheckedEvent:
-    """Zero-PII notification emitted after each postcondition verification attempt."""
+    """Zero-PII notification emitted after each ``output_schema`` or ``postcondition`` verification attempt."""
 
     run_id: str
     agent_name: str | None

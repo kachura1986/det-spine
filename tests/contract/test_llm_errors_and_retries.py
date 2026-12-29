@@ -192,7 +192,8 @@ async def test_record_llm_failure_hard_fails_without_retry_and_drops_answer(
 ) -> None:
     """Budget.record_llm failure terminates with LLM_ERROR, logs 'Failed to record LLM usage.', and never emits an unbilled answer."""
 
-    def _fail_record(self: Budget, in_tokens: int, out_tokens: int, cost: float) -> None:
+    def _fail_record(self: Budget, in_tokens: int, out_tokens: int, cost: float, **kwargs: Any) -> None:
+        del kwargs
         raise httpx2.ConnectError('usage store unavailable')
 
     monkeypatch.setattr(Budget, 'record_llm', _fail_record)
