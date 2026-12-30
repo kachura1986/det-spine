@@ -1,7 +1,7 @@
-"""Bounded transient LLM retry orchestration helpers for ``det_spine.runtime``.
+"""Bounded transient LLM retry orchestration helpers for `det_spine.runtime`.
 
-INTERNAL: this module is not part of the public ``det_spine`` API and is excluded from
-backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+INTERNAL: this module is not part of the public `det_spine` API and is excluded from
+backward-compatibility guarantees (see `docs/deprecation-policy.md`).
 """
 
 import asyncio
@@ -37,7 +37,7 @@ type RetryFailureKind = Literal['budget_exhausted', 'budget_time', 'llm_timeout'
 
 @dataclass(frozen=True, slots=True)
 class RetrySuccess[T]:
-    """Successful outcome returned by :func:`execute_with_retry`."""
+    """Successful outcome returned by `execute_with_retry`."""
 
     value: T
     latency_ms: int
@@ -45,7 +45,7 @@ class RetrySuccess[T]:
 
 @dataclass(frozen=True, slots=True)
 class RetryFailure:
-    """Terminal failure outcome returned by :func:`execute_with_retry`."""
+    """Terminal failure outcome returned by `execute_with_retry`."""
 
     kind: RetryFailureKind
     exc: Exception | None
@@ -53,7 +53,7 @@ class RetryFailure:
 
 
 def retry_backoff(remaining_seconds: float, settings: RetrySettings = DEFAULT_RETRY_SETTINGS) -> float:
-    """Return retry backoff in seconds, capped at ``remaining_seconds / 4``."""
+    """Return retry backoff in seconds, capped at `remaining_seconds / 4`."""
     return min(settings.backoff_seconds, remaining_seconds / 4)
 
 
@@ -87,21 +87,11 @@ async def execute_with_retry[T](
     """
     Execute a bounded async LLM operation with financially safe transient retries.
 
-    CONTRACT:
-    - Checks ``budget.remaining_seconds() > 0`` before invoking ``before_attempt`` so expiring during backoff sleep
-      never consumes an unstarted step and returns ``RetryFailure(kind='budget_exhausted', exc=None, latency_ms=0)``.
-      Supports both synchronous and async ``before_attempt`` hooks (re-checking remaining wall-clock budget after
-      awaiting an async hook).
-    - Propagates ``_RunnerAbort`` untouched without logging or retrying.
-    - Runs ``operation`` inside nested ``asyncio.timeout(remaining)`` and ``asyncio.timeout(request_timeout_seconds)``
-      scopes so overall run wall-clock expiry returns ``RetryFailure(kind='budget_time', ...)`` (even on coarse-grained
-      OS timers where ``budget.remaining_seconds()`` has not yet ticked to ``<= 0``), while a non-retryable
-      per-request/transport timeout while run wall-clock time remains returns ``RetryFailure(kind='llm_timeout', ...)``
-      without retrying.
-    - Classifies other exceptions via :func:`classify_pydantic_llm_error`; retries only up to
-      ``retry_settings.max_retries`` when ``kind == 'llm_transient'``, ``can_retry_extra()``
-      (if provided) is True, and :func:`has_retry_budget` allows it.
-    - Invokes ``on_retry(exc, latency_ms)`` before sleeping only after a retry has been approved.
+    CONTRACT: checks `budget.remaining_seconds() > 0` before `before_attempt` (sync or async) so expiring
+    during backoff never consumes an unstarted step (`kind='budget_exhausted'`); runs `operation` inside
+    nested `asyncio.timeout(remaining)` / `asyncio.timeout(request_timeout_seconds)` scopes separating
+    `budget_time` from `llm_timeout`; retries only `llm_transient` within `max_retries` when
+    `has_retry_budget` allows (see `docs/adr/0001-financially-safe-retries.md`).
     """
     for attempt in range(retry_settings.max_retries + 1):
         remaining = budget.remaining_seconds()

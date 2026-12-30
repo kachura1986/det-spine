@@ -1,18 +1,10 @@
 """
 Example 03: Research agent with strict budget limits and finalize_on_max_steps.
 
-Demonstrates:
-  1. Soft budget warning at 80% utilization (Budget.soft_warning() with max_steps=5),
-     injected as a trailing [observation] while keeping system_hash invariant across all regular steps.
-  2. Graceful degradation via finalize_after_max_steps (Finalization.LLM on BUDGET_STEPS).
-  3. Deterministic fallback (Finalization.FALLBACK -> last_tool_ok) when finalization fails.
+Demonstrates: 80% `Budget.soft_warning()` injection, `Finalization.LLM` on `BUDGET_STEPS`,
+and deterministic `Finalization.FALLBACK` when finalization fails.
 
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name
-  OPENAI_BASE_URL  - optional base URL for Responses API-compatible endpoints (for
-                     /v1/chat/completions-only gateways like vLLM, Ollama, TGI, or Mistral,
-                     swap create_openai_responses_model to create_openai_chat_model)
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL).
 
 Run:
   uv run python examples/03_budget_finalization.py
@@ -147,7 +139,8 @@ class FailOnFinalizeModel(WrapperModel):
             model_settings: PydanticModelSettings | None,
             model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
-        # finalize_after_max_steps always calls request(..., ModelRequestParameters(function_tools=[], ...)).
+        # finalize_after_max_steps always calls request(..., ModelRequestParameters(function_tools=[], ...))
+        # because this agent's only tool is fetch_report and finalization strips all function tools.
         # Simulate a fatal provider failure specifically during finalization.
         if not model_request_parameters.function_tools:
             raise RuntimeError("Simulated provider outage during finalization")

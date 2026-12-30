@@ -44,7 +44,7 @@ class _RateLimitedToolError(Exception):
 
 
 def _has_tool_retry_feedback(messages: Sequence[ModelMessage]) -> bool:
-    """Return True if ``messages`` contains a RetryFeedbackPart or retried ToolReturnPart."""
+    """Return True if `messages` contains a RetryFeedbackPart or retried ToolReturnPart."""
     return any(
         isinstance(part, RetryFeedbackPart)
         or (isinstance(part, ToolReturnPart) and getattr(part, 'outcome', None) == 'retried')

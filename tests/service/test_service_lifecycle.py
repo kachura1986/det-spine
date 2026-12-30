@@ -88,7 +88,7 @@ async def test_service_forwards_configuration_to_task_and_trace(tmp_path):
 
 @pytest.mark.parametrize("agent_name", [None, "classifier_agent"])
 async def test_agent_name_propagated_to_trace(service_kwargs, agent_name):
-    """agent_name (default None) reaches Trace.agent_name; runner sees an open Trace and AgentService closes it via ``with trace:`` without ResourceWarning."""
+    """agent_name (default None) reaches Trace.agent_name; runner sees an open Trace and AgentService closes it via `with trace:` without ResourceWarning."""
     seen_closed_inside: list[bool] = []
 
     async def _observing_hook(*, task: Task, trace: Trace) -> AgentResult:

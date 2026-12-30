@@ -16,13 +16,13 @@ LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES: Final[int] = 1 * 1024 * 1024  # 1 MiB
 
 
 def _is_native_multimodal_item(item: Any) -> bool:
-    """Return True if ``item`` is a native PydanticAI ``ImageUrl`` or ``BinaryContent`` instance."""
+    """Return True if `item` is a native PydanticAI `ImageUrl` or `BinaryContent` instance."""
     cls = type(item)
     return cls.__name__ in ('ImageUrl', 'BinaryContent') and cls.__module__.startswith('pydantic_ai.')
 
 
 def _buffer_nbytes(data: Any) -> int:
-    """Return the byte size of a binary buffer, using ``.nbytes`` for ``memoryview``."""
+    """Return the byte size of a binary buffer, using `.nbytes` for `memoryview`."""
     if isinstance(data, memoryview):
         return data.nbytes
     if isinstance(data, (bytes, bytearray)):
@@ -32,7 +32,7 @@ def _buffer_nbytes(data: Any) -> int:
 
 
 def _count_trailing_base64_padding(text: str, start: int, end: int) -> int:
-    """Count up to two trailing Base64 ``'='`` padding markers (literal or percent-encoded), skipping ASCII whitespace."""
+    """Count up to two trailing Base64 `'='` padding markers (literal or percent-encoded), skipping ASCII whitespace."""
     pad_count = 0
     idx = end - 1
     while idx >= start and pad_count < 2:
@@ -63,17 +63,7 @@ def _count_trailing_base64_padding(text: str, start: int, end: int) -> int:
 
 
 def _estimate_data_uri_bytes(url: str) -> int:
-    """
-    Return the decoded byte length of an inline ``data:`` URI in O(n) time and O(1) extra memory.
-
-    CONTRACT: for ``;base64,`` payloads, strips all 6 ASCII whitespace kinds (literal and percent-encoded) and
-    subtracts at most two trailing ``'='`` / ``%3D`` padding characters from the right edge so non-final or
-    excessive padding characters can never underestimate decoded size. For non-Base64 text payloads, preserves
-    trailing payload whitespace and accounts for UTF-8 multibyte characters and ``%XX`` escapes.
-
-    Raises:
-        ValueError: If a ``data:`` URI is missing the required ``','`` payload separator.
-    """
+    """Return the decoded byte length of an inline `data:` URI in O(n) time and O(1) extra memory."""
     stripped = url.lstrip()
     if len(stripped) < 5 or stripped[:5].lower() != 'data:':
         return 0
@@ -126,15 +116,9 @@ def _estimate_data_uri_bytes(url: str) -> int:
 
 def parse_user_content_mapping(item: Mapping[str, Any]) -> tuple[Literal['text', 'image_url'], str]:
     """
-    Validate and extract a canonical ``(kind, value)`` pair from a multimodal user content mapping.
-
-    CONTRACT: single source of truth shared between domain validation (:func:`validate_initial_messages`)
-    and runtime adaptation (``adapt_initial_messages``). Accepts ``{'type': 'text', 'text': str | None}``
-    and ``{'type': 'image_url', 'image_url': str | {'url': str}}`` with a non-empty URL string.
-
-    Raises:
-        ValueError: If ``type`` is unsupported, ``text`` is not a string/``None``, or ``image_url`` lacks
-            a non-empty string URL.
+    Validate and extract a canonical `(kind, value)` pair from a multimodal user content mapping.
+    Single source of truth shared by `validate_initial_messages` and runtime adaptation; see
+    `snapshot_initial_messages_async` invariants for accepted shapes.
     """
     item_type = item.get('type')
     if item_type == 'text':
@@ -178,18 +162,8 @@ def project_initial_messages_for_sizing(
         max_attachment_bytes: int | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Validate ``messages`` and project them into canonical sizing dicts without copying buffers or hashing payloads.
-
-    CONTRACT: SDK-free single source of truth for pre-flight context sizing. Validates message structure and
-    optional ``max_attachment_bytes`` via :func:`_inspect_initial_messages` (``collect_mutable=False``) without
-    deep-copying binary buffers or computing SHA-256 digests. Projects strings, lists/tuples, OpenAI-style
-    ``'text'`` / ``'image_url'`` mappings, and native PydanticAI ``ImageUrl`` / ``BinaryContent`` instances
-    (detected via :func:`_is_native_multimodal_item` without importing ``pydantic_ai``) into the exact dict
-    layout expected by ``estimate_message_size()`` and ``count_message_multimodal_parts()``.
-
-    Raises:
-        ValueError: If ``max_attachment_bytes`` is invalid or ``messages`` fails structural or byte-limit
-            validation per :func:`validate_initial_messages`.
+    Validate `messages` and project them into canonical sizing dicts without copying buffers or hashing payloads.
+    SDK-free sizing projection; structural and byte-limit rules match `validate_initial_messages`.
     """
     _inspect_initial_messages(
         messages,
@@ -229,7 +203,7 @@ def _deep_snapshot(
         _frozen_buffers: Mapping[int, bytes] | None = None,
         _defer_buffers: Mapping[int, bytearray | memoryview] | None = None,
 ) -> Any:
-    """Recursively snapshot nested containers, freezing (or deferring) ``bytearray``/``memoryview`` and rejecting cycles."""
+    """Recursively snapshot nested containers, freezing (or deferring) `bytearray`/`memoryview` and rejecting cycles."""
     if value is None or isinstance(value, (str, bytes, int, float, bool)):
         return value
 
@@ -299,7 +273,7 @@ def _snapshot_native_multimodal_item(
         frozen_buffers: Mapping[int, bytes] | None = None,
         defer_buffers: Mapping[int, bytearray | memoryview] | None = None,
 ) -> Any:
-    """Snapshot a native PydanticAI multimodal object, freezing (or deferring) mutable binary buffers and ``vendor_metadata``."""
+    """Snapshot a native PydanticAI multimodal object, freezing (or deferring) mutable binary buffers and `vendor_metadata`."""
     raw_data = getattr(item, 'data', None)
     vendor_metadata = getattr(item, 'vendor_metadata', None)
 
@@ -356,7 +330,7 @@ def _snapshot_native_multimodal_item(
 
 
 def _validate_and_measure_user_content_item(item: Any) -> int:
-    """Validate a single multimodal user ``content`` item and return its attachment byte size."""
+    """Validate a single multimodal user `content` item and return its attachment byte size."""
     if isinstance(item, str):
         return 0
 
@@ -388,7 +362,7 @@ def _collect_mutable_buffers(
         _active: set[int] | None = None,
         _seen: set[int] | None = None,
 ) -> None:
-    """Collect mutable ``bytearray``/``memoryview`` instances while rejecting cyclic containers."""
+    """Collect mutable `bytearray`/`memoryview` instances while rejecting cyclic containers."""
     if value is None or isinstance(value, (str, bytes, int, float, bool)):
         return
 
@@ -509,7 +483,7 @@ def _collect_offload_buffers(
         max_attachment_bytes: int | None,
         to_thread_threshold_bytes: int,
 ) -> dict[int, bytearray | memoryview] | None:
-    """Validate ``messages`` and return mutable buffers iff their cumulative size reaches ``to_thread_threshold_bytes``."""
+    """Validate `messages` and return mutable buffers iff their cumulative size reaches `to_thread_threshold_bytes`."""
     validate_positive_int(to_thread_threshold_bytes, label='to_thread_threshold_bytes')
     mutable_buffers = _inspect_initial_messages(
         messages,
@@ -529,7 +503,7 @@ def _snapshot_user_content_item(
         frozen_buffers: Mapping[int, bytes] | None = None,
         defer_buffers: Mapping[int, bytearray | memoryview] | None = None,
 ) -> Any:
-    """Snapshot a single already-validated item inside a multimodal user ``content`` sequence."""
+    """Snapshot a single already-validated item inside a multimodal user `content` sequence."""
     if isinstance(item, str):
         return item
 
@@ -553,7 +527,7 @@ def _snapshot_messages(
         frozen_buffers: Mapping[int, bytes] | None = None,
         defer_buffers: Mapping[int, bytearray | memoryview] | None = None,
 ) -> list[dict[str, Any]]:
-    """Deep-snapshot already-validated ``messages``, reusing pre-frozen or deferring large mutable buffers."""
+    """Deep-snapshot already-validated `messages`, reusing pre-frozen or deferring large mutable buffers."""
     validated: list[dict[str, Any]] = []
     for msg in messages:
         role = msg.get('role')
@@ -585,7 +559,7 @@ def _snapshot_messages(
 
 
 def _freeze_mutable_buffers(buffers: list[tuple[int, bytearray | memoryview]]) -> dict[int, bytes]:
-    """Materialize collected mutable buffers into immutable ``bytes`` objects."""
+    """Materialize collected mutable buffers into immutable `bytes` objects."""
     return {
         buf_id: (buf.tobytes() if isinstance(buf, memoryview) else bytes(buf))
         for buf_id, buf in buffers
@@ -619,7 +593,7 @@ def _replace_frozen_buffers(
         *,
         _memo: dict[int, Any] | None = None,
 ) -> Any:
-    """Replace deferred mutable ``bytearray``/``memoryview`` references with pre-frozen immutable ``bytes``."""
+    """Replace deferred mutable `bytearray`/`memoryview` references with pre-frozen immutable `bytes`."""
     if value is None or isinstance(value, (str, bytes, int, float, bool)):
         return value
 
@@ -691,20 +665,17 @@ def _replace_frozen_buffers(
 @dataclasses.dataclass(frozen=True, slots=True)
 class StagedMessagesSnapshot:
     """
-    Two-phase initial-message snapshot produced by :func:`stage_initial_messages`.
-
-    CONTRACT: ``messages`` has all non-binary containers and ``vendor_metadata`` deep-snapshotted synchronously.
-    ``deferred_buffers`` is empty when mutable buffers were frozen synchronously, or holds all mutable
-    ``bytearray`` / ``memoryview`` buffers awaiting worker-thread materialization in :meth:`finalize_async`
-    (see :func:`snapshot_initial_messages_async` for offload-threshold, GIL, cancellation-drain, and
-    buffer-ownership invariants).
+    Two-phase initial-message snapshot produced by `stage_initial_messages`.
+    `messages` has non-binary containers deep-snapshotted synchronously; `deferred_buffers` holds
+    mutable buffers awaiting worker-thread materialization in `finalize_async` (see
+    `snapshot_initial_messages_async` for offload and buffer-ownership invariants).
     """
 
     messages: list[dict[str, Any]]
     deferred_buffers: tuple[tuple[int, bytearray | memoryview], ...] = ()
 
     async def finalize_async(self) -> list[dict[str, Any]]:
-        """Freeze any deferred mutable buffers via ``asyncio.to_thread()`` and return final history."""
+        """Freeze any deferred mutable buffers via `asyncio.to_thread()` and return final history."""
         if not self.deferred_buffers:
             return self.messages
 
@@ -726,18 +697,8 @@ def stage_initial_messages(
 ) -> StagedMessagesSnapshot:
     """
     Synchronously validate and deep-snapshot non-binary message structures for two-phase buffer freezing.
-
-    CONTRACT: used by synchronous entrypoints such as :meth:`~det_spine.service.AgentService.stream` to validate
-    inputs per :func:`validate_initial_messages` and fix all non-binary containers (message dicts, multimodal
-    mappings/lists, ``vendor_metadata``) immediately. Follows the offload-threshold, worker-thread/GIL,
-    cancellation-drain, and buffer-ownership invariants of :func:`snapshot_initial_messages_async`, except that
-    offloaded mutable buffers (including smaller ones in the same payload) are deferred to
-    :meth:`StagedMessagesSnapshot.finalize_async` — callers MUST NOT mutate those source buffers until
-    :meth:`StagedMessagesSnapshot.finalize_async` completes.
-
-    Raises:
-        ValueError: If ``max_attachment_bytes`` or ``to_thread_threshold_bytes`` is not a positive ``int``, or if
-            ``messages`` fails validation or exceeds ``max_attachment_bytes`` per :func:`validate_initial_messages`.
+    Follows the offload-threshold and buffer-ownership invariants of `snapshot_initial_messages_async`;
+    callers MUST NOT mutate deferred source buffers until `StagedMessagesSnapshot.finalize_async` completes.
     """
     offload_buffers = _collect_offload_buffers(
         messages,
@@ -790,28 +751,15 @@ def validate_initial_messages(
     """
     Validate (and optionally deep-snapshot) starting conversation history fail-fast.
 
-    CONTRACT: single source of truth for starting-message structure, multimodal item acceptance, pre-copy attachment
-    byte accounting, and synchronous snapshotting. Requires a non-empty sequence of mappings with ``role`` in
-    ``('user', 'assistant')``, ``content`` of type ``str | None`` for assistant messages, and ``str | None`` or a
-    valid multimodal sequence (``str``, OpenAI-style ``'text'`` / ``'image_url'`` mappings per
-    :func:`parse_user_content_mapping`, or native ``pydantic_ai.messages.ImageUrl`` / ``BinaryContent`` instances;
-    rejecting raw ``bytes``/``bytearray``/``memoryview``, scalars, and bare mappings) for user messages. Inline
-    ``data:`` URIs in ``image_url`` / ``ImageUrl`` must include a ``','`` payload separator (malformed ``data:`` URIs
-    raise ``ValueError``). When ``max_attachment_bytes`` is not ``None``, enforces a cumulative byte ceiling across
-    all ``BinaryContent`` buffers (``data.nbytes`` for ``memoryview``; ``len(data)`` for ``bytes``/``bytearray``) and
-    decoded inline ``data:`` URIs (computed in O(n) time and O(1) extra memory without allocating a decoded buffer
-    for ``;base64,`` payloads; external ``http(s)://`` URLs are not counted) BEFORE any copying occurs. When
-    ``snapshot=True`` (default), returns a deep-snapshotted copy of nested multimodal lists, mappings,
-    ``vendor_metadata``, and mutable binary buffers (``bytearray`` / ``memoryview`` frozen to ``bytes``; zero-copy
-    fast path for immutable ``bytes`` on ``BinaryContent`` without ``vendor_metadata`` skips ``copy.deepcopy``),
-    rejecting cyclic structures fail-fast. When ``snapshot=False``, validates message structure and attachment byte
-    limits in place without copying and returns ``None``.
-
-    Raises:
-        ValueError: If ``max_attachment_bytes`` is invalid, ``messages`` is empty, contains a non-mapping entry, an
-            unsupported role, an invalid top-level ``content`` type, an invalid/unsupported multimodal content item
-            (including a malformed ``data:`` URI), exceeds ``max_attachment_bytes``, or (when ``snapshot=True``)
-            contains a cyclic structure.
+    CONTRACT: single source of truth for starting-message structure, multimodal item acceptance,
+    pre-copy attachment byte accounting, and synchronous snapshotting. Requires a non-empty sequence
+    of `'user'`/`'assistant'` mappings; user content accepts `str | None`, multimodal sequences
+    (`'text'`/`'image_url'` mappings per `parse_user_content_mapping`, native `ImageUrl` /
+    `BinaryContent`), rejecting raw `bytes`/`bytearray`/`memoryview` and bare mappings.
+    `max_attachment_bytes` enforces a cumulative ceiling across `BinaryContent` buffers and decoded
+    inline `data:` URIs BEFORE any copying; `snapshot=True` returns a deep-snapshotted copy
+    (mutable buffers frozen to `bytes`, zero-copy fast path for immutable `bytes`), rejecting
+    cyclic structures fail-fast.
     """
     _inspect_initial_messages(
         messages,
@@ -832,27 +780,13 @@ async def snapshot_initial_messages_async(
 ) -> list[dict[str, Any]]:
     """
     Validate and deep-snapshot starting conversation history, offloading mutable buffer copies when cumulative size
-    reaches ``to_thread_threshold_bytes``.
+    reaches `to_thread_threshold_bytes`.
 
-    CONTRACT: single source of truth for async mutable-buffer offloading and buffer-ownership invariants. Validates
-    ``to_thread_threshold_bytes``, message structure, and ``max_attachment_bytes`` synchronously per
-    :func:`validate_initial_messages` BEFORE copying or offloading. When the cumulative size of all mutable
-    ``bytearray`` / ``memoryview`` buffers is below ``to_thread_threshold_bytes``, all mutable buffers are frozen
-    synchronously; once the cumulative size reaches ``to_thread_threshold_bytes`` (default
-    ``LARGE_MUTABLE_BUFFER_THRESHOLD_BYTES``, 1 MiB), all of them are materialized to immutable ``bytes`` via
-    ``asyncio.to_thread(...)`` so Python wrapper overhead runs off the current event-loop step (note: in standard
-    CPython with the GIL, ``bytes(bytearray)`` / ``memoryview.tobytes()`` still holds the GIL during the C memory copy;
-    under the default ``<= 20 MiB`` cap this takes only a few milliseconds, whereas with ``max_attachment_bytes=None``
-    and multi-hundred-MiB payloads under high concurrency, pass immutable ``bytes`` to use the zero-copy fast path).
-    If the calling coroutine is cancelled while the worker thread is copying buffers, ``asyncio.shield`` waits for the
-    worker thread to finish reading source buffers before re-raising ``asyncio.CancelledError``. Buffer ownership
-    invariant: callers MUST NOT concurrently mutate source ``bytearray`` / ``memoryview`` buffers until
-    ``snapshot_initial_messages_async`` returns — neither from other OS threads nor from concurrent coroutines running
-    on the same event loop.
-
-    Raises:
-        ValueError: If ``max_attachment_bytes`` or ``to_thread_threshold_bytes`` is not a positive ``int``, or if
-            ``messages`` fails validation or exceeds ``max_attachment_bytes`` per :func:`validate_initial_messages`.
+    CONTRACT: validates structure and `max_attachment_bytes` synchronously BEFORE copying; buffers below
+    `to_thread_threshold_bytes` freeze synchronously, larger payloads materialize via `asyncio.to_thread`
+    (GIL still held during the C copy — see `docs/manual.md#binary-attachment-limits-taskcreate_async--asyncioto_thread-buffer-ownership`).
+    On cancellation `asyncio.shield` waits for the worker to finish reading source buffers before re-raising;
+    callers MUST NOT mutate source `bytearray`/`memoryview` buffers until this returns.
     """
     offload_buffers = _collect_offload_buffers(
         messages,

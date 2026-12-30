@@ -63,7 +63,7 @@ from det_spine.service import AgentService
 
 @dataclass(frozen=True)
 class _StrMessage:
-    """Narrow covariant Message implementation with ``content: str``."""
+    """Narrow covariant Message implementation with `content: str`."""
 
     role: Literal["user"]
     content: str
@@ -743,7 +743,7 @@ async def test_service_run_offloads_large_mutable_bytearray_to_thread(
 
 
 async def test_messages_snapshotted_before_semaphore_acquisition(service_kwargs):
-    """Caller mutations to ``messages`` while queued on the semaphore do not affect the run."""
+    """Caller mutations to `messages` while queued on the semaphore do not affect the run."""
     first_entered = asyncio.Event()
     gate = asyncio.Event()
     call_index = 0
@@ -766,10 +766,10 @@ async def test_messages_snapshotted_before_semaphore_acquisition(service_kwargs)
     queued_messages = [user_msg(role="user", content="initial")]
     second = asyncio.create_task(service.run(queued_messages))
 
-    # Let ``second`` run validation + snapshot and suspend on ``self._semaphore``.
+    # Let `second` run validation + snapshot and suspend on `self._semaphore`.
     await asyncio.sleep(0)
 
-    # Mutate both the list and the message item while ``second`` is waiting for a slot.
+    # Mutate both the list and the message item while `second` is waiting for a slot.
     queued_messages[0].content = "mutated"
     queued_messages.append(user_msg(role="system", content="injected"))
 

@@ -11,7 +11,7 @@ def ensure_system_instructions(
         *,
         force: bool = False,
 ) -> list[ModelMessage]:
-    """Guarantee ``system_prompt`` is attached to the latest ``ModelRequest``; overwrite when ``force`` is True."""
+    """Guarantee `system_prompt` is attached to the latest `ModelRequest`; overwrite when `force` is True."""
     if not system_prompt:
         return messages
 
@@ -39,17 +39,15 @@ def ensure_system_instructions(
 
 
 def _system_part_key(part: SystemPromptPart) -> tuple[str, Any]:
-    """Return a deduplication key for ``SystemPromptPart`` based on content and dynamic ref."""
+    """Return a deduplication key for `SystemPromptPart` based on content and dynamic ref."""
     return part.content, getattr(part, 'dynamic_ref', None)
 
 
 def _preserve_system_prompt_parts(original: Sequence[ModelMessage], kept: list[ModelMessage]) -> list[ModelMessage]:
     """
-    Keep the latest ``SystemPromptPart`` per distinct key without multiplying stale copies.
-
-    CONTRACT: operates solely on part types and metadata (no string heuristics). If ``original`` contained no
-    ``SystemPromptPart``, returns ``kept`` unchanged. If all ``SystemPromptPart``s lived in dropped middle turns,
-    attaches the latest one to the first kept ``ModelRequest`` so system prompt metadata is preserved idempotently.
+    Keep the latest `SystemPromptPart` per distinct key without multiplying stale copies.
+    Operates on part types/metadata only; re-attaches the latest part to the first kept
+    `ModelRequest` when all system parts lived in dropped middle turns.
     """
     latest_sys_part: SystemPromptPart | None = None
     for msg in original:

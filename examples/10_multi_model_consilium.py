@@ -1,33 +1,13 @@
 """
-Example 10: Cascading multi-model consilium with YAML config, prefix routing, RUB tariffs, and traffic-light verdict.
+Example 10: Cascading multi-model consilium with YAML config, prefix routing, USD tariffs, and traffic-light verdict.
 
-Demonstrates:
-  1. Loading a multi-family consilium (primary_extractor, secondary_extractor, arbiter) from
-     examples/10_consilium.yaml via build_agent_services_from_yaml().
-  2. Prefix-based model routing (`<route>::<model>`) inside model_factory using
-     create_openai_chat_model(..., profile=...) while omitting `provider` in YAML so
-     infer_provider() recognizes OpenAIChatModel as 'openai' and preserves HTTP 429 retries
-     (the model suffix after `<route>::` in YAML is illustrative and is overridden in
-     model_factory by MODEL_NAME / SECONDARY_MODEL_NAME / ARBITER_MODEL_NAME).
-  3. Per-family concurrency isolation via `agent_semaphores` (distinct from global `semaphore`),
-     fail-closed token accounting (`strict_usage=True`), and RUB-denominated TariffRates / BudgetLimits.
-  4. Deterministic convergence scoring and traffic-light routing:
-     - GREEN  (unanimous primary + secondary, verified): auto-publish and skip the expensive arbiter.
-     - YELLOW (primary vs. secondary disagreement resolved by arbiter): route to sampled QA.
-     - RED    (no consensus across all three models or unverified failure): escalate to manual review.
+Demonstrates: `10_consilium.yaml` via `build_agent_services_from_yaml`, `<route>::<model>` prefix
+routing with `create_openai_chat_model`, per-family `agent_semaphores`, `strict_usage=True`, and
+GREEN/YELLOW/RED convergence routing.
 
-Environment variables:
-  OPENAI_API_KEY                - required default API key
-  MODEL_NAME                    - required default model name (used as fallback across all routes)
-  OPENAI_BASE_URL               - optional default Chat Completions-compatible base URL
-  SECONDARY_MODEL_NAME          - optional dedicated model for the secondary family route
-  SECONDARY_API_KEY             - optional dedicated API key for the secondary family route
-  SECONDARY_BASE_URL            - optional dedicated base URL for the secondary family route
-  SECONDARY_LEGACY_MAX_TOKENS   - optional ('1'/'true'/'yes') to send legacy max_tokens via OpenAIModelProfile
-                                  (also enabled automatically whenever SECONDARY_BASE_URL is set)
-  ARBITER_MODEL_NAME            - optional dedicated model for the arbiter route
-  ARBITER_API_KEY               - optional dedicated API key for the arbiter route
-  ARBITER_BASE_URL              - optional dedicated base URL for the arbiter route
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL);
+SECONDARY_MODEL_NAME / SECONDARY_API_KEY / SECONDARY_BASE_URL / SECONDARY_LEGACY_MAX_TOKENS and
+ARBITER_MODEL_NAME / ARBITER_API_KEY / ARBITER_BASE_URL - optional per-family overrides.
 
 Run:
   uv run python examples/10_multi_model_consilium.py
@@ -47,7 +27,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from openai import AsyncOpenAI
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.wrapper import WrapperModel
@@ -106,7 +86,7 @@ class ConsiliumVerdict:
     convergence: float
     arbiter_invoked: bool
     accepted_spec: ExtractedSpec | None
-    total_cost_rub: float
+    total_cost_usd: float
     action: str
     notes: str
 
@@ -136,18 +116,6 @@ class OverrideTextForMarkerModel(WrapperModel):
         return response
 
 
-def check_strict_spec_json(answer: str) -> tuple[bool, str]:
-    """Synchronous postcondition ensuring each consilium member outputs strict valid JSON."""
-    try:
-        ExtractedSpec.model_validate_json(answer)
-    except ValidationError as exc:
-        return False, (
-            "Return strictly a raw JSON object with voltage_v (int), power_w (int), "
-            f"ip_rating ('IPXX'), and material (lowercase string). Error: {exc.errors(include_url=False)}"
-        )
-    return True, "ok"
-
-
 def parse_model_route(prefixed_model_name: str) -> tuple[str, str]:
     """
     Split '<route>::<model>' from 10_consilium.yaml into (route_key, model_suffix).
@@ -165,9 +133,9 @@ def parse_model_route(prefixed_model_name: str) -> tuple[str, str]:
 
 def _parse_verified_spec(result: AgentResult) -> ExtractedSpec | None:
     """Accept an extractor output only when the AgentResult invariant guarantees verified=True."""
-    if not result.verified or not result.answer:
+    if not result.verified or result.data is None:
         return None
-    return ExtractedSpec.model_validate_json(result.answer)
+    return ExtractedSpec.model_validate(result.data)
 
 
 def compute_traffic_light(
@@ -182,7 +150,7 @@ def compute_traffic_light(
     secondary_spec = _parse_verified_spec(secondary_res)
     arbiter_spec = _parse_verified_spec(arbiter_res) if arbiter_res is not None else None
 
-    total_cost_rub = round(
+    total_cost_usd = round(
         primary_res.cost + secondary_res.cost + (arbiter_res.cost if arbiter_res is not None else 0.0),
         6,
     )
@@ -195,7 +163,7 @@ def compute_traffic_light(
                 convergence=1.0,
                 arbiter_invoked=False,
                 accepted_spec=primary_spec,
-                total_cost_rub=total_cost_rub,
+                total_cost_usd=total_cost_usd,
                 action="auto_publish",
                 notes="Primary and secondary models agreed unanimously; arbiter skipped.",
             )
@@ -215,19 +183,18 @@ def compute_traffic_light(
                 convergence=convergence,
                 arbiter_invoked=True,
                 accepted_spec=arbiter_spec,
-                total_cost_rub=total_cost_rub,
+                total_cost_usd=total_cost_usd,
                 action="sampled_qa",
                 notes="Primary/secondary disagreement resolved by arbiter (2/3 majority).",
             )
 
-    # No verified majority or unverified/failed model responses
     return ConsiliumVerdict(
         sku_id=sku_id,
         color=TrafficLight.RED,
         convergence=round(1.0 / max(len(votes), 1), 2) if votes else 0.0,
         arbiter_invoked=arbiter_res is not None,
         accepted_spec=None,
-        total_cost_rub=total_cost_rub,
+        total_cost_usd=total_cost_usd,
         action="manual_review",
         notes=(
             f"No consensus (primary={primary_res.reason.value}, "
@@ -316,7 +283,7 @@ def print_verdict(verdict: ConsiliumVerdict) -> None:
     print(
         f"SKU: {verdict.sku_id} | LIGHT: {verdict.color.value.upper()} | "
         f"convergence={verdict.convergence:.2f} | arbiter_invoked={verdict.arbiter_invoked} | "
-        f"cost={verdict.total_cost_rub:.6f} RUB | action={verdict.action}"
+        f"cost=${verdict.total_cost_usd:.6f} | action={verdict.action}"
     )
     print(f"Notes: {verdict.notes}")
     if verdict.accepted_spec is not None:
@@ -464,7 +431,7 @@ async def main() -> None:
                     config_path,
                     model_factory=model_factory,
                     trace_writer=trace_writer,
-                    postconditions={"strict_spec_json": check_strict_spec_json},
+                    output_schemas={"extracted_spec": ExtractedSpec},
                     semaphore=global_semaphore,
                     agent_semaphores=agent_semaphores,
                     queue_timeout_seconds=15.0,
@@ -491,9 +458,9 @@ async def main() -> None:
         assert verdicts[2].color is TrafficLight.RED
         assert verdicts[2].arbiter_invoked is True
 
-        grand_total_rub = sum(v.total_cost_rub for v in verdicts)
+        grand_total_usd = sum(v.total_cost_usd for v in verdicts)
         print("=" * 76)
-        print(f"Consilium completed ({len(verdicts)} SKUs) | Total cost: {grand_total_rub:.6f} RUB")
+        print(f"Consilium completed ({len(verdicts)} SKUs) | Total cost: ${grand_total_usd:.6f}")
 
 
 if __name__ == "__main__":

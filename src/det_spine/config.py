@@ -22,7 +22,7 @@ from .tools import TemporaryFailureLogLevel
 
 
 def _validate_non_empty_str(value: str, *, field_name: str, suffix: str = '') -> str:
-    """Ensure ``value`` is not empty or whitespace-only, returning it verbatim."""
+    """Ensure `value` is not empty or whitespace-only, returning it verbatim."""
     if not value.strip():
         raise ValueError(f'{field_name} must not be empty or whitespace-only{suffix}')
 
@@ -30,7 +30,7 @@ def _validate_non_empty_str(value: str, *, field_name: str, suffix: str = '') ->
 
 
 def _validate_unique_names(values: tuple[str, ...], *, field_name: str) -> tuple[str, ...]:
-    """Ensure every name in ``values`` is non-empty and unique."""
+    """Ensure every name in `values` is non-empty and unique."""
     if any(not name.strip() for name in values):
         raise ValueError(f'{field_name} must contain non-empty names')
 
@@ -41,7 +41,7 @@ def _validate_unique_names(values: tuple[str, ...], *, field_name: str) -> tuple
 
 
 def _validate_extra_body(value: Any) -> dict[str, Any]:
-    """Validate that ``extra_body`` is an acyclic, strictly JSON-serializable dict with ``str`` keys."""
+    """Validate that `extra_body` is an acyclic, strictly JSON-serializable dict with `str` keys."""
     if not isinstance(value, dict):
         raise ValueError(f'extra_body must be a dict or None; got {type(value).__name__}.')
 
@@ -93,16 +93,9 @@ class ModelSettings(BaseModel):
     """
     Per-agent LLM model settings.
 
-    CONTRACT: ``provider`` is not normalized (``.strip()`` / ``.lower()`` are not applied) and is not validated
-    against supported providers — per-agent ``provider`` takes precedence over the global ``provider`` passed to
-    :func:`~det_spine.builder.build_agent_services`, and any explicit non-``None`` value other than ``'openai'``
-    disables HTTP 429 retries (when ``provider=None``, the agent inherits the global ``provider`` or falls back to
-    :func:`~det_spine.runtime.models.infer_provider`; see :func:`~det_spine.builder.build_agent_services` for startup
-    warning behavior and :func:`~det_spine.runtime.output.extract_response_usage` for ``strict_usage`` fail-closed
-    semantics). ``parallel_tool_calls`` requires a strict ``bool | None``; ``seed`` requires a strict ``int | None``
-    (rejecting ``bool`` and ``float``) and is supported only on Chat Completions (rejected fail-fast by
-    :func:`~det_spine.runtime.models.create_openai_responses_model`); ``extra_body`` requires an acyclic, strictly
-    JSON-serializable ``dict`` with strict ``str`` keys (no ``NaN``/``Infinity``) and is stored as a deep copy.
+    CONTRACT: `provider` is not normalized (`.strip()` / `.lower()` are not applied) and is not validated
+    against supported providers — per-agent `provider` takes precedence over the global `provider` passed to
+    `build_agent_services`; see `docs/manual.md#providers-retries--fail-closed-guardrails`.
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -242,13 +235,13 @@ class ToolSettings(BaseModel):
 
 class AgentConfig(BaseModel):
     """
-    Immutable per-agent configuration for :func:`~det_spine.builder.build_agent_services` (constructed directly in
-    Python or loaded from YAML via :func:`load_agent_configs` / :func:`~det_spine.builder.build_agent_services_from_yaml`).
+    Immutable per-agent configuration for `build_agent_services` (constructed directly in Python or loaded
+    from YAML via `load_agent_configs` / `build_agent_services_from_yaml`).
 
-    Name existence for ``tools``, ``toolsets``, ``postcondition``, and ``output_schema`` is validated by the
-    composition root, which owns the catalogs. YAML trap for ``tools``: ``tools:`` with an empty value or
-    ``tools: null`` yields the full catalog (``None``), while disabling native tools requires a strict empty
-    list ``tools: []``.
+    Name existence for `tools`, `toolsets`, `postcondition`, and `output_schema` is validated by the
+    composition root, which owns the catalogs. YAML trap for `tools`: `tools:` with an empty value or
+    `tools: null` yields the full catalog (`None`), while disabling native tools requires a strict empty
+    list `tools: []`.
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -285,15 +278,17 @@ class AgentConfig(BaseModel):
     postcondition: str | None = Field(
         default=None,
         description=(
-            "Optional name of the final-answer postcondition verifier for this agent; "
-            "None runs without verification (done_unverified)."
+            "Optional catalog name of the domain postcondition verifier for this agent "
+            "(see AgentService.run for per-run UNSET/None/override semantics); "
+            "None disables the postcondition verifier (runs finish as done_unverified when output_schema is also None)."
         ),
     )
     output_schema: str | None = Field(
         default=None,
         description=(
-            "Optional name of the final-answer structured output schema from the output_schemas catalog; "
-            "None runs without schema verification."
+            "Optional catalog name of the structured output schema for this agent "
+            "(see AgentService.run for per-run UNSET/None/override semantics); "
+            "None disables schema verification."
         ),
     )
     max_concurrent_runs: int | None = Field(

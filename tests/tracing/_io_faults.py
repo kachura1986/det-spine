@@ -15,7 +15,7 @@ from det_spine.tracing import MAX_FILE_BYTES
 
 
 def _resolve_path(path: Path) -> Path:
-    """Resolve symlinks and normalize ``path`` without invoking ``Path.stat()``."""
+    """Resolve symlinks and normalize `path` without invoking `Path.stat()`."""
     return Path(os.path.realpath(path))
 
 
@@ -69,7 +69,7 @@ def _wait_until(
         timeout: float = 5.0,
         message: str = 'Timed out',
 ) -> None:
-    """Poll ``predicate`` until it returns True or fail the test after ``timeout`` seconds."""
+    """Poll `predicate` until it returns True or fail the test after `timeout` seconds."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -79,14 +79,14 @@ def _wait_until(
 
 
 def create_stale_jsonl(path: Path, *, mtime: float = 0.0, content: str = '{}\n') -> Path:
-    """Create a ``*.jsonl`` file at ``path`` with deterministic ``st_mtime`` for retention tests."""
+    """Create a `*.jsonl` file at `path` with deterministic `st_mtime` for retention tests."""
     path.write_text(content, encoding='utf-8')
     os.utime(path, (mtime, mtime))
     return path
 
 
 class _MeasureWriter:
-    """In-memory probe writer capturing exact UTF-8 byte lengths serialized by ``Trace`` without disk I/O."""
+    """In-memory probe writer capturing exact UTF-8 byte lengths serialized by `Trace` without disk I/O."""
 
     def __init__(self) -> None:
         self.runs_dir = Path('.')
@@ -117,7 +117,7 @@ def measure_trace_record_bytes(
         budget_limits: BudgetLimits | None = None,
         enter_context: bool = False,
 ) -> int:
-    """Measure the exact UTF-8 byte length of record(s) serialized by ``Trace`` without touching disk."""
+    """Measure the exact UTF-8 byte length of record(s) serialized by `Trace` without touching disk."""
     probe_writer = _MeasureWriter()
     probe = Trace(
         probe_writer,  # type: ignore[arg-type]
@@ -140,7 +140,7 @@ def _patch_jsonl_open(
         target_dir: Path,
         wrapper_factory: Callable[[Any, Path], Any],
 ) -> None:
-    """Wrap append-mode opens of ``*.jsonl`` files in ``target_dir`` with ``wrapper_factory(fh, path)``."""
+    """Wrap append-mode opens of `*.jsonl` files in `target_dir` with `wrapper_factory(fh, path)`."""
     resolved_target = _resolve_path(target_dir)
     real_open = Path.open
 
@@ -154,12 +154,12 @@ def _patch_jsonl_open(
 
 
 def make_os_error(err_code: int) -> OSError:
-    """Build a cross-platform OSError carrying ``err_code`` (e.g. ``errno.ENOSPC`` / ``errno.EIO``)."""
+    """Build a cross-platform OSError carrying `err_code` (e.g. `errno.ENOSPC` / `errno.EIO`)."""
     return OSError(err_code, os.strerror(err_code))
 
 
 class _FaultDirEntry:
-    """``os.DirEntry`` proxy injecting deterministic ``stat()`` OSError faults."""
+    """`os.DirEntry` proxy injecting deterministic `stat()` OSError faults."""
 
     def __init__(self, inner: os.DirEntry[Any], injector: '_IOFaultInjector') -> None:
         self._inner = inner
@@ -187,7 +187,7 @@ class _FaultDirEntry:
 
 
 class _FaultScandirIterator:
-    """Context-managed ``os.scandir`` iterator proxy wrapping entries with :class:`_FaultDirEntry`."""
+    """Context-managed `os.scandir` iterator proxy wrapping entries with :class:`_FaultDirEntry`."""
 
     def __init__(self, inner: Any, injector: '_IOFaultInjector') -> None:
         self._inner = inner
@@ -212,10 +212,10 @@ class _FaultScandirIterator:
 
 class _IOFaultInjector:
     """
-    Thread-safe, cross-platform ``OSError`` fault injector scoped to one trace directory.
+    Thread-safe, cross-platform `OSError` fault injector scoped to one trace directory.
 
-    Injects deterministic ``errno.ENOSPC`` / ``errno.EIO`` failures across ``Path.mkdir``, ``Path.open('a')``,
-    ``fh.write``, ``fh.flush``, ``fh.close``, ``os.scandir``, ``stat``, and ``Path.unlink`` while tracking live
+    Injects deterministic `errno.ENOSPC` / `errno.EIO` failures across `Path.mkdir`, `Path.open('a')`,
+    `fh.write`, `fh.flush`, `fh.close`, `os.scandir`, `stat`, and `Path.unlink` while tracking live
     handles to assert zero descriptor leaks on both POSIX and Windows.
     """
 
@@ -276,12 +276,12 @@ class _IOFaultInjector:
             self._unlink_paths = None
 
     def fail_on_mkdir(self, err_code: int) -> None:
-        """Raise ``OSError(err_code)`` when creating ``target_dir``."""
+        """Raise `OSError(err_code)` when creating `target_dir`."""
         with self._lock:
             self._mkdir_errno = err_code
 
     def fail_on_open(self, err_code: int, *, paths: Collection[Path] | None = None) -> None:
-        """Raise ``OSError(err_code)`` when opening ``*.jsonl`` files in append mode."""
+        """Raise `OSError(err_code)` when opening `*.jsonl` files in append mode."""
         with self._lock:
             self._open_errno = err_code
             self._open_paths = self._normalize_paths(paths)
@@ -294,7 +294,7 @@ class _IOFaultInjector:
             matching: str | None = None,
             paths: Collection[Path] | None = None,
     ) -> None:
-        """Raise ``OSError(err_code)`` on matching ``fh.write()`` calls (1-based ``on_nth`` per file)."""
+        """Raise `OSError(err_code)` on matching `fh.write()` calls (1-based `on_nth` per file)."""
         with self._lock:
             self._write_errno = err_code
             self._write_on_nth = on_nth
@@ -308,31 +308,31 @@ class _IOFaultInjector:
             on_nth: int | None = None,
             paths: Collection[Path] | None = None,
     ) -> None:
-        """Raise ``OSError(err_code)`` on matching ``fh.flush()`` calls (1-based ``on_nth`` per file)."""
+        """Raise `OSError(err_code)` on matching `fh.flush()` calls (1-based `on_nth` per file)."""
         with self._lock:
             self._flush_errno = err_code
             self._flush_on_nth = on_nth
             self._flush_paths = self._normalize_paths(paths)
 
     def fail_on_close(self, err_code: int, *, paths: Collection[Path] | None = None) -> None:
-        """Raise ``OSError(err_code)`` on ``fh.close()`` after closing the underlying handle."""
+        """Raise `OSError(err_code)` on `fh.close()` after closing the underlying handle."""
         with self._lock:
             self._close_errno = err_code
             self._close_paths = self._normalize_paths(paths)
 
     def fail_on_scandir(self, err_code: int) -> None:
-        """Raise ``OSError(err_code)`` when scanning ``target_dir`` via ``os.scandir``."""
+        """Raise `OSError(err_code)` when scanning `target_dir` via `os.scandir`."""
         with self._lock:
             self._scandir_errno = err_code
 
     def fail_on_stat(self, err_code: int, *, paths: Collection[Path] | None = None) -> None:
-        """Raise ``OSError(err_code)`` on ``Path.stat()`` / ``DirEntry.stat()`` in ``target_dir``."""
+        """Raise `OSError(err_code)` on `Path.stat()` / `DirEntry.stat()` in `target_dir`."""
         with self._lock:
             self._stat_errno = err_code
             self._stat_paths = self._normalize_paths(paths)
 
     def fail_on_unlink(self, err_code: int, *, paths: Collection[Path] | None = None) -> None:
-        """Raise ``OSError(err_code)`` on ``Path.unlink()`` for ``*.jsonl`` files in ``target_dir``."""
+        """Raise `OSError(err_code)` on `Path.unlink()` for `*.jsonl` files in `target_dir`."""
         with self._lock:
             self._unlink_errno = err_code
             self._unlink_paths = self._normalize_paths(paths)
@@ -448,7 +448,7 @@ class _IOFaultInjector:
 
 
 class _WriteGate:
-    """Reusable write-blocking gate for ``*.jsonl`` handles opened by :class:`TraceWriter`."""
+    """Reusable write-blocking gate for `*.jsonl` handles opened by :class:`TraceWriter`."""
 
     def __init__(
             self,
@@ -465,18 +465,18 @@ class _WriteGate:
         self._on_write = on_write
 
     def arm(self) -> None:
-        """Reset gate events and block subsequent ``write()`` calls until :meth:`disarm`."""
+        """Reset gate events and block subsequent `write()` calls until :meth:`disarm`."""
         self.entered.clear()
         self.release.clear()
         self._armed = True
 
     def disarm(self) -> None:
-        """Stop blocking future ``write()`` calls and unblock any currently waiting writer."""
+        """Stop blocking future `write()` calls and unblock any currently waiting writer."""
         self._armed = False
         self.release.set()
 
     def wrap(self, inner: Any, path: Path) -> Any:
-        """Wrap ``inner`` file handle so ``write()`` blocks according to the gate state."""
+        """Wrap `inner` file handle so `write()` blocks according to the gate state."""
         gate = self
 
         class _GatedHandle:
@@ -500,7 +500,7 @@ class _WriteGate:
 
 
 class _JsonlOpenDispatcher:
-    """Unified ``Path.open`` dispatcher combining fault injectors and write gates independently of fixture order."""
+    """Unified `Path.open` dispatcher combining fault injectors and write gates independently of fixture order."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self._fault_injectors: list[_IOFaultInjector] = []

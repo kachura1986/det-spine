@@ -137,7 +137,7 @@ def make_scripted_pydantic_model(
 
 
 def extract_pydantic_instructions(messages: Sequence[ModelMessage]) -> list[str]:
-    """Return all non-empty ``instructions`` strings present on ``ModelRequest`` items."""
+    """Return all non-empty `instructions` strings present on `ModelRequest` items."""
     return [
         msg.instructions
         for msg in messages
@@ -146,7 +146,7 @@ def extract_pydantic_instructions(messages: Sequence[ModelMessage]) -> list[str]
 
 
 def extract_user_prompts(messages: Sequence[ModelMessage]) -> list[str]:
-    """Return all stringified ``UserPromptPart.content`` values present on ``ModelRequest`` items."""
+    """Return all stringified `UserPromptPart.content` values present on `ModelRequest` items."""
     return [
         str(part.content)
         for msg in messages
@@ -157,7 +157,7 @@ def extract_user_prompts(messages: Sequence[ModelMessage]) -> list[str]:
 
 
 def parse_sse_frames(chunks: Sequence[bytes]) -> list[tuple[str, dict[str, Any]]]:
-    """Parse raw SSE byte chunks into ``(event_name, json_payload)`` pairs."""
+    """Parse raw SSE byte chunks into `(event_name, json_payload)` pairs."""
     text = b''.join(chunks).decode('utf-8')
     frames: list[tuple[str, dict[str, Any]]] = []
     for raw_block in text.split('\n\n'):
@@ -200,7 +200,7 @@ async def run_contract_scenario(
         run_output_schema: type[BaseModel] | None | Unset = UNSET,
         run_output_schema_name: str | None = None,
 ) -> tuple[AgentResult, list[dict[str, Any]], str, EngineSpy]:
-    """Execute a scripted scenario on PydanticAgentRunner and return ``(result, records, raw_jsonl, spy)``."""
+    """Execute a scripted scenario on PydanticAgentRunner and return `(result, records, raw_jsonl, spy)`."""
     if finalize_step is not None and finalize_steps is not None:
         raise ValueError("Pass either 'finalize_step' or 'finalize_steps', not both.")
 

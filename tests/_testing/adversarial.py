@@ -33,7 +33,7 @@ type StructuredOutputMode = Literal[
 
 
 def _messages_contain_text(messages: Sequence[Any], needle: str) -> bool:
-    """Return True if any message part in ``messages`` contains ``needle``."""
+    """Return True if any message part in `messages` contains `needle`."""
     for msg in messages:
         for part in getattr(msg, 'parts', ()):
             content = getattr(part, 'content', None)
@@ -137,7 +137,7 @@ def make_truncation_storm_model(
         model_name: str = 'adv-trunc',
         counter: list[int] | None = None,
 ) -> 'FunctionModel':
-    """Build a FunctionModel emitting ``finish_reason='length'`` replies with optional recovery."""
+    """Build a FunctionModel emitting `finish_reason='length'` replies with optional recovery."""
     from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
     from pydantic_ai.models.function import AgentInfo, FunctionModel
     from pydantic_ai.usage import RequestUsage
@@ -372,13 +372,13 @@ def make_structured_output_adversarial_model(
     """
     Build a FunctionModel emitting adversarial structured-output answers with self-correction.
 
-    The first response is shaped by ``mode``; when ``recover`` is True and the run history contains an
-    ``Output schema not satisfied`` / ``Postcondition not satisfied`` observation the model
-    returns canonical valid JSON for ``schema`` (default: a strict ``intent``/``priority``/
-    ``reason`` probe model with ``extra='forbid'``). ``valid_payload`` is validated against
-    ``schema`` at build time (fail-fast) and canonicalized via ``model_dump(mode='json')``;
-    it defaults to the probe payload. When ``recover`` is False the model keeps emitting the
-    adversarial first response forever, exercising ``postcondition_limit`` exhaustion.
+    The first response is shaped by `mode`; when `recover` is True and the run history contains an
+    `Output schema not satisfied` / `Postcondition not satisfied` observation the model
+    returns canonical valid JSON for `schema` (default: a strict `intent`/`priority`/
+    `reason` probe model with `extra='forbid'`). `valid_payload` is validated against
+    `schema` at build time (fail-fast) and canonicalized via `model_dump(mode='json')`;
+    it defaults to the probe payload. When `recover` is False the model keeps emitting the
+    adversarial first response forever, exercising `postcondition_limit` exhaustion.
     """
     import json
 

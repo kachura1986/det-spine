@@ -1,3 +1,9 @@
+"""Internal control-flow signals and event helpers for `det_spine.runtime`.
+
+INTERNAL: not part of the public `det_spine` API; excluded from backward-compatibility
+guarantees (see `docs/deprecation-policy.md`).
+"""
+
 import asyncio
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -36,7 +42,7 @@ _TERMINATION_REASON_PRIORITY: dict[TerminationReason, int] = {
 
 
 def _merge_termination_reason(current: TerminationReason | None, candidate: TerminationReason) -> TerminationReason:
-    """Return the higher-priority reason between ``current`` and ``candidate`` per ``_TERMINATION_REASON_PRIORITY``."""
+    """Return the higher-priority reason between `current` and `candidate` per `_TERMINATION_REASON_PRIORITY`."""
     if current is None:
         return candidate
     current_rank = _TERMINATION_REASON_PRIORITY.get(current, len(_TERMINATION_REASON_PRIORITY))
@@ -51,7 +57,7 @@ def _is_budget_time_expired(budget_cm: asyncio.Timeout | None, budget: Budget) -
 
 
 async def _emit_tool_started(deps: 'PydanticRunDeps', *, step: int, tool_call_id: str, tool_name: str) -> None:
-    """Emit ``ToolStartedEvent`` to ``deps.event_sink`` when streaming is enabled."""
+    """Emit `ToolStartedEvent` to `deps.event_sink` when streaming is enabled."""
     if deps.event_sink is None:
         return
 
@@ -76,7 +82,7 @@ async def _emit_tool_finished(
         result: ToolResult,
         duration_ms: int,
 ) -> None:
-    """Emit ``ToolFinishedEvent`` derived from ``result`` to ``deps.event_sink`` when streaming is enabled."""
+    """Emit `ToolFinishedEvent` derived from `result` to `deps.event_sink` when streaming is enabled."""
     if deps.event_sink is None:
         return
 
@@ -107,7 +113,7 @@ async def _emit_paired_tool_events(
         result: ToolResult,
         duration_ms: int = 0,
 ) -> None:
-    """Emit a paired ``ToolStartedEvent`` and ``ToolFinishedEvent`` for short-circuited or unmanaged tool calls."""
+    """Emit a paired `ToolStartedEvent` and `ToolFinishedEvent` for short-circuited or unmanaged tool calls."""
     if deps.event_sink is None:
         return
 
@@ -132,10 +138,7 @@ class _RunnerAbort(Exception):
 
 
 class _PostconditionAbort(_RunnerAbort):
-    """
-    Raised when postcondition verification fails operationally (exception, invalid return shape, or
-    ``PostconditionSpec.timeout_seconds``); preserves the cleaned candidate answer (after ``strip_reasoning_tags``).
-    """
+    """Raised when an `output_schema`/`postcondition` check fails operationally; preserves the cleaned answer."""
 
     def __init__(self, answer: str) -> None:
         super().__init__('postcondition raised an exception')

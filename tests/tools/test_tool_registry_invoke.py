@@ -424,8 +424,8 @@ def _single_tool_registry(tool_fn, *, name='echo', timeout_seconds=None):
                 echo_fn,
                 'echo',
                 None,
-                # `unknown_field` is rejected by ``extra='forbid'``;
-                # ``value`` is wrong type. Validation fails before invoke reaches the tool.
+                # `unknown_field` is rejected by `extra='forbid'`;
+                # `value` is wrong type. Validation fails before invoke reaches the tool.
                 {'name': 'echo', 'arguments': {'value': 123, 'unknown_field': 'x'}},
                 5.0,
                 ToolStatus.ERROR,
@@ -475,7 +475,7 @@ async def test_invoke_args_keys_across_outcomes(
         expected_error_code,
         expected_args_keys,
 ):
-    """``args_keys`` is populated with validated schema field names after validation, and empty on validation/unknown-tool errors."""
+    """`args_keys` is populated with validated schema field names after validation, and empty on validation/unknown-tool errors."""
     registry = _single_tool_registry(tool_fn, name=tool_name, timeout_seconds=timeout_seconds)
     result = await registry.invoke(call, timeout=invoke_timeout)
 
@@ -488,7 +488,7 @@ async def test_invoke_args_keys_across_outcomes(
 
 
 async def test_invoke_args_keys_excludes_extra_fields_even_with_extra_allow():
-    """Defense-in-depth: ``args_keys`` intersects with ``model_fields``, excluding undeclared extra keys."""
+    """Defense-in-depth: `args_keys` intersects with `model_fields`, excluding undeclared extra keys."""
 
     class _AllowExtraArgs(BaseModel):
         model_config = ConfigDict(extra="allow")

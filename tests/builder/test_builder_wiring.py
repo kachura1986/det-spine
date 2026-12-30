@@ -36,7 +36,7 @@ from det_spine.tools import create_base_tools
 
 
 def _make_tool_capturing_model(bucket: list[list[str]], reply_text: str) -> FunctionModel:
-    """Build a FunctionModel recording visible tool names per call and replying with ``reply_text``."""
+    """Build a FunctionModel recording visible tool names per call and replying with `reply_text`."""
 
     def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         del messages
@@ -50,7 +50,7 @@ def _make_tool_capturing_model(bucket: list[list[str]], reply_text: str) -> Func
 
 
 def _make_flaky_429_model(reply_text: str, counter: list[int]) -> FunctionModel:
-    """Build a FunctionModel failing once with HTTP 429 before returning ``reply_text``."""
+    """Build a FunctionModel failing once with HTTP 429 before returning `reply_text`."""
 
     def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         del messages, info

@@ -9,7 +9,7 @@ ReasoningEffort = Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
 
 
 class Unset(Enum):
-    """Singleton sentinel distinguishing omitted arguments from explicit ``None``."""
+    """Singleton sentinel distinguishing omitted arguments from explicit `None`."""
 
     UNSET = 'UNSET'
 
@@ -28,27 +28,27 @@ class TextContentPart(TypedDict):
 
 
 class ImageUrlSpec(TypedDict):
-    """Nested ``image_url`` object inside an OpenAI-style multimodal user message."""
+    """Nested `image_url` object inside an OpenAI-style multimodal user message."""
 
     url: str
 
 
 class ImageUrlContentPart(TypedDict):
-    """OpenAI-style ``image_url`` part inside a multimodal user message."""
+    """OpenAI-style `image_url` part inside a multimodal user message."""
 
     type: Literal['image_url']
     image_url: str | ImageUrlSpec
 
 
 class ImageUrlLike(Protocol):
-    """Structural static-typing contract for URL-based image attachments (see ``MultimodalContentItem``)."""
+    """Structural static-typing contract for URL-based image attachments (see `MultimodalContentItem`)."""
 
     @property
     def url(self) -> str: ...
 
 
 class BinaryContentLike(Protocol):
-    """Structural static-typing contract for binary media attachments (see ``MultimodalContentItem``)."""
+    """Structural static-typing contract for binary media attachments (see `MultimodalContentItem`)."""
 
     @property
     def data(self) -> bytes | bytearray | memoryview: ...
@@ -58,9 +58,9 @@ class BinaryContentLike(Protocol):
 
 
 # CONTRACT: ImageUrlLike and BinaryContentLike are structural Protocols for static type checking;
-# the runtime accepts native ``pydantic_ai.messages.ImageUrl`` / ``BinaryContent`` instances and
-# OpenAI-style ``'text'`` / ``'image_url'`` mappings, not arbitrary custom classes
-# (enforced by :func:`~det_spine.domain.validate_initial_messages`).
+# the runtime accepts native `pydantic_ai.messages.ImageUrl` / `BinaryContent` instances and
+# OpenAI-style `'text'` / `'image_url'` mappings, not arbitrary custom classes
+# (enforced by `validate_initial_messages`).
 type MultimodalContentItem = (
         str
         | TextContentPart
@@ -90,21 +90,7 @@ class ToolCall(TypedDict):
 
 
 class Reply(BaseModel):
-    """
-    Represent a normalized model response.
-
-    Attributes:
-        text: Text content of the response.
-        tool_calls: Tool calls requested by the model.
-        model: Name of the model that generated the response.
-        in_tokens: Number of input tokens (includes cached read and cache write tokens).
-        out_tokens: Number of output tokens (includes reasoning tokens when reported by the provider).
-        cached_tokens: Number of cache-read tokens included in ``in_tokens``.
-        cache_write_tokens: Number of cache-write tokens included in ``in_tokens``.
-        reasoning_tokens: Number of reasoning tokens included in ``out_tokens``.
-        cost: Estimated response cost, in the currency of the configured tariff (typically USD).
-        incomplete_reason: Normalized reason why generation stopped early, or ``None`` when completed normally.
-    """
+    """Normalized model response: text, tool calls, token/cost usage, and incomplete reason."""
 
     model_config = ConfigDict(frozen=True, extra='forbid')
 

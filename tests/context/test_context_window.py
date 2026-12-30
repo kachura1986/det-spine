@@ -146,7 +146,7 @@ def test_prepare_context_uses_custom_limits():
 def test_prepare_context_raises_on_system_overflow(
         system_prompt, warning, max_estimated_chars, passes_without_warning,
 ):
-    """Trigger overflow in ``prepare_context`` via ``ContextLimits(max_estimated_chars=...)`` for system or warning."""
+    """Trigger overflow in `prepare_context` via `ContextLimits(max_estimated_chars=...)` for system or warning."""
     limits = ContextLimits(max_estimated_chars=max_estimated_chars)
 
     if passes_without_warning:

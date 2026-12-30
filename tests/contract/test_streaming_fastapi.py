@@ -71,7 +71,7 @@ def _build_fastapi_stream_scope(body_bytes: bytes, *, path: str = '/chat/stream'
 
 
 async def _run_post(app: Any, body_bytes: bytes, *, path: str = '/chat/stream') -> list[dict[str, Any]]:
-    """Send a single ASGI POST request to ``app`` and return all sent ASGI messages."""
+    """Send a single ASGI POST request to `app` and return all sent ASGI messages."""
     reqs: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     await reqs.put({'type': 'http.request', 'body': body_bytes, 'more_body': False})
     sent: list[dict[str, Any]] = []

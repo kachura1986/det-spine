@@ -220,7 +220,7 @@ def test_runtime_errors_import_error_diagnostic_when_pydantic_exceptions_missing
 ) -> None:
     """Loading det_spine.runtime.errors without required pydantic_ai.exceptions classes raises a diagnostic ImportError."""
     spec = importlib.util.spec_from_file_location(
-        '_det_spine_runtime_errors_missing_exceptions',
+        'det_spine.runtime._errors_missing_exceptions',
         runtime_errors_mod.__file__,
     )
     assert spec is not None and spec.loader is not None

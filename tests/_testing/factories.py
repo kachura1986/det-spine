@@ -41,7 +41,7 @@ async def failing_fn(**kwargs):
 
 
 async def async_verifier(_answer: str) -> tuple[bool, str]:
-    """Async postcondition callable returning ``(True, 'ok')``."""
+    """Async postcondition callable returning `(True, 'ok')`."""
     return True, "ok"
 
 
@@ -70,14 +70,14 @@ def make_text_model(
 
 
 def user_req(text: str) -> 'ModelRequest':
-    """Build a ``ModelRequest`` carrying a single text ``UserPromptPart``."""
+    """Build a `ModelRequest` carrying a single text `UserPromptPart`."""
     from pydantic_ai.messages import ModelRequest, UserPromptPart
 
     return ModelRequest(parts=[UserPromptPart(content=text)])
 
 
 def assistant_resp(text: str) -> 'ModelResponse':
-    """Build a ``ModelResponse`` carrying a single ``TextPart``."""
+    """Build a `ModelResponse` carrying a single `TextPart`."""
     from pydantic_ai.messages import ModelResponse, TextPart
 
     return ModelResponse(parts=[TextPart(content=text)])
@@ -89,7 +89,7 @@ def make_mutable_binary_content(
         media_type: str = 'image/png',
         vendor_metadata: dict[str, Any] | None = None,
 ) -> 'BinaryContent':
-    """Build a ``BinaryContent`` holding a live ``bytearray`` or ``memoryview`` buffer post-init."""
+    """Build a `BinaryContent` holding a live `bytearray` or `memoryview` buffer post-init."""
     from pydantic_ai.messages import BinaryContent
 
     item = BinaryContent(data=b'placeholder', media_type=media_type, vendor_metadata=vendor_metadata)
@@ -104,7 +104,7 @@ def make_budget_limits(
         max_tokens: int = 10_000,
         max_cost: float = 0.5,
 ) -> BudgetLimits:
-    """Build a ``BudgetLimits`` instance with sensible test defaults."""
+    """Build a `BudgetLimits` instance with sensible test defaults."""
     return BudgetLimits(
         max_steps=max_steps,
         max_seconds=max_seconds,
@@ -124,7 +124,7 @@ def make_task(
         budget_limits: BudgetLimits | None = None,
         metadata: dict[str, Any] | None = None,
 ) -> Task:
-    """Build a ``Task`` with sensible test defaults."""
+    """Build a `Task` with sensible test defaults."""
     return Task(
         system_prompt=system_prompt,
         initial_messages=initial_messages if initial_messages is not None else [{'role': 'user', 'content': 'hi'}],
@@ -157,7 +157,7 @@ def make_run_deps(
         repeat_limit: int = 3,
         max_concurrent_tools: int = 4,
 ) -> tuple['PydanticRunDeps', Trace]:
-    """Build a ``(PydanticRunDeps, Trace)`` pair for isolated runtime unit tests."""
+    """Build a `(PydanticRunDeps, Trace)` pair for isolated runtime unit tests."""
     from det_spine.runtime.deps import PydanticRunDeps
 
     limits = (
@@ -205,7 +205,7 @@ def make_select_ctx(
         activated_tools: frozenset[str] = frozenset(),
         metadata: Mapping[str, Any] | None = None,
 ) -> ToolSelectContext:
-    """Build a read-only ``ToolSelectContext`` for dynamic toolset and search tests."""
+    """Build a read-only `ToolSelectContext` for dynamic toolset and search tests."""
     return ToolSelectContext(
         run_id=run_id,
         agent_name=agent_name,
@@ -217,7 +217,7 @@ def make_select_ctx(
 
 
 def make_tool(name: str = 'echo', **kwargs: Any) -> Tool:
-    """Build an async test Tool backed by ``echo_fn`` and ``EchoArgs``."""
+    """Build an async test Tool backed by `echo_fn` and `EchoArgs`."""
     defaults: dict[str, Any] = {
         'description': f'Tool {name}',
         'fn': echo_fn,
@@ -290,7 +290,7 @@ def sample_search_entries() -> list[ToolSearchEntry]:
 
 
 def echo_tool(prefix: str = 'PAYLOAD') -> Tool:
-    """Build an async Tool returning ``f'{prefix}:{value}'``."""
+    """Build an async Tool returning `f'{prefix}:{value}'`."""
 
     async def _fn(value: str = 'ok') -> str:
         return f'{prefix}:{value}'

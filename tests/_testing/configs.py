@@ -12,7 +12,7 @@ _UNSET: Any = object()
 
 
 def _merge_section(defaults: dict[str, Any], overrides: Any) -> Any:
-    """Merge ``overrides`` (mapping or ``BaseModel``) into ``defaults``, stripping keys set to ``OMIT``."""
+    """Merge `overrides` (mapping or `BaseModel`) into `defaults`, stripping keys set to `OMIT`."""
     if isinstance(overrides, BaseModel):
         overrides = overrides.model_dump()
     if not isinstance(overrides, Mapping):
@@ -22,7 +22,7 @@ def _merge_section(defaults: dict[str, Any], overrides: Any) -> Any:
 
 
 def model_dict(**overrides: Any) -> dict[str, Any]:
-    """Build a valid ``ModelSettings`` mapping with field overrides or ``OMIT`` removals."""
+    """Build a valid `ModelSettings` mapping with field overrides or `OMIT` removals."""
     default_tariff: dict[str, Any] = {
         'input_cost_per_million': 0.15,
         'output_cost_per_million': 0.60,
@@ -55,10 +55,10 @@ def agent_dict(
 ) -> dict[str, Any]:
     """Build a raw agent configuration mapping for Pydantic or YAML serialization.
 
-    Use ``OMIT`` to remove a top-level or nested key, and ``None`` to emit an explicit ``null``.
-    Nested ``BaseModel`` instances (e.g. ``RetrySettings``, ``ContextLimits``) are converted via
-    ``model_dump()`` automatically. When ``tool_defaults`` is not specified and both ``tools``
-    and ``toolsets`` are empty, ``tool_defaults`` is omitted automatically.
+    Use `OMIT` to remove a top-level or nested key, and `None` to emit an explicit `null`.
+    Nested `BaseModel` instances (e.g. `RetrySettings`, `ContextLimits`) are converted via
+    `model_dump()` automatically. When `tool_defaults` is not specified and both `tools`
+    and `toolsets` are empty, `tool_defaults` is omitted automatically.
     """
     default_policy: dict[str, Any] = {'empty_limit': 2, 'repeat_limit': 3}
     default_budget: dict[str, Any] = {
@@ -113,7 +113,7 @@ def agent_dict(
 
 
 def make_agent_config(**overrides: Any) -> AgentConfig:
-    """Build a validated ``AgentConfig`` using the same defaults as ``agent_dict()``."""
+    """Build a validated `AgentConfig` using the same defaults as `agent_dict()`."""
     return AgentConfig.model_validate(agent_dict(**overrides))
 
 
@@ -138,7 +138,7 @@ def write_agents_yaml(
         agent_name: str = 'default_agent',
         **single_agent_overrides: Any,
 ) -> Path:
-    """Write an agents YAML config into ``tmp_path`` and return its path."""
+    """Write an agents YAML config into `tmp_path` and return its path."""
     path = tmp_path / filename
     path.write_text(
         _agents_yaml(agents, agent_name=agent_name, **single_agent_overrides),

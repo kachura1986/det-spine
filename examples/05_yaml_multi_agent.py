@@ -1,19 +1,10 @@
 """
 Example 05: Multi-agent composition from YAML and multi-turn conversation history.
 
-Demonstrates:
-  1. Loading multiple immutable AgentConfig definitions from 05_agents.yaml via
-     build_agent_services_from_yaml (tool-less agent + tool-enabled agent).
-  2. Sharing a single AsyncOpenAI client, semaphore, and postcondition catalog across agents.
-  3. Passing multi-turn conversation history (alternating 'user' and 'assistant' messages)
-     to AgentService.run().
+Demonstrates: `build_agent_services_from_yaml` with `05_agents.yaml`, shared client/semaphore/
+postcondition catalog, and multi-turn `user`/`assistant` history via `AgentService.run()`.
 
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name (overrides model_name from 05_agents.yaml)
-  OPENAI_BASE_URL  - optional base URL for Responses API-compatible endpoints (for
-                     /v1/chat/completions-only gateways like vLLM, Ollama, TGI, or Mistral,
-                     swap create_openai_responses_model to create_openai_chat_model)
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL).
 
 Run:
   uv run python examples/05_yaml_multi_agent.py

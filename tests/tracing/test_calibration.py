@@ -27,7 +27,7 @@ def _step_rec(
         schema_version: Any = TRACE_SCHEMA_VERSION,
         record_type: str = 'step',
 ) -> dict[str, Any]:
-    """Build a synthetic JSONL step record; pass ``multimodal_parts=None`` to simulate a 0.11.x legacy record."""
+    """Build a synthetic JSONL step record; pass `multimodal_parts=None` to simulate a 0.11.x legacy record."""
     rec: dict[str, Any] = {
         'schema_version': schema_version,
         'run_id': run_id,
@@ -59,7 +59,7 @@ def _postcondition_rec(*, run_id: str, status: str, agent: str | None = 'agent_a
 
 
 def _write_jsonl(path: Path, records: list[dict[str, Any]], *, include_blank_lines: bool = False) -> Path:
-    """Serialize ``records`` into a JSONL file at ``path``."""
+    """Serialize `records` into a JSONL file at `path`."""
     lines = [json.dumps(r, ensure_ascii=False) for r in records]
     if include_blank_lines:
         lines = ['', *lines, '   ']

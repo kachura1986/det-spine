@@ -1,8 +1,8 @@
-"""Internal history adaptation, instruction attachment, and window-trimming helpers for ``det_spine.runtime``.
+"""Internal history adaptation, instruction attachment, and window-trimming helpers for `det_spine.runtime`.
 
-INTERNAL: this subpackage is not part of the public top-level ``det_spine`` API. Functions such as
-:func:`prepare_model_history` return internal types (such as ``AgentContextWindow`` from
-``det_spine.context.context_window``) that are intentionally omitted from public package exports.
+INTERNAL: this subpackage is not part of the public top-level `det_spine` API. Functions such as
+`prepare_model_history` return internal types (such as `AgentContextWindow` from
+`det_spine.context.context_window`) that are intentionally omitted from public package exports.
 """
 
 from .adaptation import (

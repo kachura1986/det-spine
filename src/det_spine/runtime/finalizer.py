@@ -1,7 +1,7 @@
-"""Post-``max_steps`` synthesis and deterministic fallback helpers for ``det_spine.runtime``.
+"""Post-`max_steps` synthesis and deterministic fallback helpers for `det_spine.runtime`.
 
-INTERNAL: this module is not part of the public ``det_spine`` API and is excluded from
-backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+INTERNAL: this module is not part of the public `det_spine` API and is excluded from
+backward-compatibility guarantees (see `docs/deprecation-policy.md`).
 """
 
 import logging
@@ -47,13 +47,7 @@ _CANCELLED_TOOL_CALL_CONTENT: Final[str] = 'Tool call was not executed because t
 
 
 def _close_unpaired_tool_calls(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """
-    Append synthetic ``ToolReturnPart`` entries for any ``ToolCallPart`` lacking a matching tool response.
-
-    CONTRACT: preserves the OpenAI Responses API pairing invariant (every ``function_call`` must have a
-    corresponding ``function_call_output`` with the same ``call_id``) when a tool batch or step aborts
-    before all tool results are recorded in ``captured``.
-    """
+    """Append synthetic `ToolReturnPart`s for `ToolCallPart`s lacking a matching tool response."""
     closed_ids: set[str] = set()
     for msg in messages:
         if not isinstance(msg, ModelRequest):
@@ -125,7 +119,7 @@ def fallback_only(
         message: str,
         latency_ms: int = 0,
 ) -> tuple[str | None, Finalization]:
-    """Emit ``finalization_fallback`` and build a deterministic answer from tool results."""
+    """Emit `finalization_fallback` and build a deterministic answer from tool results."""
     canonical_history = messages_to_canonical_history(
         captured,
         binary_hash_cache=deps.binary_hash_cache,
@@ -151,15 +145,12 @@ async def finalize_after_max_steps(
         captured: Sequence[ModelMessage],
 ) -> tuple[str | None, Finalization]:
     """
-    Perform one bounded tool-less synthesis call after ``max_steps``; fall back deterministically on failure.
+    Perform one bounded tool-less synthesis call after `max_steps`; fall back deterministically on failure.
 
-    CONTRACT: does not increment ``budget.steps``, emits :class:`~det_spine.domain.FinalizingEvent`, checks remaining
-    wall-clock, ``MIN_EXPECTED_TOKENS``, and finite remaining cost (including pre-flight minimum input cost when
-    ``deps.llm.tariff`` is configured), closes any unpaired ``ToolCallPart`` before trimming, clamps per-call
-    ``max_tokens`` to ``budget.remaining_tokens()``, retries transient failures according to
-    ``deps.llm.retry_settings``, records ``trace.finalize`` on success (plus ``finalization_overrun`` if
-    cost/tokens/time crossed limits), and emits exactly one ``finalization_fallback`` event on fallback. This is the
-    only call site that may bypass ``Budget.can_start_step()``.
+    CONTRACT: does not increment `budget.steps` (see `docs/adr/0003-verify-before-delivery.md` and
+    `docs/adr/0005-pydantic-ai-integration-contract.md` §2); appends `_FINALIZE_OUTPUT_SCHEMA_SUFFIX` to
+    `FINALIZE_ANCHOR` when `output_schema` is set, leaving the synthesized answer unverified
+    (`AgentResult.data = None`).
     """
     budget = deps.budget
     llm = deps.llm

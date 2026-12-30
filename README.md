@@ -5,11 +5,14 @@
 **A deterministic runtime for production LLM agents.**  
 Strict control over budget, execution time, tool execution, and trace privacy.
 
-[![Python](https://img.shields.io/badge/python-3.12%2B-blue?style=flat-square)](#)
-[![Typing](https://img.shields.io/badge/typing-py.typed-informational?style=flat-square)](#)
-[![Core](https://img.shields.io/badge/core-PydanticAI%20%7C%20Pydantic%20v2-black?style=flat-square)](#)
+[![CI](https://img.shields.io/github/actions/workflow/status/kachura1986/det-spine/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/kachura1986/det-spine/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/det-spine?style=flat-square)](https://pypi.org/project/det-spine/)
+[![Python](https://img.shields.io/badge/python-3.12%2B-blue?style=flat-square)](./pyproject.toml)
+[![Typing](https://img.shields.io/badge/typing-py.typed-informational?style=flat-square)](./src/det_spine/py.typed)
+[![Core](https://img.shields.io/badge/core-PydanticAI%20%7C%20Pydantic%20v2-black?style=flat-square)](./docs/adr/0005-pydantic-ai-integration-contract.md)
+[![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](./LICENSE)
 
-[Invariants](#invariants) · [Execution Loop](#execution-loop) · [Quickstart](#quickstart) · [Tools & Toolsets](#tools-and-toolsets) · [YAML Config](#yaml-config) · [Documentation](#documentation) · [Examples](#examples) · [Use Cases](#use-cases)
+[Invariants](#invariants) · [Execution Loop](#execution-loop) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Tools & Toolsets](#tools-and-toolsets) · [YAML Config](#yaml-config) · [Documentation](#documentation) · [Examples](#examples) · [Use Cases](#use-cases)
 
 </div>
 
@@ -26,7 +29,7 @@ Strict control over budget, execution time, tool execution, and trace privacy.
 | Scope | Invariant | Mechanism |
 | :--- | :--- | :--- |
 | **Budget & Time** | Bounds spend, latency, and prevents double-billing | 4 run limits (`max_steps`, `max_seconds`, `max_tokens`, `max_cost`) with per-run `budget_limits` overrides, synchronous zero-I/O `AgentService.estimate()` (`det_spine.context.PreflightEstimate`), heuristic `preflight_cost` over system prompt, history, and visible tool schemas (`ContextLimits.chars_per_token`, default `4.0`), per-call `request_timeout_seconds`, optional `strict_usage=True`, and `RetrySettings`. Retries only confirmed connect-phase errors and non-quota HTTP `429` (`openai`) — see [ADR 0001](./docs/adr/0001-financially-safe-retries.md). |
-| **Trace Privacy** | Raw texts, metadata, and argument values never enter JSONL | Versioned JSONL (`TRACE_SCHEMA_VERSION = 1`, `schema_version: 1`) with an immediately flushed `t="start"` crash header, 12-char SHA-256 digests (`*_hash`), character/token/multimodal metrics (`system_chars`, `window_chars`, `tool_schema_chars`, `multimodal_parts`, `dropped_msgs`), schema-filtered `args_keys`, 5 flat token counters in `finish`, and offline `det_spine.tracing.calibrate_chars_per_token()`. `TraceWriter` writes asynchronously (fail-open, configurable `max_file_bytes` default 10 MB inherited by `Trace`, auto-retention 500 files / 7 days) — see [ADR 0002](./docs/adr/0002-zero-pii-trace-boundary.md). |
+| **Trace Privacy** | Raw texts, metadata, and argument values never enter JSONL | Versioned PII-minimized / pseudonymized JSONL (`TRACE_SCHEMA_VERSION = 1`, `schema_version: 1`) with an immediately flushed `t="start"` crash header, unsalted 12-char SHA-256 digests (`*_hash`), character/token/multimodal metrics (`system_chars`, `window_chars`, `tool_schema_chars`, `multimodal_parts`, `dropped_msgs`), schema-filtered `args_keys`, 5 flat token counters in `finish`, and offline `det_spine.tracing.calibrate_chars_per_token()`. `TraceWriter` writes asynchronously (fail-open, configurable `max_file_bytes` default 10 MB inherited by `Trace`, auto-retention 500 files / 7 days) — see [ADR 0002](./docs/adr/0002-zero-pii-trace-boundary.md). |
 | **Degradation & Protocol** | Preserves valid turns and deterministic `AgentResult` outcomes | `ContextLimits` budgets system prompt, visible `function_tools` schemas, and indivisible `tool_call_id` turns (soft-pinning group `0`), injects the one-shot 80% warning as a trailing `[observation]` (preserving `system_hash`), enforces `verified <==> reason == DONE` ([ADR 0003](./docs/adr/0003-verify-before-delivery.md)), and supports `BUDGET_STEPS` synthesis/fallback or `fail_closed_on_budget=True`. |
 | **Tool Resilience** | Validation and domain errors never crash the run; concurrency is opt-in | Fail-fast `Tool` validation, actionable schema `Hint`s, controlled `ToolDomainError` refusals, `repeat_limit`, and `failed_actions` caching. Exclusive by default (`concurrency_safe=False`); `concurrency_safe=True` batches run up to `max_concurrent_tools` with per-fingerprint locks. |
 | **Core Isolation** | Single-run, transport-agnostic package for host embedding | AST-enforced layered imports with no web framework, no `structlog`, and no `os.environ` reads. Stdlib `contextvars` correlation (`get_current_run_id()`, `RunIdLogFilter`), two-level concurrency (`agent_semaphore` → global `semaphore`), and external durable orchestration ([ADR 0004](./docs/adr/0004-external-durable-orchestration.md)). |
@@ -37,7 +40,7 @@ Strict control over budget, execution time, tool execution, and trace privacy.
 | :--- | :--- |
 | Agent loop (PydanticAI), budgets, financially safe retries, per-call timeouts, history/schema budgeting, and tool validation | Authentication, authorization, tenant ACLs, durable orchestration, and tenant-scoped external idempotency ([ADR 0004](./docs/adr/0004-external-durable-orchestration.md)) |
 | Dialogue protocol integrity, versioned lifecycle events (`EVENT_SCHEMA_VERSION = 1`), and deterministic `AgentResult` outcomes | HTTP/SSE/WebSocket transport, API rate limiting, and mapping `AgentResult` / queue timeouts to responses |
-| Versioned Zero-PII JSONL traces, flushed `t="start"` headers, configurable `TraceWriter.max_file_bytes`, and single-writer retention | Multi-process retention (`prune_old_runs`), PII scrubbing in standard `logging`, secrets, and log rotation ([ADR 0002](./docs/adr/0002-zero-pii-trace-boundary.md)) |
+| Versioned PII-minimized / pseudonymized JSONL traces, flushed `t="start"` headers, configurable `TraceWriter.max_file_bytes`, and single-writer retention | Multi-process retention (`prune_old_runs`), PII scrubbing in standard `logging`, secrets, and log rotation ([ADR 0002](./docs/adr/0002-zero-pii-trace-boundary.md)) |
 | Token and cost accounting from configured `TariffRates` and model-reported usage | Accuracy of configured tariffs (`cache_write_cost_per_million` for Anthropic/Bedrock TTLs, etc.) and upstream billing reconciliation |
 
 ---
@@ -66,6 +69,24 @@ flowchart LR
 ```
 
 **`AgentResult` vs. raised exceptions:** every handled run returns `AgentResult` (`reason`, `verified` — `True` iff `reason == TerminationReason.DONE` — `finalization`, `answer`, `data` — parsed JSON-normalized dict matching `output_schema` when `verified` is `True`, `None` otherwise — flat token breakdown `tokens`, `in_tokens`, `out_tokens`, `cached_tokens`, `cache_write_tokens`, `reasoning_tokens`, `cost`, `seconds`, `run_id`, `agent_name`, `trace_path`), or delivers it inside `FinishedEvent(status="completed", result=...)` when streaming. `AgentService.run()` and `stream()` raise directly only on pre-slot input errors (`ValueError` / `TypeError`), queue timeouts (`AgentQueueTimeoutError`), stalled stream consumers (`TimeoutError` after `queue_put_timeout_seconds`), cancellation (`asyncio.CancelledError`), or unhandled internal bugs (`t="unexpected_error"`). See [Routing Outcomes in Production](./docs/manual.md#routing-outcomes-in-production).
+
+---
+
+<a id="benchmarks"></a>
+## Raw PydanticAI vs. `det_spine`
+
+Deterministic adversarial evaluation (`tests/contract/test_overhead_benchmark.py`, `pydantic-ai-slim==2.84.0`):
+
+| Adversarial Scenario | Raw PydanticAI | `det_spine` |
+| :--- | :--- | :--- |
+| Infinite tool loop | `UsageLimitExceeded` (15 tool calls) | `repeated_action` (3 steps, 2 tool calls) |
+| Fan-out bomb (12 calls/step) | `UsageLimitExceeded` (24 tool calls) | `no_progress` (3 steps, 0 tool calls) |
+| Truncation + unclosed `<think>` | returned unstripped `<think>` | recovered (`done_unverified`, 2 steps, clean output) |
+| Transient HTTP 429 | `ModelHTTPError` (0% recovery) | recovered (`done_unverified`, 2 steps) |
+| Quota 429 / `ReadTimeout` | unhandled (`ModelHTTPError` / `ReadTimeout`) | fail-fast 0 retries (`llm_error` / `llm_timeout`) |
+| Malformed tool envelope | `ToolRetriesExceeded` | `llm_error` (1 step, 0 tool calls) |
+
+**Runtime overhead:** median `+0.57–1.33 ms/step` on `single_step` and `+0.85–1.64 ms/step` on `multi_step_4` (4 steps with tools, history trimming, and `postcondition` retry), with `~196–626 KB/run` peak traced allocation (Python 3.12.13, Windows 11, AMD Ryzen 7 5700X). See [Benchmarks (`docs/benchmarks.md`)](./docs/benchmarks.md) for full latency/memory tables and BM25 tool-search scalability, or reproduce locally with `uv run --frozen pytest -m benchmark -s`.
 
 ---
 
@@ -127,7 +148,7 @@ async def main() -> None:
                 queue_timeout_seconds=5.0,
             )
 
-            msg = SimpleNamespace(role="user", content="What time is it in Moscow right now?")
+            msg = SimpleNamespace(role="user", content="What time is it in Berlin right now?")
             result = await services["assistant"].run([msg])
             print(
                 f"{result.reason} | verified={result.verified} | {result.finalization} | "
@@ -142,7 +163,7 @@ asyncio.run(main())
 > [!IMPORTANT]
 > **Client & Logging Contracts**
 > - **OpenAI client:** Pass `AsyncOpenAI(..., max_retries=0, timeout=None)` (or connect-only `httpx2.Timeout(None, connect=...)` — specifically `httpx2`, not `httpx`). Use `create_openai_responses_model` (`/v1/responses`, `openai_store=False`) or `create_openai_chat_model(..., profile=...)` (`/v1/chat/completions`) — see [Providers, Retries & Fail-Closed Guardrails](./docs/manual.md#providers-retries--fail-closed-guardrails).
-> - **Logging vs. Trace:** Zero-PII guarantees apply strictly to JSONL trace files; standard `logging` receives full `exc_info`. Attach `RunIdLogFilter` to a `logging.Handler` for `%(run_id)s` correlation — see [Logging & `run_id` Correlation](./docs/manual.md#logging--run_id-correlation).
+> - **Logging vs. Trace:** PII-minimized / pseudonymized tracing guarantees apply strictly to JSONL trace files (using unsalted 12-char SHA-256 digests, not a cryptographic commitment against low-entropy enumeration — see [ADR 0002](./docs/adr/0002-zero-pii-trace-boundary.md)); standard `logging` receives full `exc_info`. Attach `RunIdLogFilter` to a `logging.Handler` for `%(run_id)s` correlation — see [Logging & `run_id` Correlation](./docs/manual.md#logging--run_id-correlation).
 
 ---
 
@@ -161,7 +182,7 @@ asyncio.run(main())
 <a id="yaml-config"></a>
 ## YAML Configuration
 
-Load multiple immutable (`frozen=True`, `extra="forbid"`) agents from YAML via `build_agent_services_from_yaml(Path("agents.yaml"), ...)` or validate in-memory mappings via `parse_agent_configs(raw)` with fail-fast startup validation of token floors (`>= 500`), gateway parameters (`parallel_tool_calls`, `seed`, `extra_body`), tool/toolset uniqueness, and catalog references (see [Hardened Profile](./docs/manual.md#hardened-profile) for the fail-closed preset):
+Load multiple immutable (`frozen=True`, `extra="forbid"`) agents from YAML via `build_agent_services_from_yaml(Path("agents.yaml"), ..., output_schemas=...)` or validate in-memory mappings via `parse_agent_configs(raw)` with fail-fast startup validation of token floors (`>= 500`), gateway parameters (`parallel_tool_calls`, `seed`, `extra_body`), tool/toolset uniqueness, and catalog references (see [Hardened Profile](./docs/manual.md#hardened-profile) for the fail-closed preset):
 
 <details>
 <summary><b>Example <code>agents.yaml</code></b></summary>
@@ -193,10 +214,13 @@ classifier:
     max_retries: 1
     backoff_seconds: 1.0
     min_timeout_seconds: 5.0
-  system_prompt: "Classify the user's request into a single category."
+  system_prompt: >
+    Classify the user's request into a single category.
+    Respond strictly with a raw JSON object without markdown fences containing keys:
+    intent, priority, and reason.
   tools: []  # [] = no native tools (omit tool_defaults when both tools and toolsets are empty).
              # WARNING: `tools:` (empty value) or `tools: null` means None = FULL catalog, not "none".
-  postcondition: valid_json
+  output_schema: classification  # Resolved from output_schemas={"classification": Classification}.
 
 ops_assistant:
   model:
@@ -240,8 +264,10 @@ ops_assistant:
 ## Documentation & Architecture
 
 - **[Operational Manual (`docs/manual.md`)](./docs/manual.md):** Production configuration guide, trace & event schemas, streaming timeouts, context/attachment sizing, pre-flight estimation, BM25 scope, frontier-model tuning, and outcome routing.
+- **[Benchmarks (`docs/benchmarks.md`)](./docs/benchmarks.md):** Runtime overhead vs. raw PydanticAI, adversarial resilience comparison, and BM25 / hybrid tool-search scalability (`uv run --frozen pytest -m benchmark -s`).
 - **[Deprecation & Contract Evolution Policy (`docs/deprecation-policy.md`)](./docs/deprecation-policy.md):** Public contract boundary, minimum one-minor-release `DeprecationWarning` cycle, `frozen=True, extra='forbid'` migration rules, and `TRACE_SCHEMA_VERSION` / `EVENT_SCHEMA_VERSION` evolution.
-- **[PydanticAI Integration Contract (`ADR 0005`)](./docs/adr/0005-pydantic-ai-integration-contract.md):** Runtime isolation boundary, tested `pydantic-ai-slim` range, private upstream touchpoints, canary defense, and upstream-PR plan.
+- **[Architectural Decision Records (`docs/adr/`)](./docs/adr/):** Design rationales for core runtime contracts — [ADR 0001 (Financially Safe Retries)](./docs/adr/0001-financially-safe-retries.md), [ADR 0002 (Zero-PII Trace Boundary)](./docs/adr/0002-zero-pii-trace-boundary.md), [ADR 0003 (Verify-Before-Delivery)](./docs/adr/0003-verify-before-delivery.md), [ADR 0004 (External Durable Orchestration)](./docs/adr/0004-external-durable-orchestration.md), and [ADR 0005 (PydanticAI Integration Contract)](./docs/adr/0005-pydantic-ai-integration-contract.md).
+- **[Changelog (`CHANGELOG.md`)](./CHANGELOG.md):** Release history, compatibility notes, and wire-schema additions across versions.
 - **[Contributing Guide (`CONTRIBUTING.md`)](./CONTRIBUTING.md):** Local setup, CI verification commands (`ruff`, `mypy`, `pytest` markers, packaging smoke checks), architectural invariants, and deprecation rules.
 
 ---
@@ -249,7 +275,7 @@ ops_assistant:
 <a id="examples"></a>
 ## Examples
 
-See [`examples/README.md`](./examples/README.md) for a curated navigator of self-contained runnable end-to-end scripts covering core runtime guardrails, tool resilience and dynamic search, Zero-PII tracing, multimodal VLM inspection, multi-agent YAML composition, FastAPI SSE streaming, durable batch orchestration, external Temporal worker integration, and structured output with zero-I/O pre-flight estimation.
+See [`examples/README.md`](./examples/README.md) for a curated navigator of self-contained runnable end-to-end scripts covering core runtime guardrails, tool resilience and dynamic search, PII-minimized / pseudonymized tracing, multimodal VLM inspection, multi-agent YAML composition, FastAPI SSE streaming, durable batch orchestration, external Temporal worker integration, structured output with zero-I/O pre-flight estimation, offline zero-key CI runner isolation, stateful plan chat with optimistic locking, two-contour prompt-injection isolation, human-in-the-loop HMAC-signed approval, and multimodal document reconciliation with exact `Decimal` arithmetic.
 
 ---
 

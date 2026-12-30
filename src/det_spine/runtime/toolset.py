@@ -1,9 +1,8 @@
-"""Managed PydanticAI toolset adapters and concurrency gating for ``det_spine.runtime``.
+"""Managed PydanticAI toolset adapters and concurrency gating for `det_spine.runtime`.
 
-Public symbols in this module are limited to the explicitly documented :class:`ToolConcurrencyGate`
-primitive, which lives in :mod:`det_spine.runtime.gate` and is re-exported here for backward
-compatibility (see ``docs/deprecation-policy.md`` §1). All other classes and helpers in this module
-are INTERNAL and excluded from backward-compatibility guarantees.
+Public symbols are limited to the `ToolConcurrencyGate` primitive in `det_spine.runtime.gate`,
+re-exported here for backward compatibility (see `docs/deprecation-policy.md` §1). All other
+classes and helpers are INTERNAL and excluded from backward-compatibility guarantees.
 """
 
 import asyncio
@@ -52,10 +51,8 @@ logger = logging.getLogger(__name__)
 
 def _extract_last_user_message(messages: Sequence[ModelMessage]) -> str:
     """
-    Extract plain text from the latest ``UserPromptPart`` in ``messages``.
-
-    CONTRACT: ignores non-text multimodal items (``ImageUrl``, ``BinaryContent``, etc.) without calling
-    ``str(...)`` on binary or media objects; returns ``''`` when no textual user content is present.
+    Extract plain text from the latest `UserPromptPart` in `messages`.
+    Ignores non-text multimodal items without `str(...)` on binary/media objects; `''` when absent.
     """
     for msg in reversed(messages):
         if not isinstance(msg, ModelRequest):
@@ -97,7 +94,7 @@ def _make_tool_prepare(
         *,
         strict: bool | None = None,
 ) -> Callable[[RunContext[PydanticRunDeps], ToolDefinition], Awaitable[ToolDefinition]]:
-    """Return a prepare hook that supplies the exact ``Tool.parameters`` JSON schema and ``strict`` flag."""
+    """Return a prepare hook that supplies the exact `Tool.parameters` JSON schema and `strict` flag."""
     prepared_schema = (
         normalize_strict_json_schema(parameters_schema)
         if strict is True
@@ -118,13 +115,9 @@ def _make_tool_prepare(
 @asynccontextmanager
 async def _fingerprint_lock(deps: PydanticRunDeps, fp: str) -> AsyncIterator[None]:
     """
-    Acquire and release the reference-counted per-fingerprint serialization lock for ``fp``.
-
-    CONTRACT: entry lookup/creation and ``ref_count`` increment execute synchronously before ``await``
-    (atomic within one event-loop tick). Cleanup in ``finally`` is strictly synchronous without ``await``
-    (never acquiring ``deps.tools.lock``) so external cancellation cannot interrupt ``ref_count``
-    decrement or leak stale keys in ``deps.tools.fp_locks``. Releases ``entry.lock`` only when
-    ``acquired`` is True and evicts ``fp`` once ``ref_count`` reaches zero.
+    Acquire and release the reference-counted per-fingerprint serialization lock for `fp`.
+    Entry lookup/`ref_count` increment run synchronously before `await`; `finally` cleanup is strictly
+    synchronous (no `await`, never `deps.tools.lock`) so cancellation cannot leak stale `fp_locks` keys.
     """
     fp_locks = deps.tools.fp_locks
     entry = fp_locks.get(fp)
@@ -154,9 +147,8 @@ async def _preflight_tool_call(
         fp: str,
 ) -> None:
     """
-    Phase 1: check remaining wall-clock time (``remaining_seconds``) and any already-latched batch
-    ``termination_reason``, enforce anti-loop ``repeat_limit``, and consult the ``failed_actions`` cache under
-    ``tools.lock``.
+    Phase 1: check wall-clock and latched batch termination, enforce `repeat_limit`, and consult
+    the `failed_actions` cache under `tools.lock` (see `docs/adr/0005-pydantic-ai-integration-contract.md` §3–§5).
     """
     tools = deps.tools
     progress = deps.progress
@@ -213,7 +205,7 @@ async def _invoke_under_gate(
         tool_name: str,
         concurrency_safe: bool,
 ) -> tuple[int, ToolResult, int, int | None]:
-    """Phase 2: execute the tool under the RW concurrency gate outside ``tools.lock``."""
+    """Phase 2: execute the tool under the RW concurrency gate outside `tools.lock`."""
     tools = deps.tools
     progress = deps.progress
 
@@ -372,7 +364,7 @@ async def _commit_tool_outcome(
 
 
 def _make_tool_handler(spine_tool: Tool, registry: ToolRegistry) -> Callable[..., Awaitable[str]]:
-    """Wrap a ``ToolRegistry`` entry as a PydanticAI tool function preserving spine invariants."""
+    """Wrap a `ToolRegistry` entry as a PydanticAI tool function preserving spine invariants."""
     tool_name = spine_tool.name
     concurrency_safe = spine_tool.concurrency_safe
 
@@ -419,12 +411,10 @@ def _make_tool_handler(spine_tool: Tool, registry: ToolRegistry) -> Callable[...
 
 class _SpineDynamicToolset(WrapperToolset[PydanticRunDeps]):
     """
-    PydanticAI ``WrapperToolset`` filtering registered tools per step according to configured :class:`Toolset`s.
-
-    CONTRACT: marked with ``_DET_SPINE_TOOLSET_ATTR = True`` so ``_validate_external_agent()`` recognizes it as managed.
-    Combines always-visible native/static/anchor/activated tools with per-step async ``resolver`` outputs bounded by
-    nested ``asyncio.timeout(remaining)`` and ``asyncio.timeout(resolve_timeout_seconds)``, preserving deterministic
-    registration order.
+    `WrapperToolset` filtering registered tools per step according to configured `Toolset`s.
+    Marked `_DET_SPINE_TOOLSET_ATTR` so `_validate_external_agent()` recognizes it as managed; combines
+    always-visible tools with per-step async `resolver` outputs bounded by nested `asyncio.timeout`
+    (see `docs/adr/0005-pydantic-ai-integration-contract.md` §3–§5).
     """
 
     def __init__(
@@ -532,21 +522,11 @@ def build_registry_toolset(
         toolsets: Sequence[Toolset] = (),
 ) -> AbstractToolset[PydanticRunDeps]:
     """
-    Adapt selected ``det_spine`` tools, ``toolsets``, and ``ToolRegistry`` into a managed PydanticAI toolset.
-
-    CONTRACT:
-    - The inner ``FunctionToolset`` registers every native and ``toolsets`` tool; each handler delegates schema
-      validation, timeouts, truncation, ``ToolContext`` injection, and ``args_keys`` redaction to
-      :meth:`ToolRegistry.invoke`, while enforcing per-run ``policy.repeat_limit``, per-fingerprint serialization,
-      reader/writer concurrency gating, ``last_tool_ok`` fallback tracking, scoped dynamic tool activation,
-      unconditional post-execution tracing, paired lifecycle tool events, and post-call ``Budget`` checks.
-    - Tool error routing: non-retryable ``ToolResult`` errors (``retryable=False``, including permanent
-      :class:`~det_spine.tools.ToolDomainError` refusals) are cached in ``failed_actions`` and surfaced via
-      ``ToolFailed``; retryable errors (``retryable=True``) bypass ``failed_actions`` and surface via
-      ``ModelRetry``.
-    - When ``toolsets`` is non-empty, the result is wrapped in :class:`_SpineDynamicToolset`, which filters
-      the visible tool set per step (push resolvers and pull activation); otherwise the bare ``FunctionToolset``
-      is returned.
+    Adapt selected `det_spine` tools, `toolsets`, and `ToolRegistry` into a managed PydanticAI toolset.
+    Handlers delegate to `ToolRegistry.invoke` while enforcing per-run repeat/fingerprint/concurrency
+    invariants; non-retryable errors cache in `failed_actions` via `ToolFailed`, retryable via `ModelRetry`.
+    Wraps in `_SpineDynamicToolset` when `toolsets` is non-empty (see
+    `docs/adr/0005-pydantic-ai-integration-contract.md` §3–§5).
     """
     inner: FunctionToolset[PydanticRunDeps] = FunctionToolset(max_retries=max_retries)
     setattr(inner, _DET_SPINE_TOOLSET_ATTR, True)

@@ -1,8 +1,8 @@
-"""Reader/writer concurrency gating primitive for ``det_spine.runtime``.
+"""Reader/writer concurrency gating primitive for `det_spine.runtime`.
 
-Public symbols in this module are limited to the explicitly documented :class:`ToolConcurrencyGate`
-primitive. All other runtime internals outside ``det_spine.runtime.__all__`` are excluded from
-backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+Public symbols in this module are limited to the explicitly documented `ToolConcurrencyGate`
+primitive. All other runtime internals outside `det_spine.runtime.__all__` are excluded from
+backward-compatibility guarantees (see `docs/deprecation-policy.md`).
 """
 
 import asyncio
@@ -16,10 +16,10 @@ class ToolConcurrencyGate:
     """
     Writer-preference reader/writer gate bounding concurrent tool execution within a batch.
 
-    CONTRACT: tools marked ``concurrency_safe=True`` run concurrently up to ``max_concurrent`` while no
-    exclusive tool is active or waiting (preventing writer starvation). Tools marked ``concurrency_safe=False``
-    run exclusively with ``_active_safe == 0``. Cancelling a waiting exclusive caller decrements
-    ``_exclusive_waiters`` and wakes blocked callers via ``notify_all()`` so no deadlock can occur.
+    CONTRACT: tools marked `concurrency_safe=True` run concurrently up to `max_concurrent` while no
+    exclusive tool is active or waiting (preventing writer starvation). Tools marked `concurrency_safe=False`
+    run exclusively with `_active_safe == 0`. Cancelling a waiting exclusive caller decrements
+    `_exclusive_waiters` and wakes blocked callers via `notify_all()` so no deadlock can occur.
     """
 
     def __init__(self, max_concurrent: int) -> None:
@@ -32,7 +32,7 @@ class ToolConcurrencyGate:
 
     @asynccontextmanager
     async def slot(self, *, concurrency_safe: bool) -> AsyncIterator[None]:
-        """Acquire a shared (``concurrency_safe=True``) or exclusive execution slot."""
+        """Acquire a shared (`concurrency_safe=True`) or exclusive execution slot."""
         if concurrency_safe:
             async with self._cond:
                 await self._cond.wait_for(

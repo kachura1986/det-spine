@@ -1,8 +1,8 @@
-"""PydanticAI execution runner and builder for ``det_spine.runtime``.
+"""PydanticAI execution runner and builder for `det_spine.runtime`.
 
-Public symbols in this module are limited to those re-exported in ``det_spine.runtime.__all__``
-(:class:`PydanticAgentRunner` and :func:`build_pydantic_runner`). All other helpers in this module
-are INTERNAL and excluded from backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+Public symbols in this module are limited to those re-exported in `det_spine.runtime.__all__`
+(`PydanticAgentRunner` and `build_pydantic_runner`). All other helpers in this module
+are INTERNAL and excluded from backward-compatibility guarantees (see `docs/deprecation-policy.md`).
 """
 
 import asyncio
@@ -80,14 +80,14 @@ _EXPECTED_GROUP_EXCEPTIONS: tuple[type[BaseException], ...] = (
 
 
 def _compute_retry_limits(max_steps: int, repeat_limit: int) -> tuple[int, int]:
-    """Return ``(tool_retries, output_retries)`` keeping ``Budget`` and ``AgentPolicy`` authoritative."""
+    """Return `(tool_retries, output_retries)` keeping `Budget` and `AgentPolicy` authoritative."""
     tool_retries = max(max_steps * repeat_limit + 2, 8)
     output_retries = max_steps + 1
     return tool_retries, output_retries
 
 
 def _flatten_group_exceptions(exc: BaseExceptionGroup, out: list[BaseException]) -> None:
-    """Collect leaf exceptions from a ``BaseExceptionGroup`` in depth-first order."""
+    """Collect leaf exceptions from a `BaseExceptionGroup` in depth-first order."""
     for item in exc.exceptions:
         if isinstance(item, BaseExceptionGroup):
             _flatten_group_exceptions(item, out)
@@ -96,13 +96,7 @@ def _flatten_group_exceptions(exc: BaseExceptionGroup, out: list[BaseException])
 
 
 def _extract_expected_from_group(exc: BaseExceptionGroup) -> BaseException | None:
-    """
-    Extract the highest-priority known runner/PydanticAI exception from a TaskGroup ``ExceptionGroup``.
-
-    CONTRACT: checks ``_EXPECTED_GROUP_EXCEPTIONS`` in order; when multiple ``_TerminationAbort`` leaves
-    appear in the same group (e.g. mixed parallel tool failures), selects the highest-priority reason per
-    ``_TERMINATION_REASON_PRIORITY`` (the single source of truth for reason precedence).
-    """
+    """Extract the highest-priority known runner/PydanticAI exception from a TaskGroup `ExceptionGroup`."""
     leaves: list[BaseException] = []
     _flatten_group_exceptions(exc, leaves)
 
@@ -140,18 +134,14 @@ def build_pydantic_runner(
         sink_timeout_seconds: float | None = DEFAULT_EVENT_SINK_TIMEOUT_SECONDS,
 ) -> 'PydanticAgentRunner':
     """
-    Construct a singleton PydanticAI ``Agent`` and wrap it in :class:`PydanticAgentRunner`.
+    Construct a singleton PydanticAI `Agent` and wrap it in `PydanticAgentRunner`.
 
-    CONTRACT: called once per configured agent in the composition root (never per ``run()``). Computes
-    ``base_tool_schema_chars``, ``dynamic_pool_schema_chars``, and ``has_dynamic_toolsets`` up front via
-    ``compute_toolset_schema_chars()`` so :meth:`~det_spine.service.AgentService.estimate` can size prompts
-    synchronously with zero I/O. Because the singleton ``FunctionToolset``'s ``max_retries`` caps per-tool
-    retries ahead of per-run ``agent.run(..., retries={'tools': ...})`` overrides, ``build_registry_toolset()``
-    is constructed with a high static safety ceiling (``max(tool_retries, _TOOLSET_MAX_RETRIES_CEILING)``) so
-    per-run ``BudgetLimits.max_steps`` overrides above the startup default are never preempted; authoritative
-    step, retry, and anti-loop limits remain enforced by ``Budget`` (``task.budget_limits.max_steps``), per-run
-    ``agent.run(..., retries=...)`` (sized via :func:`_compute_retry_limits`), and ``_preflight_tool_call``
-    (``action_counts[fp] > policy.repeat_limit``).
+    CONTRACT: called once per configured agent in the composition root (never per `run()`). Computes
+    `base_tool_schema_chars` / `dynamic_pool_schema_chars` / `has_dynamic_toolsets` up front via
+    `compute_toolset_schema_chars()` so `AgentService.estimate` can size prompts synchronously.
+    `Budget` and `AgentPolicy` remain authoritative for step/retry/anti-loop limits — the static
+    `FunctionToolset.max_retries` ceiling never preempts per-run `BudgetLimits.max_steps`
+    (see ADR 0005, `docs/adr/0005-pydantic-ai-integration-contract.md` §3).
     """
     base_tool_schema_chars, dynamic_pool_schema_chars, has_dynamic_toolsets = compute_toolset_schema_chars(
         tools,
@@ -226,49 +216,13 @@ class PydanticAgentRunner:
             has_dynamic_toolsets: bool = False,
     ) -> None:
         """
-        Initialize the runner around a PydanticAI ``Agent``.
+        Initialize the runner around a PydanticAI `Agent`.
 
-        CONTRACT: validates ``tariff``, ``strict_usage``, ``request_timeout_seconds`` (via :class:`LLMRunConfig`),
-        ``sink_timeout_seconds``, and pre-flight tool schema metadata fail-fast before mutating ``agent`` in place
-        via ``ensure_agent_configured`` — ``task_instructions`` and ``validate_output`` hooks are attached, and
-        agents carrying their own ``output_validators`` or unmanaged toolsets are rejected. External
-        ``PydanticAgentRunner(agent)`` instances leave ``base_tool_schema_chars`` and ``dynamic_pool_schema_chars``
-        as ``None``, signaling :func:`~det_spine.context.estimate_preflight_cost` to emit
-        ``'tool_schema_chars_unavailable_for_external_runner'`` in ``assumptions``.
-
-        Args:
-            agent: PydanticAI ``Agent`` instance configured with a ``Model`` (without custom
-                ``output_validators`` or unmanaged tools/toolsets).
-            policy: Execution limits and guardrails (:class:`~det_spine.domain.AgentPolicy`).
-            tariff: Optional per-million token billing schedule (:class:`~det_spine.domain.TariffRates`).
-            strict_usage: When True, fail closed if a model response omits valid token usage statistics
-                (see :func:`~det_spine.runtime.output.extract_response_usage`).
-            provider: Optional explicit provider identifier (e.g. ``'openai'``) for retry classification
-                (see :class:`~det_spine.config.ModelSettings`); when ``None``, inferred automatically via
-                :func:`~det_spine.runtime.models.infer_provider`.
-            context_limits: Context window trimming, heuristic cost, and attachment byte limits.
-            request_timeout_seconds: Per-call LLM request timeout in seconds (bounded by ``BudgetLimits.max_seconds``).
-            retry_settings: Transient LLM retry policy (:class:`~det_spine.domain.RetrySettings`).
-            activatable_tools: Tool names from deferred dynamic toolsets eligible for side-channel
-                activation via ``ToolOutput.activate_tools``.
-            sink_timeout_seconds: Optional per-event timeout in seconds enforced on unguarded ``event_sink``
-                deliveries in :meth:`run_streaming` (defaults to :data:`DEFAULT_EVENT_SINK_TIMEOUT_SECONDS`;
-                ``None`` disables the per-event timeout).
-            base_tool_schema_chars: Optional precomputed character weight of always-visible tool schemas
-                (populated by :func:`build_pydantic_runner`; ``None`` for external runners).
-            dynamic_pool_schema_chars: Optional precomputed character weight of remaining unique tools in
-                connected dynamic toolsets (populated by :func:`build_pydantic_runner`; ``None`` for external
-                runners).
-            has_dynamic_toolsets: Whether the runner is configured with at least one ``ToolsetMode.DYNAMIC``
-                toolset.
-
-        Raises:
-            TypeError: If ``tariff`` is neither a :class:`TariffRates` instance nor ``None``,
-                ``strict_usage`` is not a ``bool``, or ``has_dynamic_toolsets`` is not a ``bool``.
-            ValueError: If ``request_timeout_seconds``, ``sink_timeout_seconds``, ``base_tool_schema_chars``,
-                or ``dynamic_pool_schema_chars`` is invalid, if only one schema size is ``None``, if
-                ``dynamic_pool_schema_chars`` is positive while ``has_dynamic_toolsets`` is ``False``, or if
-                ``agent`` carries unmanaged hooks/tools.
+        CONTRACT: validates LLM run parameters and pre-flight schema metadata fail-fast before mutating
+        `agent` via `ensure_agent_configured` (attaches `task_instructions` / `validate_output`;
+        rejects agents with their own `output_validators` or unmanaged toolsets). External
+        `PydanticAgentRunner(agent)` instances leave `base_tool_schema_chars` /
+        `dynamic_pool_schema_chars` as `None` — see `build_pydantic_runner` for the managed path.
         """
         llm_config = LLMRunConfig(
             tariff=tariff,
@@ -308,32 +262,32 @@ class PydanticAgentRunner:
 
     @property
     def max_attachment_bytes(self) -> int | None:
-        """Cumulative attachment byte ceiling configured via ``context_limits``, or ``None`` if uncapped."""
+        """Cumulative attachment byte ceiling configured via `context_limits`, or `None` if uncapped."""
         return self._llm_config.context_limits.max_attachment_bytes
 
     @property
     def sink_timeout_seconds(self) -> float | None:
-        """Per-event timeout in seconds applied to user ``EventSink`` deliveries, or ``None`` if uncapped."""
+        """Per-event timeout in seconds applied to user `EventSink` deliveries, or `None` if uncapped."""
         return self._sink_timeout_seconds
 
     @property
     def context_limits(self) -> ContextLimits:
-        """Configured :class:`~det_spine.context.ContextLimits` used for context trimming and pre-flight estimates."""
+        """Configured `ContextLimits` used for context trimming and pre-flight estimates."""
         return self._llm_config.context_limits
 
     @property
     def tariff(self) -> TariffRates | None:
-        """Configured :class:`~det_spine.domain.TariffRates` schedule, or ``None`` when unset."""
+        """Configured `TariffRates` schedule, or `None` when unset."""
         return self._llm_config.tariff
 
     @property
     def policy(self) -> AgentPolicy:
-        """Configured :class:`~det_spine.domain.AgentPolicy` governing retries and finalization."""
+        """Configured `AgentPolicy` governing retries and finalization."""
         return self._policy
 
     @property
     def configured_max_tokens(self) -> int | None:
-        """Configured per-call ``max_tokens`` from ``self._agent.model`` without invoking ``infer_model()``, or ``None``."""
+        """Configured per-call `max_tokens` from `self._agent.model` without invoking `infer_model()`, or `None`."""
         model = self._agent.model
         if not isinstance(model, Model):
             return None
@@ -341,12 +295,12 @@ class PydanticAgentRunner:
 
     @property
     def base_tool_schema_chars(self) -> int | None:
-        """Precomputed character weight of always-visible tool schemas, or ``None`` for external runners."""
+        """Precomputed character weight of always-visible tool schemas, or `None` for external runners."""
         return self._base_tool_schema_chars
 
     @property
     def dynamic_pool_schema_chars(self) -> int | None:
-        """Precomputed character weight of remaining dynamic tool schemas, or ``None`` for external runners."""
+        """Precomputed character weight of remaining dynamic tool schemas, or `None` for external runners."""
         return self._dynamic_pool_schema_chars
 
     @property
@@ -356,7 +310,7 @@ class PydanticAgentRunner:
 
     @property
     def model_name(self) -> str | None:
-        """Configured model identifier from ``self._agent.model`` without invoking ``infer_model()``, or ``None``."""
+        """Configured model identifier from `self._agent.model` without invoking `infer_model()`, or `None`."""
         model = self._agent.model
         if model is None:
             return None
@@ -422,7 +376,7 @@ class PydanticAgentRunner:
 
     @staticmethod
     async def _close_active_tool_calls(deps: PydanticRunDeps, *, error_code: str, retryable: bool) -> None:
-        """Emit synthetic ``ToolFinishedEvent`` for any in-flight tool calls interrupted by a handled abort."""
+        """Emit synthetic `ToolFinishedEvent` for any in-flight tool calls interrupted by a handled abort."""
         if deps.event_sink is None:
             return
 
@@ -455,8 +409,8 @@ class PydanticAgentRunner:
             captured: Sequence[ModelMessage],
     ) -> tuple[str | None, Finalization]:
         """
-        Unconditionally close any interrupted active tool calls via :meth:`_close_active_tool_calls`, then run
-        ``finalize_after_max_steps`` when enabled by policy, not fail-closed, and tool results exist.
+        Unconditionally close any interrupted active tool calls via `_close_active_tool_calls`, then run
+        `finalize_after_max_steps` when enabled by policy, not fail-closed, and tool results exist.
         """
         await self._close_active_tool_calls(
             deps,
@@ -474,7 +428,7 @@ class PydanticAgentRunner:
         )
 
     async def run(self, task: Task, *, trace: Trace) -> AgentResult:
-        """Execute ``task`` via PydanticAI while leaving ``trace`` closure to the caller."""
+        """Execute `task` via PydanticAI while leaving `trace` closure to the caller."""
         return await self._run_impl(task, trace=trace, event_sink=None)
 
     async def run_streaming(
@@ -484,7 +438,7 @@ class PydanticAgentRunner:
             trace: Trace,
             event_sink: EventSink,
     ) -> AgentResult:
-        """Execute ``task`` via PydanticAI while pushing lifecycle events to ``event_sink``."""
+        """Execute `task` via PydanticAI while pushing lifecycle events to `event_sink`."""
         validated_sink = validate_event_sink(event_sink)
         with guard_event_sink(
                 validated_sink,
@@ -502,7 +456,7 @@ class PydanticAgentRunner:
             user_prompt: str | Sequence[UserContent] | None,
             message_history: Sequence[ModelMessage],
     ) -> AgentResult:
-        """Run the instrumented PydanticAI loop with a concrete ``deps`` bundle and map handled aborts to ``AgentResult``."""
+        """Run the instrumented PydanticAI loop with a concrete `deps` bundle and map handled aborts to `AgentResult`."""
         task = deps.task
         trace = deps.trace
         budget = deps.budget
@@ -674,7 +628,7 @@ class PydanticAgentRunner:
             trace: Trace,
             event_sink: EventSink | None,
     ) -> AgentResult:
-        """Shared execution core for :meth:`run` and :meth:`run_streaming`."""
+        """Shared execution core for `run` and `run_streaming`."""
         budget = Budget(limits=task.budget_limits)
         validate_initial_messages(
             task.initial_messages,

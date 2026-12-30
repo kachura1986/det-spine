@@ -11,7 +11,7 @@ class RetrySettings(BaseModel):
     Per-agent transient LLM retry policy.
 
     CONTRACT: bounds only transient retry count, backoff delay, and minimum remaining wall-clock time required to
-    attempt a retry; per-request timeout is configured separately via ``ModelSettings.request_timeout_seconds``.
+    attempt a retry; per-request timeout is configured separately via `ModelSettings.request_timeout_seconds`.
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -44,8 +44,8 @@ class AgentPolicy(BaseModel):
     Agent limit and execution policy.
 
     CONTRACT: upper bounds on abnormal-situation counters prevent indefinite looping on source failures, repeated
-    retries, truncated outputs, postcondition failures, or excessive single-step tool fan-out, while
-    ``max_concurrent_tools`` caps parallel execution of tools marked ``concurrency_safe=True`` within a batch.
+    retries, truncated outputs, output_schema/postcondition failures, or excessive single-step tool fan-out, while
+    `max_concurrent_tools` caps parallel execution of tools marked `concurrency_safe=True` within a batch.
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -81,9 +81,9 @@ class AgentPolicy(BaseModel):
         ge=0,
         le=10,
         description=(
-            "Optional maximum number of retries after failed postcondition checks before terminating with "
-            "TerminationReason.POSTCONDITION_FAILED (0 stops on the first failure; None bounds retries "
-            "only by BudgetLimits.max_steps)."
+            "Optional maximum number of retries after failed output_schema or postcondition checks before "
+            "terminating with TerminationReason.POSTCONDITION_FAILED (0 stops on the first failure; None bounds "
+            "retries only by BudgetLimits.max_steps)."
         ),
     )
     fail_closed_on_budget: bool = Field(

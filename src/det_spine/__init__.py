@@ -1,12 +1,12 @@
-"""Public top-level facade for ``det_spine``.
+"""Public top-level facade for `det_spine`.
 
 Exposes the primary application-facing API: composition helpers, YAML/Pydantic configuration,
-:class:`AgentService`, :class:`AgentEventStream`, :class:`Task`, :class:`AgentResult`, runner protocols,
-tools/toolsets, tracing, and lazy re-exports from ``det_spine.runtime`` via ``__getattr__``
-(``PydanticAgentRunner``, ``build_pydantic_runner``, ``create_openai_chat_model``,
-``create_openai_responses_model``).
+`AgentService`, `AgentEventStream`, `Task`, `AgentResult`, runner protocols,
+tools/toolsets, tracing, and lazy re-exports from `det_spine.runtime` via `__getattr__`
+(`PydanticAgentRunner`, `build_pydantic_runner`, `create_openai_chat_model`,
+`create_openai_responses_model`).
 
-See :mod:`det_spine.domain` for the authoritative facade boundary between root exports and lower-level
+See `det_spine.domain` for the authoritative facade boundary between root exports and lower-level
 domain/integration helpers.
 """
 

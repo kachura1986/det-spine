@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1] - 2026-12-30
+
+### Added
+- **Reference examples `17`–`21` (`examples/`):**
+  - `17_zero_key_custom_runner_and_ci_eval.py` — offline, zero-API-key custom `StreamingAgentRunner` and CI eval with `sys.modules` zero-SDK isolation.
+  - `18_stateful_plan_chat.py` — multi-turn dialog backed by an external versioned `SessionStore` (ADR 0004) with optimistic-lock retries and store-grounded `output_schema` + `postcondition`.
+  - `19_prompt_injection_isolation.py` — two-contour privilege isolation (`untrusted_reader` → Python gateway → `privileged_executor`) plus deterministic security drills (`UNKNOWN_TOOL`, fan-out cutoff, `CONTENT_FILTER`).
+  - `20_human_in_the_loop_approval.py` — `Draft → Approve (HMAC-SHA256) → Execute` workflow with out-of-band `metadata` injection and idempotent payout deduplication.
+  - `21_multimodal_document_reconciliation.py` — multimodal VLM invoice reconciliation using `BinaryContent`, exact `Decimal` `output_schema`, and `fail_closed_on_budget=True`.
+- **Benchmarks report, ADR index & env template:** added `docs/benchmarks.md` (reproducible overhead, adversarial eval, and BM25/hybrid tool-search scaling tables via `uv run --frozen pytest -m benchmark -s`), `docs/adr/README.md` (ADR 0001–0005 index), and root `.env.example` (included in `sdist`).
+
+### Changed
+- **Examples alignment (`examples/`):** migrated `10`–`13` from manual JSON parsing inside `postcondition` to declarative `output_schema` / `output_schemas` and `result.data`, standardized headers across `01`–`21`, and removed private-symbol references.
+- **Docs & packaging (`README.md`, `docs/`, `CONTRIBUTING.md`, `examples/README.md`, `pyproject.toml`):** added the `Raw PydanticAI vs. det_spine` comparison table and live badges in `README.md`, aligned `PII-minimized / pseudonymized` wording (ADR 0002), documented `aminroudaki/decisio-gemma` tags/resources in `docs/manual.md`, standardized 3-tier docstring and single-backtick markup conventions, aligned package metadata on `runtime`, and bumped version to `0.12.1`.
+- **In-code hygiene (`src/det_spine/`):** switched internal imports in `providers/errors.py`, `providers/openai.py`, and `runtime/errors.py` to package-relative form and synchronized RST-free `Field(description=...)` text and docstrings without altering runtime logic.
+
 ## [0.12.0] - 2026-12-29
 
 ### Added

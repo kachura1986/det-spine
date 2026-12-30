@@ -18,7 +18,7 @@ class TariffRates(BaseModel):
     Immutable per-million token tariff schedule in a single billing currency (typically USD).
 
     CONTRACT: bills each token category at most once (no double-counting). For OpenAI and Gemini,
-    ``cache_write_cost_per_million`` can remain ``None`` (no-op since ``cache_write_tokens == 0``),
+    `cache_write_cost_per_million` can remain `None` (no-op since `cache_write_tokens == 0`),
     whereas for Anthropic / AWS Bedrock it should be set explicitly according to the configured
     cache TTL (e.g. 1.25x or 2.0x input cost).
     """
@@ -80,12 +80,8 @@ class TariffRates(BaseModel):
     ) -> float:
         """
         Calculate estimated LLM call cost for the given token breakdown without double-counting.
-
-        CONTRACT: requires all token counts to be non-negative strict ``int`` values (rejects ``bool``) and
+        Requires all token counts to be non-negative strict `int` values (rejects `bool`) and
         clamps inconsistent gateway breakdowns so billable token counts never go negative.
-
-        Raises:
-            ValueError: If any token count is negative or not a strict ``int``.
         """
         for label, count in (
                 ('in_tokens', in_tokens),
@@ -147,9 +143,9 @@ class BudgetLimits(BaseModel):
     """
     Resource limits for an agent run.
 
-    CONTRACT: the extra finalization call after ``max_steps`` does not increment the step counter.
-    ``max_tokens`` stays ``gt=0`` (rather than ``>= MIN_EXPECTED_TOKENS``) so ad-hoc runs and tests
-    can exercise ``BUDGET_TOKENS``; configured agents enforce the floor in ``AgentConfig``.
+    CONTRACT: the extra finalization call after `max_steps` does not increment the step counter.
+    `max_tokens` stays `gt=0` (rather than `>= MIN_EXPECTED_TOKENS`) so ad-hoc runs and tests
+    can exercise `BUDGET_TOKENS`; configured agents enforce the floor in `AgentConfig`.
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -160,7 +156,7 @@ class BudgetLimits(BaseModel):
             "Maximum number of LLM decision steps. Each attempt of an LLM call (including retries of "
             "transient failures) consumes one step; max_steps=1 disables retry. When the limit is "
             "reached, one additional finalization call (tools disabled) may be made if allowed by policy "
-            "and remaining wall-clock / token budgets."
+            "and remaining wall-clock, token, and cost budgets."
         ),
     )
     max_seconds: float = Field(gt=0, allow_inf_nan=False, description="Maximum wall-clock time in seconds.")
@@ -244,7 +240,7 @@ class Budget(BaseModel):
         """
         Return the remaining LLM cost budget.
 
-        CONTRACT: returns ``math.inf`` for a free model (``max_cost == 0``), so callers must not treat the result as
+        CONTRACT: returns `math.inf` for a free model (`max_cost == 0`), so callers must not treat the result as
         a finite cap.
         """
         if self.limits.max_cost == 0:
@@ -295,7 +291,7 @@ class Budget(BaseModel):
         Record resource usage for a completed LLM call atomically.
 
         Raises:
-            ValidationError: If any per-call value is negative, token counts are not strict ints, or ``cost``
+            ValidationError: If any per-call value is negative, token counts are not strict ints, or `cost`
             is not finite.
         """
         usage = _LLMUsage(
@@ -367,11 +363,11 @@ class Budget(BaseModel):
         Return a human-readable snapshot of current budget usage.
 
         Args:
-            elapsed_seconds: Optional pre-sampled wall-clock duration in seconds (defaults to ``self.elapsed()``)
-                so callers can keep ``seconds`` consistent across trace fields and ``AgentResult``.
+            elapsed_seconds: Optional pre-sampled wall-clock duration in seconds (defaults to `self.elapsed()`)
+                so callers can keep `seconds` consistent across trace fields and `AgentResult`.
 
         Raises:
-            ValueError: If ``elapsed_seconds`` is provided and is not a non-negative finite number.
+            ValueError: If `elapsed_seconds` is provided and is not a non-negative finite number.
         """
         if elapsed_seconds is None:
             elapsed = self.elapsed()

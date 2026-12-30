@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "det-spine"
-version = "0.12.0"
-description = "Deterministic harness for bounded tool-calling LLM agents"
+version = "0.12.1"
+description = "Deterministic runtime for bounded tool-calling LLM agents"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 authors = [{ name = "Ivan Kachura", email = "kachura1986@gmail.com" }]
-keywords = ["llm", "agents", "pydantic", "pydantic-ai", "harness"]
+keywords = ["llm", "agents", "runtime", "pydantic", "pydantic-ai", "harness"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Framework :: AsyncIO",
@@ -64,6 +64,7 @@ include = [
     "/tests",
     "/docs",
     "/examples",
+    "/.env.example",
     "/README.md",
     "/CONTRIBUTING.md",
     "/LICENSE",

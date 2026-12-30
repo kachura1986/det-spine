@@ -1,22 +1,11 @@
 """
 Example 14: 1,200-attribute category taxonomy search, interactive portal isolation, and versioned SSE streaming.
 
-Demonstrates:
-  1. Scaling to a 1,200-tool category taxonomy via hybrid (Push + Pull) `create_tool_search_toolset()`
-     backed by `InMemoryBM25SearchBackend` (`snake_case` tokenization, weighted fields, and 4..6 char
-     prefix stems), keeping `tool_schema_chars` compact on every step compared to exposing the full
-     static catalog.
-  2. Protecting the interactive moderator portal (`moderator_portal`) from background batch load
-     (`background_batch`) using two-level concurrency (`agent_semaphores` + global `semaphore`).
-  3. Live lifecycle streaming of single-field regeneration via `AgentService.stream()`, validating
-     `event.schema_version == EVENT_SCHEMA_VERSION` (`1`) and `ToolStartedEvent` <-> `ToolFinishedEvent`
-     pairing across all emitted milestones.
+Demonstrates: 1,200-tool taxonomy via hybrid `create_tool_search_toolset` + `InMemoryBM25SearchBackend`,
+two-level concurrency isolation (`agent_semaphores` + global `semaphore`), and `AgentService.stream()`
+SSE lifecycle events with `EVENT_SCHEMA_VERSION` validation.
 
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name
-  OPENAI_BASE_URL  - optional base URL
-  AGENT_API_MODE   - optional: 'responses' (default) or 'chat' (uses create_openai_chat_model)
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL, AGENT_API_MODE).
 
 Run:
   uv run python examples/14_taxonomy_search_and_moderation_sse.py
@@ -158,7 +147,7 @@ def build_taxonomy_entries(total_count: int = TAXONOMY_SIZE) -> list[ToolSearchE
         ),
     ]
 
-    # Synthesize the remaining ~1,196 category attributes across 8 realistic taxonomy groups.
+    # Synthesize the remaining 1,196 category attributes across 8 realistic taxonomy groups.
     domains: list[tuple[str, str, str, tuple[str, ...]]] = [
         ("mech", "Mechanical assembly tolerance", "mm", ("mechanics", "dimensions", "tolerance")),
         ("therm", "Thermal operating limit", "C", ("thermal", "ambient", "heat")),

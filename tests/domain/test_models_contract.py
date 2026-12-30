@@ -201,7 +201,7 @@ class _CallableTolerantJsonSchemaGenerator(GenerateJsonSchema):
 
 
 def _iter_schema_field_descriptions(node: Any, *, path: str = '$') -> Iterator[tuple[str, str]]:
-    """Yield ``(json_path, description)`` for field properties in ``model_json_schema()``, skipping model docstrings."""
+    """Yield `(json_path, description)` for field properties in `model_json_schema()`, skipping model docstrings."""
     if not isinstance(node, dict):
         return
 

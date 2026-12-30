@@ -28,7 +28,7 @@ _TOKENS_PER_MILLION: Final[float] = 1_000_000.0
 
 
 def _min_input_rate(tariff: TariffRates) -> float:
-    """Return the lowest configured per-million input token rate on ``tariff``."""
+    """Return the lowest configured per-million input token rate on `tariff`."""
     rate = tariff.input_cost_per_million
     if tariff.cached_input_cost_per_million is not None:
         rate = min(rate, tariff.cached_input_cost_per_million)
@@ -38,7 +38,7 @@ def _min_input_rate(tariff: TariffRates) -> float:
 
 
 def _max_input_rate(tariff: TariffRates) -> float:
-    """Return the highest configured per-million input token rate on ``tariff``."""
+    """Return the highest configured per-million input token rate on `tariff`."""
     rate = tariff.input_cost_per_million
     if tariff.cached_input_cost_per_million is not None:
         rate = max(rate, tariff.cached_input_cost_per_million)
@@ -48,7 +48,7 @@ def _max_input_rate(tariff: TariffRates) -> float:
 
 
 def _max_output_rate(tariff: TariffRates) -> float:
-    """Return the highest configured per-million output token rate on ``tariff``."""
+    """Return the highest configured per-million output token rate on `tariff`."""
     rate = tariff.output_cost_per_million
     if tariff.reasoning_output_cost_per_million is not None:
         rate = max(rate, tariff.reasoning_output_cost_per_million)
@@ -62,15 +62,12 @@ def estimate_window_min_input_cost(
         limits: ContextLimits,
 ) -> float:
     """
-    Estimate an approximate pre-flight input cost for ``context_window`` using character heuristics.
+    Estimate an approximate pre-flight input cost for `context_window` using character heuristics.
 
-    INTERNAL: shared between pre-flight estimation, ``det_spine.runtime.instrumentation``, and
-    ``det_spine.runtime.finalizer``; intentionally omitted from ``det_spine.context.__all__`` and
-    ``det_spine.__all__``. Heuristic approximation covering input text, multimodal weights, recorded
-    ``tool_calls``, and visible tool JSON schemas (excludes completion tokens). Divides estimated
-    characters by :attr:`~det_spine.context.ContextLimits.chars_per_token` and truncates to an integer
-    token count (see :class:`~det_spine.context.ContextLimits` for workload tuning); may overestimate
-    on long repetitive ASCII sequences where BPE merges repeated characters into fewer tokens.
+    INTERNAL: shared between pre-flight estimation, `det_spine.runtime.instrumentation`, and
+    `det_spine.runtime.finalizer`; omitted from public exports. Heuristic approximation covering
+    input text, multimodal weights, `tool_calls`, and visible tool schemas (excludes completion
+    tokens); may overestimate on long repetitive ASCII sequences.
     """
     window_chars = (
         context_window.window_chars
@@ -90,20 +87,13 @@ def compute_toolset_schema_chars(
         toolsets: Sequence[Toolset],
 ) -> tuple[int, int, bool]:
     """
-    Compute ``(base_tool_schema_chars, dynamic_pool_schema_chars, has_dynamic_toolsets)`` for an agent's tools.
+    Compute `(base_tool_schema_chars, dynamic_pool_schema_chars, has_dynamic_toolsets)` for an agent's tools.
 
-    INTERNAL: cross-layer helper shared between :func:`estimate_preflight_cost` and
-    ``det_spine.runtime.runner.build_pydantic_runner``; intentionally omitted from ``det_spine.context.__all__``
-    and ``det_spine.__all__``. ``base_tool_schema_chars`` sums schemas guaranteed visible on every step (native
-    ``tools``, all ``ToolsetMode.STATIC`` tools, and ``always_visible`` members of ``ToolsetMode.DYNAMIC``
-    toolsets). ``dynamic_pool_schema_chars`` sums all remaining unique tools across connected
-    ``ToolsetMode.DYNAMIC`` toolsets (covering push resolvers, deferred pull activation, and ``fallback_tools``
-    without double-counting ``always_visible``).
-
-    Raises:
-        TypeError: If any item in ``tools`` is not a :class:`Tool` or any item in ``toolsets`` is not a
-            :class:`Toolset`.
-        ValueError: If toolset names repeat or tool names collide across native tools and toolsets.
+    INTERNAL: cross-layer helper shared between `estimate_preflight_cost` and
+    `det_spine.runtime.runner.build_pydantic_runner`; omitted from public exports.
+    `base_tool_schema_chars` sums schemas visible on every step (native tools, STATIC tools,
+    `always_visible` DYNAMIC members); `dynamic_pool_schema_chars` sums the remaining unique
+    DYNAMIC tools without double-counting `always_visible`.
     """
     seen_tool_names: set[str] = set()
     base_chars = 0
@@ -150,7 +140,7 @@ def compute_toolset_schema_chars(
 
 
 def _group_projected_messages(projected: Sequence[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    """Partition projected initial messages into chronological turn groups matching runtime ``_group_model_messages``."""
+    """Partition projected initial messages into chronological turn groups matching runtime `_group_model_messages`."""
     groups: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
     for msg in projected:
@@ -169,22 +159,13 @@ class PreflightEstimate:
     """
     Synchronous zero-I/O pre-flight context and heuristic cost estimate for a candidate agent run.
 
-    CONTRACT: separates exact character-budget parity, dynamic-toolset baseline semantics, and heuristic
-    token/cost projection:
-    1. When ``has_dynamic_toolsets`` is ``False`` (and tool schema sizes are available), ``fits_context``,
-       ``overflow_code``, ``system_chars``, ``window_chars``, ``base_tool_schema_chars``, ``dropped_msgs``,
-       and ``multimodal_parts`` achieve character-for-character parity with the first runtime ``t='step'``
-       (or pre-flight ``ContextOverflow``).
-    2. When ``has_dynamic_toolsets`` is ``True``, ``fits_context`` reflects whether the request fits under
-       the ``always_visible`` baseline (recorded in ``assumptions`` as
-       ``'fits_context_uses_always_visible_baseline'``), NOT a guarantee for an arbitrary runtime resolver
-       response. ``dynamic_pool_schema_chars`` covers the remaining unique tool schemas across connected
-       dynamic toolsets, while ``max_step1_input_chars`` is capped at ``max_step_input_chars``.
-    3. ``estimated_in_tokens``, ``estimated_min_input_cost``, ``estimated_max_first_step_cost``, and
-       ``estimated_upper_bound_cost`` are heuristic projections derived from character budgets and
-       ``chars_per_token_used`` (recorded in ``assumptions`` as
-       ``'token_and_cost_estimates_use_chars_per_token_heuristic'``), NOT a guaranteed provider billing
-       ceiling.
+    CONTRACT: three semantic modes — (1) static parity: with no dynamic toolsets, `fits_context` /
+    `overflow_code` / char counts match the first runtime `t='step'` exactly; (2) dynamic
+    `always_visible` baseline: `fits_context` reflects the baseline only (see
+    `'fits_context_uses_always_visible_baseline'` in `assumptions`), not arbitrary resolver output;
+    (3) heuristic costs: token/cost fields derive from `chars_per_token_used` (see
+    `'token_and_cost_estimates_use_chars_per_token_heuristic'`), not a billing ceiling. See
+    `docs/manual.md#pre-flight-estimation-agentserviceestimate--estimate_preflight_cost`.
     """
 
     fits_context: bool
@@ -225,56 +206,12 @@ def estimate_preflight_cost(
     """
     Synchronously estimate context fit, trimming impact, and heuristic token/cost bounds with zero I/O.
 
-    CONTRACT:
-    - Pure and synchronous: never invokes async dynamic toolset resolvers, never copies binary attachment
-      buffers, never computes SHA-256 digests, never acquires semaphores, and never writes ``Trace`` files.
-    - Uses the same context-budget ceiling ``C = max_estimated_chars - reserved_output_chars``, schema
-      serializer (:func:`~det_spine.tools.tool.estimate_tool_schema_chars`), message sizing
-      (:func:`estimate_message_size`, :func:`count_message_multimodal_parts`), and turn-group selector
-      (:func:`select_context_groups`) as the runtime.
-    - Every prepared request that passes :func:`prepare_context` satisfies
-      ``system_chars + window_chars + tool_schema_chars <= C``; step-1 input characters are bounded above
-      by ``B_1 = min(C, system_chars + window_chars + base_tool_schema_chars + dynamic_pool_schema_chars)``
-      and steps ``2..max_steps`` (plus the optional post-``max_steps`` finalizer when
-      ``policy.finalize_on_max_steps and not policy.fail_closed_on_budget``) are bounded above by ``C``.
-    - See :class:`PreflightEstimate` for the three semantic rules recorded in ``assumptions``
-      (static parity, dynamic ``always_visible`` baseline, and ``chars_per_token`` heuristic costs).
-
-    Args:
-        system_prompt: Task-level system prompt.
-        messages: Non-empty sequence of starting message mappings (validated via
-            :func:`~det_spine.domain.project_initial_messages_for_sizing`).
-        context_limits: Context window limits governing ``C``, trimming, multimodal weights, and
-            ``chars_per_token``.
-        tariff: Optional billing tariff schedule; when ``None``, monetary estimates are ``0.0`` and
-            ``'tariff_not_configured'`` is added to ``assumptions``.
-        budget_limits: Optional run budget limits used to project multi-step upper bounds.
-        policy: Optional agent policy governing whether the extra post-``max_steps`` finalizer call is
-            included in ``estimated_upper_bound_cost``.
-        max_output_tokens_per_step: Optional per-call output token cap (e.g. ``ModelSettings.max_tokens``);
-            when ``None``, derived heuristically from ``reserved_output_chars / chars_per_token``.
-        tools: Native tools configured for the agent (mutually exclusive with explicit
-            ``base_tool_schema_chars`` / ``dynamic_pool_schema_chars``).
-        toolsets: Toolsets configured for the agent (mutually exclusive with explicit
-            ``base_tool_schema_chars`` / ``dynamic_pool_schema_chars``).
-        base_tool_schema_chars: Optional precomputed always-visible schema character weight. Must be paired
-            with ``dynamic_pool_schema_chars`` (both ``UNSET`` to compute from ``tools`` / ``toolsets``,
-            both ``None`` for unavailable external-runner schemas, or both non-negative ``int`` values).
-        dynamic_pool_schema_chars: Optional precomputed dynamic-pool schema character weight. Must be paired
-            with ``base_tool_schema_chars`` (both ``UNSET`` to compute from ``tools`` / ``toolsets``,
-            both ``None`` for unavailable external-runner schemas, or both non-negative ``int`` values).
-        has_dynamic_toolsets: Optional explicit dynamic-toolset flag when supplying precomputed schema
-            weights.
-        max_attachment_bytes: Optional cumulative attachment byte cap; ``UNSET`` inherits
-            ``context_limits.max_attachment_bytes``, ``None`` disables the byte cap.
-
-    Returns:
-        Frozen :class:`PreflightEstimate`.
-
-    Raises:
-        TypeError: On invalid argument types.
-        ValueError: On invalid messages, attachment byte limit violations, conflicting schema arguments,
-            duplicate tool/toolset names, or invalid numeric bounds.
+    CONTRACT: pure and synchronous — never invokes async resolvers, copies binary buffers, computes
+    SHA-256 digests, or writes traces; uses the same budget ceiling, schema serializer, message sizing,
+    and turn-group selector as the runtime. `base_tool_schema_chars` / `dynamic_pool_schema_chars`
+    must be supplied together: both `UNSET` computes them from `tools`/`toolsets` (mutually
+    exclusive with those args), both `None` means unavailable external-runner schemas, both non-negative
+    `int` are used verbatim. See `docs/manual.md#pre-flight-estimation-agentserviceestimate--estimate_preflight_cost`.
     """
     if not isinstance(system_prompt, str):
         raise TypeError(f'system_prompt must be a str; got {type(system_prompt).__name__}.')

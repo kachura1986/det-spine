@@ -18,7 +18,7 @@ from tracing._io_faults import (
 
 @pytest.fixture
 def _jsonl_open_dispatcher(monkeypatch: pytest.MonkeyPatch) -> _JsonlOpenDispatcher:
-    """Install one unified ``Path.open`` dispatcher shared across write-gate and fault-injector fixtures."""
+    """Install one unified `Path.open` dispatcher shared across write-gate and fault-injector fixtures."""
     return _JsonlOpenDispatcher(monkeypatch)
 
 
@@ -27,7 +27,7 @@ def install_io_fault_injector(
         monkeypatch: pytest.MonkeyPatch,
         _jsonl_open_dispatcher: _JsonlOpenDispatcher,
 ) -> Iterator[Callable[[Path], _IOFaultInjector]]:
-    """Install a cross-platform :class:`_IOFaultInjector` scoped to ``target_dir`` and clear it on teardown."""
+    """Install a cross-platform :class:`_IOFaultInjector` scoped to `target_dir` and clear it on teardown."""
     injectors: list[_IOFaultInjector] = []
     fs_patched = False
 
@@ -114,7 +114,7 @@ def install_io_fault_injector(
 def install_write_gate(
         _jsonl_open_dispatcher: _JsonlOpenDispatcher,
 ) -> Iterator[Callable[..., _WriteGate]]:
-    """Install a :class:`_WriteGate` on append-mode ``*.jsonl`` opens and auto-release on teardown."""
+    """Install a :class:`_WriteGate` on append-mode `*.jsonl` opens and auto-release on teardown."""
     gates: list[_WriteGate] = []
 
     def _install(

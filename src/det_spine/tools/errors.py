@@ -33,7 +33,7 @@ _TEMPORARY_EXCEPTION_NAMES = frozenset({
 })
 
 def _resolve_temporary_failure_log_level(level: TemporaryFailureLogLevel) -> int:
-    """Validate ``temporary_failure_log_level`` and map it to a stdlib ``logging`` level."""
+    """Validate `temporary_failure_log_level` and map it to a stdlib `logging` level."""
     if not isinstance(level, str) or level not in _TEMPORARY_FAILURE_LOG_LEVELS:
         raise ValueError(f"temporary_failure_log_level must be 'warning', 'info', or 'debug', got {level!r}.")
 
@@ -43,11 +43,9 @@ def _resolve_temporary_failure_log_level(level: TemporaryFailureLogLevel) -> int
 def is_temporary_failure(exc: Exception) -> bool:
     """
     Return True if the exception represents a temporary failure.
-
-    Unlike the LLM retry classifier (:mod:`det_spine.providers.errors`), HTTP 500..599 and the ``.status``
-    attribute (``include_status_attr=True``) are treated as temporary here because this only returns a
-    model-facing text ``Hint`` (``TEMPORARY_FAILURE`` / ``ModelRetry``) rather than triggering a hidden
-    paid LLM auto-retry.
+    Recognizes `TimeoutError`/`ConnectionError`, transport/timeout exceptions by class name across
+    the MRO, and HTTP 429 / 500..599 (incl. `.status` via `include_status_attr=True`). Unlike the
+    LLM retry classifier this only yields a model-facing hint — no provider/quota filtering.
     """
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
@@ -61,10 +59,8 @@ def is_temporary_failure(exc: Exception) -> bool:
 
 def retry_after_seconds(exc: Exception) -> float | None:
     """
-    Return the numeric retry delay in seconds from the exception or ``Retry-After`` header, or ``None`` if unavailable.
-
-    CONTRACT: accepts non-negative finite delta-seconds only; HTTP-date ``Retry-After`` values are intentionally
-    unsupported and return ``None``.
+    Return the numeric retry delay in seconds from the exception or `Retry-After` header, or `None`.
+    Accepts non-negative finite delta-seconds only; HTTP-date `Retry-After` values return `None`.
     """
     value = getattr(exc, 'retry_after', None)
 
@@ -91,11 +87,7 @@ def retry_after_seconds(exc: Exception) -> float | None:
 
 
 def log_exception(message: str, tool_name: str, exc: Exception, error_code: str) -> None:
-    """
-    Log an exception with structured tool execution context.
-
-    CONTRACT: full ``exc_info`` is written to standard ``logging``, not to the JSONL trace.
-    """
+    """Log an exception with structured tool context; full `exc_info` goes to `logging`, not JSONL."""
     logger.error(
         message,
         exc_info=(type(exc), exc, exc.__traceback__),
@@ -108,7 +100,7 @@ def log_exception(message: str, tool_name: str, exc: Exception, error_code: str)
 
 
 def validation_error_result(message: str, hint: str) -> ToolResult:
-    """Build a ``VALIDATION`` error result (``retryable=True``; not cached in ``failed_actions``)."""
+    """Build a `VALIDATION` error result (`retryable=True`; not cached in `failed_actions`)."""
     return ToolResult(
         status=ToolStatus.ERROR,
         error=ToolError(
@@ -121,7 +113,7 @@ def validation_error_result(message: str, hint: str) -> ToolResult:
 
 
 def unknown_tool_result(name: str, available: str) -> ToolResult:
-    """Build an ``UNKNOWN_TOOL`` error result (``retryable=True``; not cached in ``failed_actions``)."""
+    """Build an `UNKNOWN_TOOL` error result (`retryable=True`; not cached in `failed_actions`)."""
     return ToolResult(
         status=ToolStatus.ERROR,
         error=ToolError(
@@ -138,7 +130,7 @@ def unknown_tool_result(name: str, available: str) -> ToolResult:
 
 
 def execution_failed_result(tool_name: str) -> ToolResult:
-    """Build an ``EXECUTION_FAILED`` error result (``retryable=False``; cached in ``failed_actions``)."""
+    """Build an `EXECUTION_FAILED` error result (`retryable=False`; cached in `failed_actions`)."""
     return ToolResult(
         status=ToolStatus.ERROR,
         error=ToolError(
@@ -154,7 +146,7 @@ def execution_failed_result(tool_name: str) -> ToolResult:
 
 
 def temporary_failure_result(tool_name: str, retry_after: float | None) -> ToolResult:
-    """Build a ``TEMPORARY_FAILURE`` error result (``retryable=True``; not cached in ``failed_actions``)."""
+    """Build a `TEMPORARY_FAILURE` error result (`retryable=True`; not cached in `failed_actions`)."""
     if retry_after is None:
         hint = (
             f"Tool '{tool_name}' is temporarily unavailable. "
@@ -185,16 +177,10 @@ def domain_refusal_result(
         temporary_failure_log_level: TemporaryFailureLogLevel = 'warning',
 ) -> ToolResult:
     """
-    Log a controlled domain refusal or returned :class:`ToolError` and wrap it as a user-sourced :class:`ToolResult`.
-
-    CONTRACT: forces ``is_user_message=True`` and never logs with ``exc_info`` (unlike uncaught exceptions in
-    :func:`handle_execution_exception`, which log at ``ERROR`` with traceback). Standard logging levels by
-    :class:`ToolErrorCode`:
-    - ``EXECUTION_FAILED``: ``WARNING`` on every call.
-    - ``TEMPORARY_FAILURE``: ``temporary_failure_log_level`` (``'warning'``, ``'info'``, or ``'debug'``;
-      default ``'warning'``, configurable via :class:`~det_spine.config.ToolSettings` /
-      :class:`~det_spine.tools.registry.ToolRegistry`) so flapping upstreams stay visible without ``ERROR`` tracebacks.
-    - ``DOMAIN_REFUSED`` and ``VALIDATION``: ``DEBUG``.
+    Log a controlled domain refusal or returned `ToolError` and wrap it as a user-sourced `ToolResult`.
+    Forces `is_user_message=True` and never logs `exc_info`; log levels: `EXECUTION_FAILED` →
+    `WARNING`, `TEMPORARY_FAILURE` → `temporary_failure_log_level`, `DOMAIN_REFUSED`/`VALIDATION`
+    → `DEBUG`.
     """
     temp_log_level = _resolve_temporary_failure_log_level(temporary_failure_log_level)
     tool_error = (

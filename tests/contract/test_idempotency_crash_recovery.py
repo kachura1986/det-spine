@@ -320,7 +320,7 @@ if __name__ == '__main__':
 
 
 def _init_gateway_db(db_path: Path) -> None:
-    """Initialize durable SQLite receipts and mutations_log tables in ``db_path``."""
+    """Initialize durable SQLite receipts and mutations_log tables in `db_path`."""
     with contextlib.closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
         conn.execute('PRAGMA journal_mode = DELETE')
         conn.execute('PRAGMA synchronous = FULL')
@@ -385,7 +385,7 @@ def _run_worker_subprocess(
         cwd: Path,
         timeout: float = 30.0,
 ) -> tuple[int, str, str]:
-    """Execute ``_WORKER_SCRIPT`` in a clean subprocess with hard timeout and guaranteed kill/wait cleanup."""
+    """Execute `_WORKER_SCRIPT` in a clean subprocess with hard timeout and guaranteed kill/wait cleanup."""
     proc = subprocess.Popen(
         [sys.executable, '-c', _WORKER_SCRIPT, *args],
         cwd=cwd,

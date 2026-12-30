@@ -1,18 +1,17 @@
 import httpx2
 from openai import AsyncOpenAI
 
-from det_spine._utils import is_positive_finite_number
+from .._utils import is_positive_finite_number
 
 
 def validate_openai_client(client: AsyncOpenAI) -> None:
     """
-    Require ``max_retries=0`` and disabled read/write/pool timeouts so the model request owns deadlines.
+    Require `max_retries=0` and disabled read/write/pool timeouts so the model request owns deadlines.
+    Accepts `timeout=None` or `httpx2.Timeout` with only `connect` set (positive finite or `None`).
 
-    Accepts ``timeout=None`` or an ``httpx2.Timeout`` with ``read=None``, ``write=None``, ``pool=None``, and
-    ``connect`` set to a positive finite number or ``None``.
-
-    WARNING: a default ``AsyncOpenAI(max_retries=0)`` does NOT pass this check because of the SDK's built-in timeout -
-    pass ``timeout=None`` or ``httpx2.Timeout(None, connect=...)`` explicitly (note: ``httpx2``, not ``httpx``).
+    WARNING: a default `AsyncOpenAI(max_retries=0)` does NOT pass — the SDK's built-in timeout is active;
+    pass `timeout=None` or `httpx2.Timeout(None, connect=...)` explicitly (`httpx2`, not `httpx`;
+    see `docs/adr/0001-financially-safe-retries.md`).
     """
     if client.max_retries != 0:
         raise ValueError(

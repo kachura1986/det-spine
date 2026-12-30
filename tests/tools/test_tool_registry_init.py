@@ -129,7 +129,7 @@ def test_registry_rejects_sync_callables_at_registration(tools, expected_bad_nam
 
 
 async def test_registry_accepts_async_callable_object():
-    """A callable instance defining ``async def __call__`` is accepted and invokable."""
+    """A callable instance defining `async def __call__` is accepted and invokable."""
 
     class _AsyncCallableTool:
         async def __call__(self, value: str = "ok") -> str:

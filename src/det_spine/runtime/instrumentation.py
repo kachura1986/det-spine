@@ -1,7 +1,7 @@
-"""Per-run ``WrapperModel`` instrumentation and external-agent validation for ``det_spine.runtime``.
+"""Per-run `WrapperModel` instrumentation and external-agent validation for `det_spine.runtime`.
 
-INTERNAL: this module is not part of the public ``det_spine`` API and is excluded from
-backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+INTERNAL: this module is not part of the public `det_spine` API and is excluded from
+backward-compatibility guarantees (see `docs/deprecation-policy.md`).
 """
 
 import logging
@@ -60,14 +60,8 @@ _DET_SPINE_CONFIGURED_ATTR: Final[str] = '_det_spine_configured'
 
 def _discarded_model_response(response: ModelResponse) -> ModelResponse:
     """
-    Return a flagged placeholder ``ModelResponse`` that routes to ``validate_output`` and is excluded from history.
-
-    CONTRACT: PydanticAI skips ``output_validator`` on empty ``TextPart`` responses and would otherwise execute
-    truncated tool calls or short-circuit with ``OutputTokenLimitExceeded`` before ``truncation_limit``. Replacing
-    ``parts`` with ``_DISCARDED_RESPONSE_SENTINEL`` and clearing ``finish_reason`` forces ``validate_output``
-    (``ModelRetry``), while setting ``_DISCARDED_RESPONSE_FLAG`` in ``provider_details`` marks the placeholder for
-    exclusion from canonical history and subsequent model requests (see ADR 0005,
-    ``docs/adr/0005-pydantic-ai-integration-contract.md``).
+    Return a flagged placeholder `ModelResponse` that routes to `validate_output` and is excluded from history
+    (see `docs/adr/0005-pydantic-ai-integration-contract.md` §3, §5).
     """
     details: dict[str, Any] = (
         dict(response.provider_details)
@@ -85,12 +79,10 @@ def _discarded_model_response(response: ModelResponse) -> ModelResponse:
 
 class InstrumentedModel(WrapperModel):
     """
-    Per-run ``WrapperModel`` enforcing ``det_spine`` budgets, retries, no-progress guards, and PII-minimized
-    ``Trace`` records.
-
-    CONTRACT: wraps a single run's ``Model`` for the duration of that run to perform pre-flight context
-    preparation and budget checks, bounded transient retries, usage accounting and tracing, incomplete/empty
-    and fan-out response guards, and unmanaged tool-call auditing.
+    Per-run `WrapperModel` enforcing budgets, retries, no-progress guards, and PII-minimized `Trace` records.
+    Performs pre-flight context preparation, bounded transient retries, usage accounting/tracing,
+    incomplete/empty and fan-out guards, and unmanaged tool-call auditing (see
+    `docs/adr/0005-pydantic-ai-integration-contract.md` §3–§5).
     """
 
     def __init__(self, wrapped: Model, deps: PydanticRunDeps) -> None:
@@ -100,7 +92,7 @@ class InstrumentedModel(WrapperModel):
 
     @staticmethod
     def _estimate_tool_definition_chars(tool_def: ToolDefinition) -> int:
-        """Approximate serialized character weight of a single visible ``ToolDefinition``."""
+        """Approximate serialized character weight of a single visible `ToolDefinition`."""
         return measure_tool_schema_chars(
             name=tool_def.name,
             description=tool_def.description,
@@ -109,7 +101,7 @@ class InstrumentedModel(WrapperModel):
         )
 
     def _estimate_visible_tool_schemas_chars(self, function_tools: Sequence[ToolDefinition]) -> int:
-        """Compute cumulative serialized character weight of ``function_tools``, memoized per run by value."""
+        """Compute cumulative serialized character weight of `function_tools`, memoized per run by value."""
         total = 0
         cache = self._tool_def_chars_cache
         for tool_def in function_tools:
@@ -130,15 +122,9 @@ class InstrumentedModel(WrapperModel):
         """
         Enforce pre-flight step/time/token/cost budgets, trim history, and attach effective system instructions.
 
-        CONTRACT: injects ``budget.soft_warning()`` at most once per run (gated by
-        ``deps.progress.budget_warning_emitted``) as a trailing ``[observation]`` ``UserPromptPart`` on the active
-        request rather than mutating ``system_prompt``. Keeping the effective system prompt and ``system_hash``
-        invariant across all regular steps preserves provider prefix caching and post-mortem JSONL trace diffing (while
-        ``finalize_after_max_steps`` still places ``FINALIZE_ANCHOR`` in system instructions for its single tool-less
-        synthesis call). Accounts for serialized visible ``function_tools`` schemas from ``model_request_parameters``
-        when computing both history headroom and pre-flight cost. Pre-flight checks run in strict
-        ``time -> tokens -> cost`` order; ``remaining_cost <= 0.0`` is enforced whenever ``budget.remaining_cost()``
-        is finite (``max_cost > 0``), while the heuristic cost lower bound runs only when ``tariff is not None``.
+        Injects `budget.soft_warning()` at most once per run as a trailing `[observation]` `UserPromptPart`
+        (keeping `system_hash` invariant for prefix caching); accounts for visible `function_tools` schema
+        chars; pre-flight checks run in `time -> tokens -> cost` order.
         """
         deps = self._deps
         budget = deps.budget
@@ -302,8 +288,7 @@ class InstrumentedModel(WrapperModel):
         )
 
         if isinstance(outcome, RetryFailure):
-            # budget_exhausted: wall-clock expired before attempt start / during backoff (step unstarted, budget.steps
-            # not incremented, so skip trace.error); budget_time: expired after step start (records trace.error below)
+            # See RetryFailureKind in det_spine/runtime/retry.py.
             if outcome.kind == 'budget_exhausted':
                 raise _TerminationAbort(TerminationReason.BUDGET_TIME)
 
@@ -331,7 +316,7 @@ class InstrumentedModel(WrapperModel):
             latency_ms: int,
             model_request_parameters: ModelRequestParameters,
     ) -> tuple[ModelResponse, Reply, list[ToolCall]]:
-        """Account for LLM usage, normalize the response, emit ``Trace.step``, and enforce post-step budgets."""
+        """Account for LLM usage, normalize the response, emit `Trace.step`, and enforce post-step budgets."""
         deps = self._deps
         budget = deps.budget
         llm = deps.llm
@@ -426,7 +411,7 @@ class InstrumentedModel(WrapperModel):
             reply: Reply,
             tool_calls: list[ToolCall],
     ) -> ModelResponse | None:
-        """Handle incomplete, fan-out-exceeded, or empty model replies, returning a discarded placeholder or ``None`` on progress."""
+        """Handle incomplete, fan-out-exceeded, or empty model replies, returning a discarded placeholder or `None` on progress."""
         deps = self._deps
         budget = deps.budget
         progress = deps.progress
@@ -541,7 +526,7 @@ class InstrumentedModel(WrapperModel):
             tool_calls: list[ToolCall],
             model_request_parameters: ModelRequestParameters,
     ) -> None:
-        """Validate tool call envelopes and enforce ``repeat_limit``, tracing, and lifecycle events for unknown or non-dict calls."""
+        """Validate tool call envelopes and enforce `repeat_limit`, tracing, and lifecycle events for unknown or non-dict calls."""
         deps = self._deps
         budget = deps.budget
         tools = deps.tools
@@ -647,17 +632,17 @@ class InstrumentedModel(WrapperModel):
 
 
 def task_instructions(ctx: RunContext[PydanticRunDeps]) -> str:
-    """Inject ``Task.system_prompt`` into every model request regardless of ``message_history``."""
+    """Inject `Task.system_prompt` into every model request regardless of `message_history`."""
     return ctx.deps.task.system_prompt.strip()
 
 
 def mark_agent_configured(agent: Agent[Any, str]) -> None:
-    """Record that ``agent`` already has ``det_spine`` instructions and output validator hooks."""
+    """Record that `agent` already has `det_spine` instructions and output validator hooks."""
     setattr(agent, _DET_SPINE_CONFIGURED_ATTR, True)
 
 
 def _validate_external_agent(agent: Agent[Any, str]) -> None:
-    """Reject external ``Agent`` instances carrying unmanaged output validators or tools/toolsets."""
+    """Reject external `Agent` instances carrying unmanaged output validators or tools/toolsets."""
     if getattr(agent, '_output_validators', None):
         raise ValueError(
             'External Agent must not define custom output_validators; '
@@ -684,7 +669,7 @@ def _validate_external_agent(agent: Agent[Any, str]) -> None:
 
 
 def ensure_agent_configured(agent: Agent[Any, str]) -> None:
-    """Validate an external ``Agent`` and idempotently attach ``task_instructions`` and ``validate_output``."""
+    """Validate an external `Agent` and idempotently attach `task_instructions` and `validate_output`."""
     if getattr(agent, _DET_SPINE_CONFIGURED_ATTR, False):
         return
 

@@ -72,6 +72,23 @@ uvx twine check --strict dist/*
   `ResourceWarning` or unawaited-coroutine `RuntimeWarning`.
 - **Cross-platform tests:** Avoid POSIX-only primitives (such as `/dev/full`)
   in tests so `windows-latest` stays green alongside `ubuntu-latest`.
+- **Docstrings & inline comments:** Keep in-code documentation concise and avoid
+  duplicating `docs/adr/` or `docs/manual.md`:
+  - *Public API:* one-line summary + concise `CONTRACT:` (1–4 lines of caller
+    invariants + a link to `docs/adr/` or `docs/manual.md#...`). Document only
+    non-obvious parameters and non-trivial exceptions in `Raises:` (omit
+    mechanical type/range checks), and delegate shared parameters in wrappers.
+  - *`INTERNAL` modules & cross-layer helpers:* keep the `INTERNAL` marker (per
+    `docs/deprecation-policy.md` §1) and limit docstrings to 1–3 lines of intent
+    and critical local invariants without `Args:` / `Returns:` / `Raises:`.
+  - *Private (`_`-prefixed) modules & functions:* at most a one-line docstring
+    (or none for obvious predicates), keeping short inline "why" comments that
+    guard against subtle regressions.
+  - *Markup & schema hygiene:* use single backticks (`` `symbol` ``) instead of
+    Sphinx/RST roles (`:func:`, `:class:`, `:meth:`, `:mod:`, `:attr:`, `:data:`)
+    or double backticks. Do not alter `Field(description=...)` on Pydantic
+    models or tool prompt descriptions (`Tool.description` and tool `args_model`
+    fields) during docstring cleanup.
 
 ## Architectural Invariants
 
@@ -122,6 +139,7 @@ Changes to `src/det_spine/` must preserve the following contracts (enforced by
 - **Versioned wire schemas:** Bump `TRACE_SCHEMA_VERSION` or
   `EVENT_SCHEMA_VERSION` only for breaking wire-schema changes; document
   additive fields in `docs/manual.md` and `CHANGELOG.md`.
-- **Keep docs synchronized:** Update `CONTRACT:` docstrings, `docs/manual.md`,
-  and `README.md` in the same pull request whenever public behavior, defaults,
-  or limits change.
+- **Keep docs synchronized:** Update `docs/manual.md`, `README.md`, and the
+  corresponding concise `CONTRACT:` summaries (linking to `docs/adr/` or
+  `docs/manual.md` rather than duplicating full prose) in the same pull request
+  whenever public behavior, defaults, or limits change.

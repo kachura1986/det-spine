@@ -33,7 +33,7 @@ def _format_system_marker(
         ts: str | None = None,
         **fields: Any,
 ) -> str:
-    """Format an in-band system JSONL marker (without ``agent``) terminated by a newline."""
+    """Format an in-band system JSONL marker (without `agent`) terminated by a newline."""
     marker: dict[str, Any] = {
         'schema_version': TRACE_SCHEMA_VERSION,
         'run_id': run_id,
@@ -95,21 +95,12 @@ class TraceWriter:
     """
     Bounded-queue single-thread background writer for JSONL trace files.
 
-    CONTRACT:
-        - Decouples filesystem I/O (``mkdir``, ``open``, buffered ``write``, ``flush``, ``close``, and
-          retention ``unlink``) from the asyncio event loop via one bounded FIFO queue and one daemon worker thread.
-        - Hot-path recording and close scheduling are non-blocking and bounded in memory: queue overflow drops
-          records with a one-shot warning and emits in-band ``records_dropped`` markers in FIFO order; a
-          ``truncated_at_bytes`` marker triggered while saturated is preserved once per run; overflowing close
-          requests are deferred via bounded per-open-run state so file descriptors never leak.
-        - Automatic retention (``max_files`` and ``ttl_days``, ``None`` disables each bound) protects every open
-          handle owned by this writer (see :class:`RetentionIndex`). Assumes a single ``TraceWriter`` instance owns
-          ``runs_dir``; when multiple processes share one directory without external coordination, disable automatic
-          retention (``max_files=None, ttl_days=None``) and run
-          :func:`~det_spine.tracing.retention.prune_old_runs` out-of-band.
-        - Writes rely on standard ``TextIO`` buffering by default (with opt-in per-write ``fh.flush()``, used for
-          ``t='start'``); buffers are otherwise flushed on file close, explicit :meth:`flush`, clean :meth:`close`,
-          or best-effort ``atexit`` shutdown. Unflushed tail records may be lost on ``SIGKILL``/OOM.
+    CONTRACT: one bounded FIFO queue + one daemon worker thread own all filesystem I/O; queue overflow
+    drops records with a one-shot warning and in-band `records_dropped` markers; overflowing closes
+    defer via bounded per-run state so descriptors never leak. Automatic retention protects open
+    handles — assumes a single `TraceWriter` owns `runs_dir` (disable retention and run
+    `prune_old_runs` out-of-band for multi-process dirs). Writes rely on `TextIO` buffering; unflushed
+    tail records may be lost on `SIGKILL`/OOM.
     """
 
     def __init__(
@@ -124,22 +115,8 @@ class TraceWriter:
         """
         Initialize and start the background trace writer thread.
 
-        Args:
-            runs_dir: Directory where ``*.jsonl`` trace files are written.
-            max_queue_size: Maximum number of pending open/write commands (and independent cap on queued
-                close commands) in the queue.
-            max_files: Maximum number of trace files to retain in ``runs_dir``, or ``None`` to disable
-                count-based retention. Defaults to ``MAX_TRACE_FILES``.
-            ttl_days: Retention window in days for closed trace files, or ``None`` to disable
-                age-based retention. Defaults to ``TRACE_TTL_DAYS``.
-            max_file_bytes: Default per-run payload byte limit inherited by
-                :class:`~det_spine.tracing.recorder.Trace` instances created with this writer unless overridden
-                explicitly. Defaults to ``MAX_FILE_BYTES``.
-
-        Raises:
-            ValueError: If ``max_queue_size`` or ``max_file_bytes`` is not a positive ``int``,
-                ``max_files`` is not a non-negative ``int``, or ``ttl_days`` is not a non-negative
-                finite number.
+        `max_files`/`ttl_days` bound automatic retention (`None` disables each); `max_file_bytes`
+        is the default per-run payload limit inherited by `Trace` instances created with this writer.
         """
         validate_positive_int(max_queue_size, label='max_queue_size')
         validate_positive_int(max_file_bytes, label='max_file_bytes')
@@ -181,17 +158,17 @@ class TraceWriter:
 
     @property
     def max_file_bytes(self) -> int:
-        """Default per-run byte limit inherited by :class:`~det_spine.tracing.recorder.Trace` instances."""
+        """Default per-run byte limit inherited by `Trace` instances."""
         return self._max_file_bytes
 
     @property
     def closed(self) -> bool:
-        """True once :meth:`close` has been initiated or completed (no new traces should be opened)."""
+        """True once `close` has been initiated or completed (no new traces should be opened)."""
         return self._closing
 
     @property
     def _active_runs(self) -> frozenset[str]:
-        """Thread-safe snapshot of active run IDs tracked by ``_tracker``."""
+        """Thread-safe snapshot of active run IDs tracked by `_tracker`."""
         with self._lock:
             return frozenset(self._tracker.active_runs)
 
@@ -203,7 +180,7 @@ class TraceWriter:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        """Drain queued commands and block waiting for worker shutdown within the default :meth:`close` timeout."""
+        """Drain queued commands and block waiting for worker shutdown within the default `close` timeout."""
         self.close()
 
     def _enqueue_data(self, cmd: _OpenCmd | _WriteCmd) -> bool:
@@ -249,15 +226,15 @@ class TraceWriter:
         return False
 
     def _open(self, run_id: str, path: Path) -> bool:
-        """Schedule opening the trace file for ``run_id``; return True if enqueued, False if dropped."""
+        """Schedule opening the trace file for `run_id`; return True if enqueued, False if dropped."""
         return self._enqueue_data(_OpenCmd(run_id=run_id, path=path))
 
     def _write(self, run_id: str, line: str, *, flush: bool = False) -> bool:
-        """Schedule appending one pre-serialized JSONL line for ``run_id``; return True if enqueued."""
+        """Schedule appending one pre-serialized JSONL line for `run_id`; return True if enqueued."""
         return self._enqueue_data(_WriteCmd(run_id=run_id, line=line, flush=flush))
 
     def _truncate(self, run_id: str, line: str) -> None:
-        """Enqueue the terminal ``truncated_at_bytes`` marker, or latch it per active run if the queue is full."""
+        """Enqueue the terminal `truncated_at_bytes` marker, or latch it per active run if the queue is full."""
         with self._lock:
             if self._closing or not self._tracker.can_accept_write(run_id):
                 return
@@ -273,7 +250,7 @@ class TraceWriter:
                 self._cond.notify()
 
     def _close(self, run_id: str) -> None:
-        """Schedule closing the trace file for ``run_id`` without blocking, deferring if the close queue is full."""
+        """Schedule closing the trace file for `run_id` without blocking, deferring if the close queue is full."""
         warn_full = False
 
         with self._lock:
@@ -307,20 +284,9 @@ class TraceWriter:
         """
         Block until all commands, drop/truncation markers, and deferred closes queued so far are processed and flushed.
 
-        CONTRACT: synchronous barrier intended for tests and post-mortem tooling — do NOT call on a hot asyncio
-        event loop, as waiting on slow storage will block the caller thread up to ``timeout``. At most one flush
-        barrier may be in flight at a time; concurrent callers wait for the in-flight flush within their remaining
-        ``timeout`` before enqueueing their own barrier, so hung storage cannot accumulate unbounded ``_FlushCmd``
-        entries in memory.
-
-        Args:
-            timeout: Maximum seconds to wait for the flush barrier to complete.
-
-        Returns:
-            ``True`` if flushed within ``timeout``; ``False`` if closing, stopped, or timed out.
-
-        Raises:
-            ValueError: If ``timeout`` is not a positive finite number.
+        CONTRACT: synchronous barrier for tests and post-mortem tooling — do NOT call on a hot asyncio
+        event loop. At most one flush barrier may be in flight; concurrent callers wait for the
+        in-flight flush within their remaining `timeout`.
         """
         validate_positive_finite_number(timeout, label='timeout')
 
@@ -355,20 +321,9 @@ class TraceWriter:
         """
         Stop the background worker after draining queued commands, pending markers, and open files.
 
-        CONTRACT: returns ``True`` only when the worker thread has actually terminated, and ``False`` if
-        ``timeout`` expires while joining the thread. Never short-circuits solely on ``_closing``: if a prior
-        ``close()`` timed out while the worker remained alive, a subsequent ``close()`` waits again for worker
-        termination. Unregisters the ``atexit`` fallback once worker termination is confirmed. ``_StopCmd`` is
-        enqueued under ``_lock`` before releasing the lock to join the thread.
-
-        Args:
-            timeout: Maximum time in seconds to wait for worker termination.
-
-        Returns:
-            ``True`` if the worker thread stopped, ``False`` if ``timeout`` expired while still alive.
-
-        Raises:
-            ValueError: If ``timeout`` is not a positive finite number.
+        CONTRACT: returns `True` only when the worker thread has actually terminated; a prior timed-out
+        `close()` does not short-circuit a subsequent call. `_StopCmd` is enqueued under `_lock`
+        before releasing the lock to join the thread.
         """
         validate_positive_finite_number(timeout, label='timeout')
 
@@ -494,7 +449,7 @@ class TraceWriter:
             truncation_line: str | None,
             state: _WorkerState,
     ) -> None:
-        """Write any deferred ``records_dropped`` and ``truncated_at_bytes`` markers in FIFO order."""
+        """Write any deferred `records_dropped` and `truncated_at_bytes` markers in FIFO order."""
         ok = True
         if dropped_before > 0:
             ok = self._write_line(
@@ -543,7 +498,7 @@ class TraceWriter:
                 self._cond.wait()
 
     def _handle_open(self, cmd: _OpenCmd, state: _WorkerState) -> None:
-        """Open the JSONL file for ``cmd.run_id`` (creating ``runs_dir`` on demand) and update retention."""
+        """Open the JSONL file for `cmd.run_id` (creating `runs_dir` on demand) and update retention."""
         if cmd.run_id in state.failed_runs:
             return
 
@@ -571,7 +526,7 @@ class TraceWriter:
         state.retention.record_open(cmd.run_id, cmd.path, state.handles)
 
     def _handle_write(self, cmd: _WriteCmd, state: _WorkerState) -> None:
-        """Write any preceding ``records_dropped`` marker followed by ``cmd.line``, flushing when requested."""
+        """Write any preceding `records_dropped` marker followed by `cmd.line`, flushing when requested."""
         ok = True
         if cmd.dropped_before > 0:
             ok = self._write_line(
@@ -585,14 +540,7 @@ class TraceWriter:
                 self._flush_handle(cmd.run_id, fh, state)
 
     def _dispatch_data_cmd(self, cmd: _OpenCmd | _WriteCmd, state: _WorkerState) -> None:
-        """
-        Execute an open or write command and flush any deferred close or truncation once in-flight reaches zero.
-
-        CONTRACT: ``_tracker.inflight_counts`` covers both queued ``_OpenCmd``/``_WriteCmd`` items and the command
-        currently executing I/O in ``_worker``, and is decremented under ``_lock`` only after I/O finishes so a
-        deferred close (``close_requested``) or latched truncation (``pending_truncations``) never races ahead of
-        an active write.
-        """
+        """Execute an open/write cmd, flushing deferred close/truncation only once in-flight I/O reaches zero."""
         deferred_close: _CloseCmd | None = None
         deferred_trunc_drops = 0
         deferred_trunc_line: str | None = None
@@ -671,17 +619,7 @@ class TraceWriter:
             self._flush_cond.notify_all()
 
     def _worker(self) -> None:
-        """
-        Single consumer loop owning all file handles, retention index, and disk I/O.
-
-        CONTRACT: state checks and command enqueueing synchronize under ``_lock`` (never held across disk I/O or
-        thread join) so no command can be enqueued after ``_StopCmd`` and every command category stays bounded:
-        ``_OpenCmd`` + ``_WriteCmd`` <= ``max_queue_size``, ``_CloseCmd`` <= ``max_queue_size`` (overflowing closes
-        defer into ``_tracker.close_requested`` / ``_tracker.ready_closes``), ``_FlushCmd`` <= 1, and ``_StopCmd``
-        <= 1. Latched truncation markers in ``_tracker.ready_truncations`` drain eagerly in O(1) as ``_TruncateCmd``
-        (with preceding ``dropped_counts``) once a run's ``inflight_counts`` is 0, while ``truncated_runs`` remains
-        latched until ``_close`` so subsequent direct ``_write`` / ``_truncate`` calls stay rejected.
-        """
+        """Single consumer loop owning all file handles, retention index, and disk I/O."""
         state = _WorkerState(
             retention=RetentionIndex(
                 self._runs_dir,

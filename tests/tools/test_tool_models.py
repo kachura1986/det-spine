@@ -264,7 +264,7 @@ def test_tool_result_invariants_and_to_model() -> None:
 
 
 def test_tool_result_is_hashable() -> None:
-    """A ``list`` would break ``hash(ToolResult(...))`` despite ``frozen=True``; ``tuple`` keeps it hashable."""
+    """A `list` would break `hash(ToolResult(...))` despite `frozen=True`; `tuple` keeps it hashable."""
     assert isinstance(hash(ToolResult(status=ToolStatus.OK)), int)
     assert isinstance(hash(ToolResult(status=ToolStatus.OK, args_keys=('q', 'r'))), int)
     # Same args_keys -> equal hash (tuple equality).

@@ -76,9 +76,7 @@ def validation_hint(
 ) -> str:
     """
     Convert Pydantic validation errors into a hint for the LLM.
-
-    ``root_label`` / ``schema_label`` / ``empty_hint`` default to tool-argument wording;
-    structured-output callers pass answer-oriented labels instead.
+    Labels default to tool-argument wording; structured-output callers pass answer-oriented labels.
     """
     hints = [
         _format_single_error(error, root_label=root_label, schema_label=schema_label)
@@ -89,7 +87,7 @@ def validation_hint(
 
 
 def extract_http_status_code(exc: BaseException, *, include_status_attr: bool = False) -> int | None:
-    """Extract an integer HTTP status code from ``exc`` or ``exc.response``, or ``None`` if absent."""
+    """Extract an integer HTTP status code from `exc` or `exc.response`, or `None` if absent."""
     status = getattr(exc, 'status_code', None)
     if status is None and include_status_attr:
         status = getattr(exc, 'status', None)
@@ -104,7 +102,7 @@ def extract_http_status_code(exc: BaseException, *, include_status_attr: bool = 
 
 
 def get_header_ci(headers: Any, name: str) -> Any:
-    """Return header ``name`` from ``headers`` using case-insensitive lookup, or ``None`` if absent."""
+    """Return header `name` from `headers` using case-insensitive lookup, or `None` if absent."""
     if headers is None:
         return None
 
@@ -140,10 +138,7 @@ def get_header_ci(headers: Any, name: str) -> Any:
 
 
 def is_async_callable(fn: Any) -> bool:
-    """
-    Return True for ``async def`` functions/methods, callable instances with ``async def __call__``,
-    and ``functools.partial`` chains wrapping them; rejects classes (``type``) and sync functions returning awaitables.
-    """
+    """Return True for `async def` functions/methods and `functools.partial` chains wrapping them."""
     # Sync prologues would run before asyncio.wait_for, breaking timeout/budget guarantees
     while isinstance(fn, functools.partial):
         fn = fn.func
@@ -224,12 +219,9 @@ def stable_hash(obj: Any) -> str:
     """
     Return a 12-char unsalted SHA-256 hex digest for PII scrubbing and call fingerprinting.
 
-    CONTRACT: deterministic, unsalted SHA-256 truncated to 12 hex chars — anti-PII pseudonymization for free-text
-    user data, NOT a cryptographic commitment (see ADR 0002, ``docs/adr/0002-zero-pii-trace-boundary.md``).
-    Serializes with ``json.dumps(..., sort_keys=True, ensure_ascii=False, default=str)``; falls back to ``repr``
-    only when ``sort_keys=True`` raises ``TypeError`` (incomparable dict keys in malformed calls; deterministic
-    within a process, though not across processes for objects with address-based ``repr``). Circular references are
-    not caught and raise ``ValueError``.
+    CONTRACT: deterministic, unsalted SHA-256 truncated to 12 hex chars — anti-PII pseudonymization,
+    not a cryptographic commitment (see `docs/adr/0002-zero-pii-trace-boundary.md`). Falls back to
+    `repr` only when `sort_keys=True` raises `TypeError` (incomparable dict keys).
     """
     try:
         blob = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
@@ -241,16 +233,14 @@ def stable_hash(obj: Any) -> str:
 
 
 def strip_reasoning_tags(text: str) -> str:
-    """Strip <reasoning>/<think> blocks (including unclosed truncated tags) and whitespace."""
+    """Strip <reasoning>/<think> blocks (including unclosed truncated tags) and leading/trailing whitespace."""
     return RE_REASONING_TAGS.sub('', text).strip()
 
 
 def truncate_text(text: str, max_chars: int) -> str:
     """
-    Cap plain-text output to ``max_chars`` with a 2/3 head and 1/3 tail around a truncation marker.
-
-    Returns ``''`` when ``max_chars <= 0``, and falls back to ``text[:max_chars]`` if ``max_chars`` is too
-    small to fit even the truncation marker.
+    Cap plain-text output to `max_chars` with a 2/3 head and 1/3 tail around a truncation marker.
+    Returns `''` when `max_chars <= 0`.
     """
     if max_chars <= 0:
         return ''

@@ -1,25 +1,10 @@
 """
 Example 13: Multimodal VLM product photo inspection (zero-copy BinaryContent) and single-pass infostyle QC.
 
-Demonstrates:
-  1. Zero-copy multimodal attachment handling via `pydantic_ai.messages.BinaryContent(data=bytes, ...)`
-     (immutable `bytes` with `vendor_metadata=None` skips `copy.deepcopy` and memoizes per-run SHA-256).
-  2. Fail-fast `ContextLimits.max_attachment_bytes` validation: an oversized binary payload raises
-     `ValueError` BEFORE concurrency slot acquisition and BEFORE opening a `Trace` file.
-  3. Single-pass generation of a multi-block product copy payload (`headline`, `summary`, `highlights`,
-     `usage_notes`) gated by a synchronous infostyle `postcondition` checking:
-     - character length bounds both WITH spaces and WITHOUT spaces,
-     - strict ban on newline characters (`\\n`, `\\r`) and non-breaking spaces (`\\u00a0`),
-     - strict `"; "` delimiter formatting in the `highlights` block,
-     - cross-block non-duplication (no repeated clauses or excessive lexical overlap across blocks).
-  4. Zero-PII JSONL trace audit: raw image bytes, base64 payloads, and generated copy text never
-     enter trace files.
+Demonstrates: zero-copy `BinaryContent` image attachments bounded by `max_attachment_bytes`,
+and single-pass multi-block product copy gated by `output_schema` + infostyle `postcondition`.
 
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required vision-capable model name (e.g. 'gpt-4o-mini')
-  OPENAI_BASE_URL  - optional base URL
-  AGENT_API_MODE   - optional: 'responses' (default) or 'chat' (uses create_openai_chat_model)
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL, AGENT_API_MODE).
 
 Run:
   uv run python examples/13_multimodal_media_and_infostyle_qc.py
@@ -38,7 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from openai import AsyncOpenAI
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.messages import BinaryContent
 from pydantic_ai.models import Model
 
@@ -120,36 +105,28 @@ def _content_tokens(text: str) -> set[str]:
     return {tok.casefold() for tok in WORD_RE.findall(text)}
 
 
-def check_infostyle_blocks(answer: str) -> tuple[bool, str]:
+def check_infostyle_blocks(canonical_json: str) -> tuple[bool, str]:
     """
-    Synchronous postcondition enforcing infostyle catalog copy rules across all blocks in one pass.
+    Synchronous domain postcondition run after `output_schema` enforcing infostyle catalog copy rules.
 
     Checks:
-      1. Valid strict JSON schema (`ProductCopyBlocks`).
-      2. No newlines (`\\n`, `\\r`) or non-breaking spaces (`\\u00a0`) anywhere in any block.
-      3. Character lengths both WITH spaces and WITHOUT spaces within `BLOCK_BOUNDS`.
-      4. `highlights` formatted as at least 3 distinct concise facts joined strictly by `"; "` (no trailing `;`).
-      5. Cross-block non-duplication: no duplicate normalized clauses/sentences and bounded lexical
+      1. No newlines (`\\n`, `\\r`) or non-breaking spaces (`\\u00a0`) anywhere in any block.
+      2. Character lengths both WITH spaces and WITHOUT spaces within `BLOCK_BOUNDS`.
+      3. `highlights` formatted as at least 3 distinct concise facts joined strictly by `"; "` (no trailing `;`).
+      4. Cross-block non-duplication: no duplicate normalized clauses/sentences and bounded lexical
          overlap across `headline`, `summary`, `highlights`, and `usage_notes`.
     """
-    try:
-        parsed = ProductCopyBlocks.model_validate_json(answer)
-    except ValidationError as exc:
-        return False, (
-            "Return strictly a single raw JSON object without markdown fences matching keys "
-            "visual_inspection, headline, summary, highlights, usage_notes. "
-            f"Validation error: {exc.errors(include_url=False)}"
-        )
+    parsed = json.loads(canonical_json)
 
     violations: list[str] = []
     copy_blocks: dict[str, str] = {
-        "headline": parsed.headline,
-        "summary": parsed.summary,
-        "highlights": parsed.highlights,
-        "usage_notes": parsed.usage_notes,
+        "headline": parsed["headline"],
+        "summary": parsed["summary"],
+        "highlights": parsed["highlights"],
+        "usage_notes": parsed["usage_notes"],
     }
 
-    for name, raw_val in (("visual_inspection", parsed.visual_inspection), *copy_blocks.items()):
+    for name, raw_val in (("visual_inspection", parsed["visual_inspection"]), *copy_blocks.items()):
         if "\n" in raw_val or "\r" in raw_val:
             violations.append(f"Field '{name}' must not contain newline characters (\\n or \\r).")
         if "\u00a0" in raw_val:
@@ -175,7 +152,7 @@ def check_infostyle_blocks(answer: str) -> tuple[bool, str]:
             )
 
     # Strict `; ` delimiter check for `highlights`.
-    highlights = parsed.highlights
+    highlights = parsed["highlights"]
     if highlights.endswith(";"):
         violations.append("Field 'highlights' must not end with a trailing semicolon.")
     if re.search(r"(?:\s;|;(?!\s))", highlights):
@@ -251,13 +228,14 @@ def print_result(result: AgentResult) -> None:
         f"Status: reason={result.reason.value} | verified={result.verified} | "
         f"steps={result.steps} | tokens={result.tokens} | cost=${result.cost:.5f}"
     )
-    if result.answer:
-        parsed = ProductCopyBlocks.model_validate_json(result.answer)
+    if result.data is not None:
         for field_name in ("visual_inspection", "headline", "summary", "highlights", "usage_notes"):
-            val = getattr(parsed, field_name)
+            val = str(result.data[field_name])
             print(
                 f"  {field_name:<18} (chars={len(val)}, no_spaces={len(val.replace(' ', ''))}): {val}"
             )
+    elif result.answer:
+        print(f"  Candidate: {result.answer}")
 
 
 async def main() -> None:
@@ -278,7 +256,7 @@ async def main() -> None:
 
     base_url = os.getenv("OPENAI_BASE_URL") or None
 
-    # Immutable bytes payload -> zero-copy fast path in domain._snapshot and per-run SHA-256 memoization.
+    # Immutable bytes payload -> zero-copy fast path for bytes BinaryContent and per-run SHA-256 memoization.
     jpeg_bytes: bytes = base64.b64decode(SAMPLE_PRODUCT_JPEG_B64)
     assert type(jpeg_bytes) is bytes and jpeg_bytes.startswith(b"\xff\xd8")
 
@@ -328,12 +306,14 @@ async def main() -> None:
                             ),
                             system_prompt=VLM_INFOSTYLE_PROMPT,
                             tools=(),
+                            output_schema="product_copy_blocks",
                             postcondition="infostyle_qc",
                         ),
                     },
                     model_factory=build_model,
                     trace_writer=trace_writer,
                     postconditions={"infostyle_qc": check_infostyle_blocks},
+                    output_schemas={"product_copy_blocks": ProductCopyBlocks},
                     max_concurrent_runs=2,
                     queue_timeout_seconds=15.0,
                 )
@@ -388,6 +368,7 @@ async def main() -> None:
 
         print_result(result)
         assert result.verified and result.reason is TerminationReason.DONE
+        assert result.data is not None
 
         # Zero-PII & binary-free JSONL audit.
         assert result.trace_path is not None

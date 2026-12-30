@@ -1,28 +1,11 @@
 """
 Example 16: Structured output, per-run budget overrides, zero-I/O pre-flight estimation, and trace calibration.
 
-Demonstrates:
-  1. In-memory configuration parsing via ``parse_agent_configs()`` with gateway settings
-     (``parallel_tool_calls=False``, plus ``seed=42`` in Chat Completions mode).
-  2. Declarative structured output (``output_schema`` + ``output_schemas`` catalog -> ``AgentResult.data``
-     and canonical ``sort_keys=True`` JSON ``answer``) composed with a domain ``postcondition`` in one attempt.
-  3. Synchronous zero-I/O pre-flight checks via ``AgentService.estimate()`` (``PreflightEstimate``):
-     - Scenario 1 (static tools): character-for-character parity between ``service.estimate()`` and the first
-       real ``t='step'`` JSONL record, per-run ``budget_limits`` override, and flat 5-field token breakdown
-       (``in_tokens``, ``out_tokens``, ``cached_tokens``, ``cache_write_tokens``, ``reasoning_tokens``).
-     - Scenario 2 (dynamic tool search): 60-tool ``create_tool_search_toolset()`` fits under the
-       ``always_visible`` baseline (``has_dynamic_toolsets=True``) even when ``dynamic_pool_schema_chars``
-       exceeds ``C = max_estimated_chars - reserved_output_chars``, while ``B_1 <= C`` holds in runtime.
-     - Scenario 3 (overflow gate & what-if budgets): synchronous rejection of an oversized prompt
-       (``fits_context=False``, ``overflow_code='pinned_turns_too_large'``) and upper-bound cost comparison
-       across per-run ``BudgetLimits`` overrides with zero network I/O and zero trace files created.
-  4. Offline density calibration via ``det_spine.tracing.calibrate_chars_per_token()`` and Zero-PII audit.
+Demonstrates: `parse_agent_configs` gateway settings, `output_schema`/`output_schemas` ->
+`result.data`, `AgentService.estimate()` parity with real `t='step'` records, overflow gate
+what-if budgets, and `calibrate_chars_per_token`.
 
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name
-  OPENAI_BASE_URL  - optional base URL
-  AGENT_API_MODE   - optional: 'responses' (default) or 'chat' (uses create_openai_chat_model with seed=42)
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL, AGENT_API_MODE).
 
 Run:
   uv run python examples/16_structured_output_and_preflight.py
@@ -343,9 +326,9 @@ async def main() -> None:
         },
     }
 
-    configs = parse_agent_configs(raw_configs, source="inline_0_12_demo")
+    configs = parse_agent_configs(raw_configs, source="inline_16_demo")
 
-    with tempfile.TemporaryDirectory(prefix="det_spine_012_") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="det_spine_016_") as tmp_dir:
         runs_dir = Path(tmp_dir)
         with TraceWriter(runs_dir) as trace_writer:
             async with AsyncOpenAI(

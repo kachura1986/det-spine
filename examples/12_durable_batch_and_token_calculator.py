@@ -1,24 +1,11 @@
 """
 Example 12: Durable SQLite batch worker (ADR 0004), exhaustive 15-reason routing, and token density calibrator.
 
-Demonstrates:
-  1. External durable batch orchestration in SQLite keyed by PRIMARY KEY (sku_id, attribute_id, version)
-     per ADR 0004: Pass 1 processes a batch with one injected LLM_TIMEOUT failure; Pass 2 resumes from
-     SQLite, skipping already-completed rows (zero double-billing) and retrying only `retry_scheduled`.
-  2. Exhaustive routing of all 15 TerminationReason values via static `match` + `assert_never`, verified
-     deterministically across the full enum matrix.
-  3. Unbounded batch trace retention via `TraceWriter(..., max_files=None)` so high-volume batches do
-     not evict earlier traces past the default 500-file cap.
-  4. Automatic `ContextLimits.chars_per_token` calibration from pure-text `t='step'` JSONL records
-     without preceding postcondition failures (`system_chars + window_chars + tool_schema_chars` vs.
-     actual `in_tokens`, TRACE_SCHEMA_VERSION = 1) and cost/token forecast for the next 1,000-SKU batch
-     via `TariffRates.calculate_cost()`.
+Demonstrates: external durable batch orchestration keyed by PRIMARY KEY (resume skips completed
+rows, zero double-billing), exhaustive `TerminationReason` routing, unbounded trace retention,
+and `calibrate_chars_per_token` cost forecasting.
 
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name
-  OPENAI_BASE_URL  - optional base URL
-  AGENT_API_MODE   - optional: 'responses' (default) or 'chat' (uses create_openai_chat_model)
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL, AGENT_API_MODE).
 
 Run:
   uv run python examples/12_durable_batch_and_token_calculator.py
@@ -37,7 +24,7 @@ from types import SimpleNamespace
 from typing import assert_never
 
 from openai import AsyncOpenAI
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.wrapper import WrapperModel
@@ -310,18 +297,6 @@ def seed_jobs(conn: sqlite3.Connection, rows: list[tuple[str, str, int, str]]) -
     conn.commit()
 
 
-def check_normalized_json(answer: str) -> tuple[bool, str]:
-    """Synchronous postcondition validating normalized batch attribute output."""
-    try:
-        NormalizedAttribute.model_validate_json(answer)
-    except ValidationError as exc:
-        return False, (
-            "Return strictly raw JSON with keys sku_id, attribute_id, normalized_value. "
-            f"Validation error: {exc.errors(include_url=False)}"
-        )
-    return True, "ok"
-
-
 async def run_batch_pass(
         *,
         conn: sqlite3.Connection,
@@ -381,7 +356,9 @@ async def run_batch_pass(
                 decision.db_status,
                 result.reason.value,
                 1 if result.verified else 0,
-                result.answer if decision.store_verified_value else None,
+                result.data["normalized_value"]
+                if (decision.store_verified_value and result.data is not None)
+                else None,
                 result.answer if decision.store_candidate else None,
                 result.run_id,
                 result.trace_path,
@@ -420,7 +397,6 @@ def calibrate_tokens_and_forecast(
     if cal is None:
         raise RuntimeError("No pure-text step records with in_tokens > 0 found for calibration.")
 
-    # Validate the calibrated value directly against ContextLimits.
     calibrated_limits = ContextLimits(chars_per_token=cal.recommended_chars_per_token)
 
     pure_text_steps = cal.sample_steps
@@ -567,12 +543,12 @@ async def main() -> None:
                                 context=ContextLimits(),
                                 system_prompt=NORMALIZER_PROMPT,
                                 tools=(),
-                                postcondition="normalized_json",
+                                output_schema="normalized_attribute",
                             ),
                         },
                         model_factory=build_model,
                         trace_writer=trace_writer,
-                        postconditions={"normalized_json": check_normalized_json},
+                        output_schemas={"normalized_attribute": NormalizedAttribute},
                         max_concurrent_runs=2,
                         queue_timeout_seconds=15.0,
                     )
@@ -592,6 +568,7 @@ async def main() -> None:
             assert len(pass2_executed) == 1
             assert pass2_executed[0][0] == "SKU-PWR-103"
             assert pass2_executed[0][3].verified and pass2_executed[0][3].reason is TerminationReason.DONE
+            assert pass2_executed[0][3].data is not None
 
             db_rows = conn.execute(
                 "SELECT sku_id, attribute_id, version, status, attempts, verified, verified_value "

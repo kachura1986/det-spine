@@ -51,7 +51,7 @@ def _emit_tool(trace: Trace, name: str, *, step: int = 1) -> None:
 
 
 def _assert_logged_errno(record: logging.LogRecord, expected_errno: int) -> None:
-    """Assert ``record.exc_info`` captures an ``OSError`` carrying ``expected_errno``."""
+    """Assert `record.exc_info` captures an `OSError` carrying `expected_errno`."""
     assert record.exc_info is not None
     exc = record.exc_info[1]
     assert isinstance(exc, OSError)

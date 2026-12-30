@@ -2,21 +2,16 @@
 
 This document defines the rules governing changes to the public API, YAML configuration models, versioned wire schemas, and behavioral defaults of `det_spine` across the `0.x` release series on the path to `1.0.0`.
 
-> **Effective baseline:** The runtime `DeprecationWarning` cycle in this policy applies to changes introduced **after** the `0.11.x` baseline (starting with `0.12.0+`). No public-API runtime `DeprecationWarning` is emitted in `0.11.x`.
+> **Effective baseline:** The runtime `DeprecationWarning` cycle in this policy applies to changes introduced **after** the `0.11.x` baseline (starting with `0.12.0+`). No public-API runtime `DeprecationWarning` was emitted in `0.11.x`.
 
 ## 1. Public Contract Boundary
 
 ### Covered by Backward-Compatibility Guarantees
 
-* **Public Python API:**
-  * all symbols exported in `det_spine.__all__`;
-  * all symbols exported in the `__all__` lists of public subpackages (`det_spine.domain`, `det_spine.context`, `det_spine.tools`, `det_spine.tracing`, `det_spine.providers`, and `det_spine.runtime`);
-  * documented public classes and helpers in root modules (`det_spine.builder`, `det_spine.config`, `det_spine.runner`, and `det_spine.service`) as well as explicitly documented public runtime primitives such as `det_spine.runtime.gate.ToolConcurrencyGate` (also re-exported as `det_spine.runtime.toolset.ToolConcurrencyGate`).
+* **Public Python API:** all symbols exported in `det_spine.__all__` and the `__all__` lists of public subpackages (`det_spine.domain`, `det_spine.context`, `det_spine.tools`, `det_spine.tracing`, `det_spine.providers`, and `det_spine.runtime`); documented public classes and helpers in root modules (`det_spine.builder`, `det_spine.config`, `det_spine.runner`, and `det_spine.service`) as well as explicitly documented public runtime primitives such as `det_spine.runtime.gate.ToolConcurrencyGate` (also re-exported as `det_spine.runtime.toolset.ToolConcurrencyGate`).
 * **YAML Configuration (`agents.yaml`):** the field structure and validation rules of `AgentConfig` and its nested `frozen=True, extra='forbid'` Pydantic models.
-* **Versioned Data Schemas:**
-  * the `AgentEvent` streaming wire contract, governed by `EVENT_SCHEMA_VERSION`;
-  * the Zero-PII JSONL trace record format (`Trace` / `TraceWriter`), governed by `TRACE_SCHEMA_VERSION`.
-* **Documented Behavioral Invariants:** contracts explicitly stated in docstring `CONTRACT:` blocks, `docs/manual.md`, and `docs/adr/`.
+* **Versioned Data Schemas:** the `AgentEvent` streaming wire contract (`EVENT_SCHEMA_VERSION`) and the Zero-PII JSONL trace record format (`Trace` / `TraceWriter`, `TRACE_SCHEMA_VERSION`).
+* **Documented Behavioral Invariants:** contracts explicitly stated in `docs/manual.md`, `docs/adr/`, and public docstring `CONTRACT:` blocks. In code, a `CONTRACT:` block states only the concise normative invariant for callers and links to the canonical section in `docs/adr/` or `docs/manual.md` rather than duplicating the full specification.
 
 ### Excluded from Compatibility Guarantees
 

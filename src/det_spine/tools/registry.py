@@ -42,11 +42,8 @@ _HARD_MAX_OUTPUT_CHARS: Final[int] = 500_000
 def _attach_args_keys(res: ToolResult, keys: tuple[str, ...]) -> ToolResult:
     """
     Attach redacted schema field names to post-validation error results for tracing.
-
-    CONTRACT: every error path in ``invoke()`` that has *validated arguments* must carry ``args_keys`` — the trace
-    relies on it to prove raw argument names were not persisted (validation and unknown-tool paths return before
-    argument validation and carry an empty tuple by design). Any new error return added *after* ``safe_keys`` is
-    computed must go through this helper; a bare ``return`` there would silently emit ``()`` and break the guarantee.
+    Every error path in `invoke()` that has validated arguments MUST go through this helper — a bare
+    `return` would emit empty `args_keys` and break the no-raw-names trace guarantee.
     """
     return replace(res, args_keys=keys)
 
@@ -65,30 +62,10 @@ class ToolRegistry:
         """
         Initialize the registry with the given tools.
 
-        CONTRACT: validates registry-level invariants fail-fast — ``default_timeout_seconds`` and ``max_output_chars``
-        must be positive when provided (``None`` only allowed for an empty registry), every item in ``tools`` must be
-        a :class:`Tool` instance whose ``fn`` is an async callable (a sync tool would silently bypass the per-tool
-        timeout and run budget at ``invoke()``), and tool names must be unique. Per-tool field checks
-        (``name``, ``description``, ``args_model``, ``truncate``, ``timeout_seconds``, ``max_output_chars``,
-        ``concurrency_safe``, ``takes_context``, ``strict`` and strict JSON Schema) are enforced by :class:`Tool`
-        ``__post_init__``.
-
-        Args:
-            tools: Iterable of Tool objects.
-            default_timeout_seconds: Fallback timeout applied to tools that do not define ``timeout_seconds``.
-                Required when ``tools`` is non-empty.
-            max_output_chars: Fallback output character budget applied to tools that do not define
-                ``max_output_chars``. Required when ``tools`` is non-empty.
-            temporary_failure_log_level: Standard logging level for controlled
-                :attr:`ToolErrorCode.TEMPORARY_FAILURE` errors (see
-                :func:`~det_spine.tools.errors.domain_refusal_result`).
-
-        Raises:
-            ValueError: If ``default_timeout_seconds`` is not a positive finite number, ``max_output_chars`` is not
-                a positive int, ``temporary_failure_log_level`` is not ``'warning'``, ``'info'``, or ``'debug'``,
-                a required fallback limit is ``None`` for a non-empty registry, or tool names repeat.
-            TypeError: If any item in ``tools`` is not a :class:`Tool` instance or any tool's ``fn``
-                is not an async callable.
+        CONTRACT: validates fail-fast — positive `default_timeout_seconds`/`max_output_chars` when
+        provided (`None` only for an empty registry), every item a `Tool` with async-callable `fn`
+        (a sync tool would bypass timeout and run budget), and unique names. Per-tool field checks are
+        enforced by `Tool` `__post_init__`.
         """
         if default_timeout_seconds is not None:
             validate_positive_finite_number(default_timeout_seconds, label="default_timeout_seconds")
@@ -123,18 +100,8 @@ class ToolRegistry:
     def fingerprint(call: Any) -> str:
         """
         Return a stable fingerprint of the tool name and raw arguments; used to detect repeated identical calls.
-
-        CONTRACT: hashes raw ``call`` inputs before Pydantic validation (without schema defaults). Tolerates
-        malformed ``call`` shapes — non-mapping inputs, missing keys, and non-JSON-serializable values still
-        yield a digest so calls with valid ``id``/``name`` envelopes reach ``ToolRegistry.invoke()`` and become
-        structured ``ToolErrorCode.VALIDATION`` results. Serialization details (``default=str`` / ``repr``
-        fallback, cyclic references) are handled inside :func:`~det_spine._utils.stable_hash`.
-
-        Args:
-            call: Mapping containing the tool name and raw arguments (tolerates malformed inputs).
-
-        Returns:
-            Stable fingerprint for the tool call.
+        Hashes raw `call` inputs before Pydantic validation; tolerates malformed shapes so calls with valid
+        `id`/`name` envelopes still reach `invoke()` as structured `VALIDATION` results.
         """
         if isinstance(call, Mapping):
             raw_payload: dict[str, Any] = {
@@ -155,40 +122,13 @@ class ToolRegistry:
             context: ToolContext | None = None,
     ) -> ToolResult:
         """
-        Execute a tool call and convert failures into ToolResult errors.
+        Execute a tool call and convert failures into `ToolResult` errors.
 
-        CONTRACT:
-        - Standard ``Exception`` failures during input validation and ``tool.fn`` execution are caught and
-          converted into structured :class:`ToolResult` errors (expected input errors, controlled
-          :class:`ToolDomainError` refusals raised or returned, returned :class:`ToolError` instances, and
-          unexpected internal failures). ``asyncio.CancelledError`` (and other ``BaseException`` subclasses)
-          as well as caller contract violations (``TypeError``, ``ValueError``, ``RuntimeError`` in ``Raises:``)
-          propagate intentionally.
-        - ``takes_context=True`` without ``context`` raises ``ValueError`` (caller invariant violation); a non-awaitable
-          return raises ``TypeError`` — otherwise the per-tool timeout and run budget would be silently bypassed.
-        - ``_HARD_MAX_OUTPUT_CHARS`` is always enforced on output, even when
-          ``truncate=False`` or ``max_output_chars`` is larger.
-        - A :class:`ToolOutput` return has its ``content`` truncated normally and
-          ``activate_tools`` forwarded to ``ToolResult.activated_tools``.
-
-        Args:
-            call: Mapping containing the tool ``'name'`` and ``'arguments'`` (``dict``); non-mapping or
-                malformed inputs are converted into structured ``ToolErrorCode.VALIDATION`` results.
-            timeout: Optional timeout in seconds for the tool execution.
-            truncate: Optional flag to truncate the output to ``max_output_chars``; ``_HARD_MAX_OUTPUT_CHARS``
-                still applies as an upper bound when ``False``.
-            context: Optional :class:`ToolContext` injected as the first positional argument when
-                ``tool.takes_context`` is ``True``.
-
-        Returns:
-            Result of the tool execution.
-
-        Raises:
-            ValueError: If ``tool.takes_context`` is ``True`` and ``context`` is ``None``.
-            TypeError: If ``truncate`` is neither a ``bool`` nor ``None``, or ``tool.fn`` returns a
-                non-awaitable object.
-            RuntimeError: If neither the tool nor the registry configures a fallback timeout
-                (``default_timeout_seconds``) or output cap (``max_output_chars``).
+        CONTRACT: standard `Exception` failures become structured errors; `asyncio.CancelledError` and
+        other `BaseException` subclasses plus caller contract violations (`TypeError`, `ValueError`,
+        `RuntimeError`) propagate intentionally. `_HARD_MAX_OUTPUT_CHARS` is always enforced even when
+        `truncate=False`; a `ToolOutput` return forwards `activate_tools` to
+        `ToolResult.activated_tools`. See `docs/manual.md#output-truncation-contract`.
         """
         if truncate is not None and not isinstance(truncate, bool):
             raise TypeError(f'truncate must be a bool or None; got {type(truncate).__name__}.')
@@ -235,8 +175,8 @@ class ToolRegistry:
                 validation_hint(exc.errors()),
             )
 
-        # CONTRACT: intersect with ``model_fields`` so ``extra='allow'`` keys never leak into traces;
-        # ``model_dump()`` omits ``by_alias=True`` (see :class:`Tool`) so keys match ``model_fields``
+        # CONTRACT: intersect with `model_fields` so `extra='allow'` keys never leak into traces;
+        # `model_dump()` omits `by_alias=True` (see `Tool`) so keys match `model_fields`
         safe_keys = tuple(sorted(set(args) & set(tool.args_model.model_fields)))
 
         if tool.takes_context and context is None:
@@ -321,7 +261,7 @@ class ToolRegistry:
 
         effective_cap = min(budget, _HARD_MAX_OUTPUT_CHARS) if do_truncate else _HARD_MAX_OUTPUT_CHARS
 
-        # Keep plain ``str`` outputs on text truncation (see :class:`Tool`) to avoid double JSON-encoding
+        # Keep plain `str` outputs on text truncation (see `Tool`) to avoid double JSON-encoding
         if isinstance(out, str):
             if len(out) > effective_cap:
                 content, was_truncated = truncate_text(out, effective_cap), True

@@ -38,26 +38,13 @@ _RESERVED_FIELDS = frozenset({'schema_version', 'run_id', 'agent', 'ts'})
 
 class Trace:
     """
-    Records an agent run (start header, every LLM call, tool invocation, postcondition check, error, and final result)
-    as versioned JSONL (``schema_version: TRACE_SCHEMA_VERSION``).
+    Records an agent run as versioned JSONL (`schema_version: TRACE_SCHEMA_VERSION`).
 
-    CONTRACT:
-        - PII-minimized, pseudonymized tracing (no raw PII) applies to JSONL trace files only; full exception
-          details (``exc_info``) go to standard ``logging`` (see ADR 0002,
-          ``docs/adr/0002-zero-pii-trace-boundary.md``, for the JSONL vs. ``logging`` boundary).
-        - Recording methods and :meth:`close` perform no synchronous filesystem I/O: records are serialized in memory
-          and delivered asynchronously via :class:`TraceWriter` (see its docstring for bounded-queue, overflow-marker,
-          and buffering mechanics); entering ``with trace:`` emits an initial ``t='start'`` record with worker-side
-          ``fh.flush()`` so runs killed mid-flight still leave a trace header, while the post-mortem helper
-          :meth:`records` is synchronous and blocking.
-        - Per-file size is bounded by ``max_file_bytes`` (inherits ``writer.max_file_bytes`` when omitted,
-          or ``MAX_FILE_BYTES`` when ``writer`` is ``None``); once exceeded, further records are dropped
-          after a single ``truncated_at_bytes`` marker. Directory retention is managed by
-          :class:`TraceWriter` (or out-of-band via :func:`~det_spine.tracing.retention.prune_old_runs` when disabled).
-
-    Lifecycle: ``run_id`` is generated internally; close via :meth:`close` (idempotent) or as a context manager.
-    An unclosed trace emits a diagnostic ``ResourceWarning`` via :mod:`weakref.finalize` (no cleanup guarantee).
-    ``agent_name``, ``model``, ``budget_limits``, and ``max_file_bytes`` are fixed at construction.
+    CONTRACT: PII-minimized pseudonymized traces (see `docs/adr/0002-zero-pii-trace-boundary.md`); recording
+    methods and `close` perform no synchronous filesystem I/O — records go through `TraceWriter`'s bounded
+    queue, and entering `with trace:` emits `t='start'` with worker-side `fh.flush()` so killed runs still
+    leave a header (see `docs/adr/0004-external-durable-orchestration.md` §4). See
+    `docs/manual.md#jsonl-trace-anatomy--tracewriter-limits` for record anatomy and writer limits.
     """
 
     def __init__(
@@ -70,32 +57,12 @@ class Trace:
             budget_limits: BudgetLimits | None = None,
     ) -> None:
         """
-        Initialize a new run trace backed by ``writer`` (or act as no-op if ``writer`` is ``None``).
+        Initialize a new run trace backed by `writer` (or act as no-op if `writer` is `None`).
 
-        CONTRACT: If ``writer`` is ``None``, tracing is entirely disabled. No commands are enqueued, no finalizer is
-        attached, and ``ResourceWarning`` is suppressed. If ``writer`` rejects the open command (e.g. closing or
-        data queue full), the trace degrades to the same no-op state (``path`` is ``None``, no finalizer).
-        Omitting ``max_file_bytes`` inherits ``writer.max_file_bytes`` (or ``MAX_FILE_BYTES`` when ``writer`` is
-        ``None``); passing an explicit value (including invalid values such as ``None``), ``agent_name``, ``model``,
-        or ``budget_limits`` is validated fail-fast before opening the file or registering ``weakref.finalize``.
-
-        Args:
-            writer: Background trace writer owning the target directory. ``None`` disables tracing.
-            agent_name: Name of the agent producing this trace; written to ``agent`` on every
-                regular record (``None`` for ad-hoc traces created outside :class:`~det_spine.service.AgentService`).
-            max_file_bytes: Maximum accepted payload size in bytes for this trace file before
-                emitting ``truncated_at_bytes`` and dropping further records. Defaults to
-                ``writer.max_file_bytes`` when ``writer`` is provided, or ``MAX_FILE_BYTES`` otherwise.
-            model: Optional model identifier recorded in the ``t='start'`` header upon entering
-                ``with trace:``.
-            budget_limits: Optional run :class:`~det_spine.domain.BudgetLimits` recorded in the
-                ``t='start'`` header upon entering ``with trace:``.
-
-        Raises:
-            ValueError: If ``agent_name`` or ``model`` is provided and is not a non-empty string, or
-                ``max_file_bytes`` is not a positive ``int``.
-            TypeError: If ``budget_limits`` is provided and is not a :class:`~det_spine.domain.BudgetLimits`
-                instance.
+        CONTRACT: `writer=None` disables tracing entirely (no commands, no finalizer); a rejected open
+        degrades to the same no-op state. Omitting `max_file_bytes` inherits `writer.max_file_bytes`
+        (or `MAX_FILE_BYTES` when `writer` is `None`); explicit values, `agent_name`, `model`,
+        and `budget_limits` are validated fail-fast before opening the file.
         """
         if agent_name is not None and not is_non_empty_str(agent_name):
             raise ValueError('agent_name must be a non-empty string when provided.')
@@ -143,7 +110,7 @@ class Trace:
 
     @staticmethod
     def generate_run_id() -> str:
-        """Generate a filename-safe UTC run identifier (``YYYYMMDD_HHMMSS_<hex8>``)."""
+        """Generate a filename-safe UTC run identifier (`YYYYMMDD_HHMMSS_<hex8>`)."""
         timestamp = time.strftime('%Y%m%d_%H%M%S', time.gmtime())
         suffix = secrets.token_hex(4)
 
@@ -151,7 +118,7 @@ class Trace:
 
     @staticmethod
     def _warn_unclosed(path: Path) -> None:
-        """Emit a diagnostic ``ResourceWarning`` for a trace garbage-collected unclosed."""
+        """Emit a diagnostic `ResourceWarning` for a trace garbage-collected unclosed."""
         warnings.warn(f"Trace {path} was not closed", ResourceWarning, stacklevel=2)
 
     def close(self) -> None:
@@ -181,16 +148,16 @@ class Trace:
 
     @property
     def closed(self) -> bool:
-        """True once :meth:`close` has been called."""
+        """True once `close` has been called."""
         return self._closed
 
     @property
     def finished(self) -> bool:
         """
-        True once :meth:`finish` has been called on an active trace.
+        True once `finish` has been called on an active trace.
 
-        CONTRACT: latched immediately after the ``_is_active`` check in :meth:`finish` — before
-        ``_max_file_bytes`` enforcement and ``TraceWriter`` queue enqueueing — so post-finish exit
+        CONTRACT: latched immediately after the `_is_active` check in `finish` — before
+        `_max_file_bytes` enforcement and `TraceWriter` queue enqueueing — so post-finish exit
         handlers know termination was already initiated even if the record is capped or dropped.
         """
         return self._finished
@@ -208,32 +175,22 @@ class Trace:
     @property
     def agent_name(self) -> str | None:
         """
-        Name of the agent that produced this trace (``None`` for ad-hoc runs).
+        Name of the agent that produced this trace (`None` for ad-hoc runs).
 
-        CONTRACT: read-only property; independent of ``_closed`` — safe to read after :meth:`close`.
+        CONTRACT: read-only property; independent of `_closed` — safe to read after `close`.
         """
         return self._agent_name
 
     def records(self, *, flush_timeout: float = _DEFAULT_TRACE_FLUSH_TIMEOUT_SECONDS) -> list[dict[str, Any]]:
         """
-        Flush pending background writes and read back all JSONL records in file order (post-mortem and test helper).
+        Flush pending background writes and read back all JSONL records in file order (post-mortem helper).
 
-        CONTRACT: synchronous blocking API — NOT safe to call from an asyncio event loop because flushing the
-        writer and reading the file (up to ``max_file_bytes`` plus markers) block the calling thread. If the
-        background worker is still alive and does not flush within ``flush_timeout`` (e.g. hung storage or an
-        incomplete shutdown), raises ``TimeoutError`` rather than returning stale or partial file contents.
-        Returns ``[]`` if tracing is disabled or the trace file was never created.
-
-        Args:
-            flush_timeout: Maximum seconds to wait for :meth:`TraceWriter.flush` when the worker is alive.
-
-        Returns:
-            Parsed records in file order.
+        CONTRACT: synchronous blocking API — NOT safe to call from an asyncio event loop. Raises
+        `TimeoutError` if the writer does not flush within `flush_timeout`; returns `[]` when
+        tracing is disabled or the file was never created.
 
         Raises:
-            ValueError: If ``flush_timeout`` is not a positive finite number.
-            TimeoutError: If the active :class:`TraceWriter` fails to flush within ``flush_timeout``.
-            OSError: If reading the trace file fails with an I/O error other than ``FileNotFoundError``.
+            TimeoutError: If the active `TraceWriter` fails to flush within `flush_timeout`.
             json.JSONDecodeError: If the trace file contains malformed or truncated JSONL lines.
         """
         validate_positive_finite_number(flush_timeout, label='flush_timeout')
@@ -280,10 +237,10 @@ class Trace:
         """
         Close the trace on context exit and record unhandled exceptions best-effort.
 
-        CONTRACT: diagnostic write never masks the original exception; returns ``None`` so exceptions propagate.
-        Never persists raw ``str(exc)``: writes ``message_hash`` (of the full ``str(exc)`` via
-        :func:`~det_spine._utils.stable_hash`) and ``message_chars``; correlate with structured application logs
-        via ``run_id`` for full diagnostics.
+        CONTRACT: diagnostic write never masks the original exception; returns `None` so exceptions propagate.
+        Never persists raw `str(exc)`: writes `message_hash` (of the full `str(exc)` via
+        `stable_hash`) and `message_chars`; correlate with structured application logs
+        via `run_id` for full diagnostics.
         """
         if exc_type is not None and self._is_active and not self._finished:
             try:
@@ -299,9 +256,9 @@ class Trace:
         self.close()
 
     def _write(self, rec: dict[str, Any], *, flush: bool = False) -> None:
-        """Serialize and enqueue one JSONL record while enforcing ``_RESERVED_FIELDS`` and ``_max_file_bytes``.
+        """Serialize and enqueue one JSONL record while enforcing `_RESERVED_FIELDS` and `_max_file_bytes`.
 
-        Reserved-key validation runs even when ``_writer is None``; ``_bytes_written`` counts only accepted records.
+        Reserved-key validation runs even when `_writer is None`; `_bytes_written` counts only accepted records.
         """
         if self._closed:
             return
@@ -365,7 +322,7 @@ class Trace:
             tool_schema_chars: int = 0,
             multimodal_parts: int = 0,
     ) -> None:
-        """Record a ``'step'`` or ``'finalize'`` call (priority: ``incomplete`` > ``tool_call`` > ``answer`` > ``empty``)."""
+        """Record a `'step'` or `'finalize'` call (priority: `incomplete` > `tool_call` > `answer` > `empty`)."""
         validate_non_negative_int(dropped_msgs, label='dropped_msgs')
         validate_non_negative_int(window_chars, label='window_chars')
         validate_non_negative_int(tool_schema_chars, label='tool_schema_chars')
@@ -432,28 +389,10 @@ class Trace:
             tool_schema_chars: int = 0,
             multimodal_parts: int = 0,
     ) -> None:
-        """Record one LLM decision step without writing raw prompt or message text.
-
-        Args:
-            n: Step number.
-            window: Canonical context-window projection; stored as ``window_hash`` + ``window_msgs``.
-            reply: Model reply (tokens, cost, tool calls).
-            budget: Budget snapshot after the call.
-            latency_ms: Call latency in milliseconds.
-            system_prompt: Effective system prompt sent this step; stored as hash + length.
-            known_tools: Optional collection of tool names visible on this step; recorded as sorted unique
-                ``visible_tools`` (or ``None`` when omitted, distinguishing ``[]`` from an unspecified toolset).
-                When provided, any requested tool name not in ``known_tools`` is redacted as ``'<unknown:<hash>>'``.
-                Callers pass only the tools actually sent to the model, so names of hidden (e.g. deferred,
-                not-yet-activated) tools are masked the same way.
-            dropped_msgs: Number of canonical history messages dropped by context trimming on this step.
-            window_chars: Cumulative estimated character weight of ``window`` messages on this step.
-            tool_schema_chars: Serialized character weight of visible tool schemas sent on this step.
-            multimodal_parts: Total count of non-text multimodal content parts present in ``window`` on this step.
-
-        Raises:
-            ValueError: If ``dropped_msgs``, ``window_chars``, ``tool_schema_chars``, or ``multimodal_parts`` is
-                negative or not a strict ``int``.
+        """
+        Record one LLM decision step as `t='step'` without writing raw prompt or message text.
+        `window` is stored as `window_hash` + `window_msgs`; `known_tools` is recorded as sorted
+        `visible_tools` and unknown requested names are redacted as `'<unknown:<hash>>'`.
         """
         self._record_llm_call(
             'step',
@@ -486,14 +425,9 @@ class Trace:
             multimodal_parts: int = 0,
     ) -> None:
         """
-        Record the finalization call (tagged ``t='finalize'`` to separate it from decision steps in post-mortem).
-
-        Same signature as :meth:`step`; ``known_tools`` is normally ``()`` and ``tool_schema_chars`` is ``0``
+        Record the finalization call as `t='finalize'` to separate it from decision steps in post-mortem.
+        Same signature as `step`; `known_tools` is normally `()` and `tool_schema_chars` is `0`
         because finalization runs with tools disabled.
-
-        Raises:
-            ValueError: If ``dropped_msgs``, ``window_chars``, ``tool_schema_chars``, or ``multimodal_parts`` is
-                negative or not a strict ``int``.
         """
         self._record_llm_call(
             'finalize',
@@ -511,24 +445,14 @@ class Trace:
         )
 
     def tool(self, n: int, call: Any, res: ToolResult, ms: int) -> None:
-        """Record one tool invocation without leaking raw argument values or unredacted field names.
+        """
+        Record one tool invocation as `t='tool'` without leaking raw argument values or unredacted field names.
 
-        CONTRACT: stores only ``args_hash`` + redacted ``args_keys`` (see :func:`~det_spine._utils.stable_hash`
-        for hash properties); ``hint`` is intentionally omitted because ``validation``/``extra_forbidden`` errors
-        embed the raw field name, which would re-introduce the leak ``args_keys`` prevents. For
-        ``ToolErrorCode.UNKNOWN_TOOL``, the hallucinated tool name is redacted from both ``tool``
-        (``'<unknown>'`` + ``tool_name_hash``) and ``message`` (``'Tool is not registered.'``). For user-sourced
-        errors (``ToolError.is_user_message=True``, including ``ToolDomainError`` / ``DOMAIN_REFUSED``), ``message``
-        is redacted to ``None`` and recorded only as ``error_hash`` + ``error_chars`` computed from the model-facing
-        ``ToolError.message`` after its 2000-character truncation in ``ToolError.__post_init__`` (unlike
-        :meth:`__exit__` and :meth:`postcondition_error`, which hash the full ``str(exc)``), so free-text business
-        errors cannot leak PII into JSONL. Tolerates malformed ``call`` objects.
-
-        Args:
-            n: Step number the tool belongs to.
-            call: Tool call mapping (name + arguments) or malformed payload.
-            res: Tool result (status, error fields, truncation, redacted arg keys).
-            ms: Duration in milliseconds.
+        CONTRACT: stores only `args_hash` + redacted `args_keys`; `hint` is omitted because
+        validation errors embed the raw field name. For `UNKNOWN_TOOL` the hallucinated name is
+        redacted (`'<unknown>'` + `tool_name_hash`); for user-sourced errors `message` is redacted
+        to `None` and only `error_hash` + `error_chars` of the 2000-char-truncated
+        `ToolError.message` are stored. Tolerates malformed `call` objects.
         """
         if not self._is_active:
             return
@@ -590,26 +514,11 @@ class Trace:
             latency_ms: int,
             budget: Budget,
     ) -> None:
-        """Record a normal postcondition verification outcome without persisting raw diagnostic text.
-
-        CONTRACT: ``note`` is never written to disk; only ``diag_hash`` (via :func:`~det_spine._utils.stable_hash`)
-        and ``diag_chars`` are stored. Emits ``t='postcondition'`` with ``kind='postcondition_passed'`` or
-        ``'postcondition_failed'`` so error-only monitors on ``t='error'`` are unaffected.
-
-        Args:
-            step: LLM step number that produced the candidate answer.
-            rule: Postcondition rule identifier.
-            status: Verification outcome.
-            attempt: 1-based verification attempt number within the run.
-            retries: Number of prior verification retries in the run (``attempt - 1``).
-            remaining_retries: Remaining retry budget for further verification attempts (bounded by
-                ``budget.remaining_steps()`` and, when configured, ``policy.postcondition_limit - retries``).
-            note: Diagnostic note returned by the postcondition; stored as hash + length only.
-            latency_ms: Verification duration in milliseconds.
-            budget: Current budget snapshot source.
-
-        Raises:
-            ValueError: If ``status`` is neither ``'passed'`` nor ``'failed'``.
+        """
+        Record a normal verification outcome as `t='postcondition'` (`kind='postcondition_passed'`
+        or `'postcondition_failed'`) for the domain postcondition or `output_schema` check
+        (`rule='output_schema:<name>'`). `note` is never written; only `diag_hash` + `diag_chars`
+        are stored, so error-only monitors on `t='error'` are unaffected.
         """
         if status == 'passed':
             kind = 'postcondition_passed'
@@ -650,23 +559,11 @@ class Trace:
             latency_ms: int,
             budget: Budget,
     ) -> None:
-        """Record a postcondition exception event without persisting raw ``str(exc)``.
-
-        CONTRACT: writes ``t='error'`` with ``kind='postcondition_error'``, ``message=type(exc).__name__``,
-        verification metadata (``rule``, ``status='error'``, ``attempt``, ``retries``,
-        ``remaining_retries``), and hashed diagnostics (``diag_hash``, ``diag_chars`` computed from
-        ``str(exc)``). Raw ``str(exc)`` is never written to JSONL.
-
-        Args:
-            step: LLM step number that produced the candidate answer.
-            rule: Postcondition rule identifier.
-            attempt: 1-based verification attempt number within the run.
-            retries: Number of prior verification retries in the run (``attempt - 1``).
-            remaining_retries: Remaining retry budget available at verification time (bounded by
-                ``budget.remaining_steps()`` and, when configured, ``policy.postcondition_limit - retries``).
-            exc: Exception raised during postcondition evaluation or return-shape validation.
-            latency_ms: Verification duration in milliseconds.
-            budget: Current budget snapshot source.
+        """
+        Record a verification exception as `t='error'` with `kind='postcondition_error'` for the
+        domain postcondition or `output_schema` check (`rule='output_schema:<name>'`).
+        `message` is `type(exc).__name__`; raw `str(exc)` is never written — only `diag_hash`
+        + `diag_chars` are stored.
         """
         if not self._is_active:
             return
@@ -690,17 +587,10 @@ class Trace:
 
     def error(self, step: int, kind: str, message: str, latency_ms: int, budget: Budget) -> None:
         """
-        Record a diagnostic or terminal error event.
+        Record a diagnostic or terminal `t='error'` event.
 
-        CONTRACT: ``message`` must be a machine-readable code (type name, reason string, or
-        ``ContextOverflow.code``), never ``str(exc)`` which may contain PII (log details separately).
-
-        Args:
-            step: Step number when the error occurred.
-            kind: Error kind, e.g. ``'llm_error'``, ``'context_overflow'``.
-            message: Machine-readable error code.
-            latency_ms: Latency in milliseconds.
-            budget: Current budget.
+        CONTRACT: `message` must be a machine-readable code (type name, reason string, or
+        `ContextOverflow.code`), never `str(exc)` which may contain PII (log details separately).
         """
         if not self._is_active:
             return
@@ -724,23 +614,11 @@ class Trace:
             elapsed_seconds: float | None = None,
     ) -> None:
         """
-        Record the terminal run record.
+        Record the terminal `t='finish'` run record.
 
-        CONTRACT: only the answer's length (``answer_chars``) is stored — the answer text is never written to disk.
-        Writes numeric run totals (``steps``, ``tokens``, ``in_tokens``, ``out_tokens``, ``cached_tokens``,
-        ``cache_write_tokens``, ``reasoning_tokens``, ``cost``, ``seconds``) alongside the stringified
-        ``budget`` snapshot so downstream JSONL queries do not need string parsing.
-
-        Args:
-            reason: Why the run ended.
-            budget: Final budget snapshot.
-            answer: Final answer; only its length is stored.
-            finalization: How the answer was produced. Defaults to ``NONE``.
-            elapsed_seconds: Optional pre-sampled wall-clock duration in seconds (defaults to ``budget.elapsed()``)
-                so callers can keep ``seconds`` consistent between the trace record and ``AgentResult``.
-
-        Raises:
-            ValueError: If ``elapsed_seconds`` is provided and is not a non-negative finite number.
+        CONTRACT: only the answer's length (`answer_chars`) is stored — the answer text is never
+        written to disk. Writes numeric run totals alongside the stringified `budget` snapshot so
+        downstream JSONL queries do not need string parsing.
         """
         if elapsed_seconds is not None:
             validate_non_negative_finite_number(elapsed_seconds, label='elapsed_seconds')

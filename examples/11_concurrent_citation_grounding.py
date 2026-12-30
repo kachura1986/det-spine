@@ -1,25 +1,11 @@
 """
 Example 11: Concurrent series-passport extraction with per-run citation grounding and moderation queue routing.
 
-Demonstrates:
-  1. Concurrent extraction across sibling SKUs in the same series passport (`max_concurrent_runs=3`
-     via `asyncio.gather`), where neighboring table rows could otherwise cause SKU cross-contamination.
-  2. Thread-safe per-run evidence buffer keyed strictly by `get_current_run_id()` (populated by a
-     `takes_context=True` read tool and read by the postcondition), paired with a lightweight
-     `EventSink` capturing `RunStartedEvent.run_id` so cleanup in `finally` is guaranteed even on
-     exceptions or `asyncio.CancelledError`.
-  3. Triple verification `(sku, value, verbatim_quote)` in `postcondition`: verifies SKU identity,
-     exact quote presence in this run's retrieved passport text, and co-occurrence of SKU + value
-     inside that verbatim quote.
-  4. `postcondition_limit=2` escalation: when a candidate fails self-correction past the limit,
-     `TerminationReason.POSTCONDITION_FAILED` preserves the cleaned candidate (`verified=False`)
-     for enqueueing into the human moderation queue.
+Demonstrates: `max_concurrent_runs=3` sibling-SKU isolation, per-run evidence buffer keyed by
+`get_current_run_id()`, composed `output_schema` + `postcondition` citation grounding, and
+`postcondition_limit=2` escalation to `POSTCONDITION_FAILED` for moderation.
 
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name
-  OPENAI_BASE_URL  - optional base URL
-  AGENT_API_MODE   - optional: 'responses' (default) or 'chat' (uses create_openai_chat_model)
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL, AGENT_API_MODE).
 
 Run:
   uv run python examples/11_concurrent_citation_grounding.py
@@ -38,7 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from openai import AsyncOpenAI
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.wrapper import WrapperModel
@@ -217,9 +203,9 @@ def make_citation_postcondition(
         expected_sku: str,
         evidence_buffer: EvidenceBuffer,
 ) -> Postcondition:
-    """Build a synchronous postcondition verifying (sku, value, verbatim_quote) against this run's buffer."""
+    """Build a synchronous domain postcondition run after `output_schema` to verify citation grounding."""
 
-    def _verify(answer: str) -> tuple[bool, str]:
+    def _verify(canonical_json: str) -> tuple[bool, str]:
         run_id = get_current_run_id()
         if run_id is None:
             return False, "Internal error: active run_id is unavailable."
@@ -228,21 +214,17 @@ def make_citation_postcondition(
         if not chunks:
             return False, "Read the passport via read_passport_section before producing an answer."
 
-        try:
-            parsed = GroundedAttribute.model_validate_json(answer)
-        except ValidationError as exc:
-            return False, (
-                "Return strictly raw JSON with keys sku, value, verbatim_quote. "
-                f"Validation error: {exc.errors(include_url=False)}"
-            )
+        parsed = json.loads(canonical_json)
+        sku = parsed["sku"].strip()
+        value = parsed["value"].strip()
+        quote = parsed["verbatim_quote"].strip()
 
-        if parsed.sku.strip() != expected_sku:
+        if sku != expected_sku:
             return False, (
-                f"SKU mismatch: expected '{expected_sku}', got '{parsed.sku}'. "
+                f"SKU mismatch: expected '{expected_sku}', got '{sku}'. "
                 "Do not substitute a neighboring SKU from the series table."
             )
 
-        quote = parsed.verbatim_quote.strip()
         if not any(quote in chunk for chunk in chunks):
             return False, (
                 "verbatim_quote was not found verbatim in the passport sections retrieved in this run. "
@@ -255,9 +237,9 @@ def make_citation_postcondition(
                 "Quote the exact table row belonging to the requested SKU."
             )
 
-        if parsed.value.strip() not in quote:
+        if value not in quote:
             return False, (
-                f"Value '{parsed.value}' does not appear verbatim inside verbatim_quote. "
+                f"Value '{value}' does not appear verbatim inside verbatim_quote. "
                 "Use the exact value from the quoted row."
             )
 
@@ -404,12 +386,14 @@ async def main() -> None:
                             tool_defaults=tool_defaults,
                             system_prompt=EXTRACTOR_PROMPT,
                             tools=("read_passport_section",),
+                            output_schema="grounded_attribute",
                             max_concurrent_runs=3,
                         ),
                     },
                     model_factory=build_base_model,
                     trace_writer=trace_writer,
                     tools=[passport_tool],
+                    output_schemas={"grounded_attribute": GroundedAttribute},
                     semaphore=shared_semaphore,
                     queue_timeout_seconds=15.0,
                 )
@@ -424,6 +408,7 @@ async def main() -> None:
                             tool_defaults=tool_defaults,
                             system_prompt=EXTRACTOR_PROMPT,
                             tools=("read_passport_section",),
+                            output_schema="grounded_attribute",
                         ),
                     },
                     model_factory=lambda m: SiblingConfusionModel(
@@ -439,6 +424,7 @@ async def main() -> None:
                     ),
                     trace_writer=trace_writer,
                     tools=[passport_tool],
+                    output_schemas={"grounded_attribute": GroundedAttribute},
                     semaphore=shared_semaphore,
                     queue_timeout_seconds=15.0,
                 )
@@ -476,14 +462,14 @@ async def main() -> None:
         for (sku, _, expected_val), res in zip(target_jobs, concurrent_results, strict=True):
             print_result("1. Concurrent live extraction", sku, res)
             assert res.verified and res.reason is TerminationReason.DONE
-            assert res.answer is not None
-            parsed = GroundedAttribute.model_validate_json(res.answer)
-            assert parsed.sku == sku
-            assert parsed.value == expected_val
+            assert res.data is not None
+            assert res.data["sku"] == sku
+            assert res.data["value"] == expected_val
 
         print_result("2. Sibling substitution -> moderation queue", "PUMP-X150", failed_result)
         assert failed_result.reason is TerminationReason.POSTCONDITION_FAILED
         assert failed_result.verified is False
+        assert failed_result.data is None
         assert failed_result.answer is not None
         assert len(moderation_queue) == 1
         assert moderation_queue[0].verified is False

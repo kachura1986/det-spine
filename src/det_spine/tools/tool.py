@@ -39,7 +39,7 @@ def _validate_tool_error_fields(
         retry_after: Any,
         forbid_unknown_tool: bool = False,
 ) -> float | None:
-    """Validate shared error fields for :class:`ToolError` and :class:`ToolDomainError`, normalizing ``retry_after``."""
+    """Validate shared error fields for `ToolError` and `ToolDomainError`, normalizing `retry_after`."""
     if not isinstance(error_code, ToolErrorCode):
         raise TypeError(f'{owner} error_code must be a ToolErrorCode; got {type(error_code).__name__}.')
 
@@ -65,15 +65,10 @@ def _validate_tool_error_fields(
 @dataclass(frozen=True)
 class ToolError:
     """
-    Structured error payload carried by a failed :class:`ToolResult` or returned directly from a tool.
-
-    CONTRACT: validates field types and bounds in ``__post_init__`` (normalizing ``retry_after`` to ``float``),
-    truncates ``message`` to 2,000 characters and ``hint`` to 200 characters, and automatically sets
-    ``is_user_message=True`` for ``ToolErrorCode.DOMAIN_REFUSED``. Returning a ``ToolError`` directly from a tool
-    is handled by :meth:`~det_spine.tools.registry.ToolRegistry.invoke` via
-    :func:`~det_spine.tools.errors.domain_refusal_result` (which defines the logging matrix and forces
-    ``is_user_message=True``); returning ``ToolErrorCode.UNKNOWN_TOOL`` from a tool is forbidden and converted
-    to an internal ``EXECUTION_FAILED`` error.
+    Structured error payload carried by a failed `ToolResult` or returned directly from a tool.
+    `__post_init__` validates fields, truncates `message` to 2,000 and `hint` to 200 chars, and
+    forces `is_user_message=True` for `DOMAIN_REFUSED`. Returning `UNKNOWN_TOOL` from a tool is
+    forbidden (converted to `EXECUTION_FAILED`).
     """
 
     error_code: ToolErrorCode
@@ -129,12 +124,8 @@ class ToolError:
 class ToolDomainError(Exception):
     """
     Controlled business or domain refusal raised (or returned) from a tool implementation.
-
-    CONTRACT: validates fields at construction and forbids ``ToolErrorCode.UNKNOWN_TOOL`` (which is reserved for
-    unregistered tool redaction). Converted to a user-sourced :class:`ToolError` via :meth:`to_tool_error` and
-    handled by :meth:`~det_spine.tools.registry.ToolRegistry.invoke` through
-    :func:`~det_spine.tools.errors.domain_refusal_result` (see its docstring for the logging matrix, and
-    :func:`~det_spine.runtime.toolset.build_registry_toolset` for retry/caching routing).
+    Validates fields at construction and forbids `UNKNOWN_TOOL`; converted via `to_tool_error`
+    and handled by `ToolRegistry.invoke` through `domain_refusal_result`.
     """
 
     def __init__(
@@ -164,7 +155,7 @@ class ToolDomainError(Exception):
         self.retry_after = normalized_retry_after
 
     def to_tool_error(self) -> ToolError:
-        """Convert this exception into a user-sourced :class:`ToolError`."""
+        """Convert this exception into a user-sourced `ToolError`."""
         return ToolError(
             error_code=self.error_code,
             message=self.message,
@@ -183,13 +174,10 @@ class ToolStatus(StrEnum):
 @dataclass(frozen=True)
 class ToolOutput:
     """
-    Optional tool return wrapper carrying model-facing ``content`` alongside a side-channel ``activate_tools`` signal
-    for dynamic deferred toolsets.
-
-    CONTRACT: validates ``activate_tools`` fail-fast in ``__post_init__`` — rejects ``str``, ``bytes``, ``bytearray``,
-    ``memoryview``, ``Mapping``, and non-iterable objects with ``TypeError``, rejects non-string elements with
-    ``TypeError`` and empty/whitespace-only strings with ``ValueError``, and normalizes any other valid iterable of
-    non-empty strings (e.g. ``list[str]``) into a ``tuple[str, ...]``.
+    Optional tool return wrapper carrying model-facing `content` alongside a side-channel
+    `activate_tools` signal for dynamic deferred toolsets.
+    `__post_init__` validates `activate_tools` fail-fast (iterable of non-empty strings, normalized
+    to `tuple[str, ...]`).
     """
 
     content: Any
@@ -266,7 +254,7 @@ def _is_object_schema(node: Mapping[str, Any]) -> bool:
 
 
 def _walk_json_schema(node: Any, visit: Callable[[Mapping[str, Any], str], None], *, path: str = '$') -> None:
-    """Recursively traverse JSON Schema nodes, invoking ``visit(node, path)`` on each mapping node."""
+    """Recursively traverse JSON Schema nodes, invoking `visit(node, path)` on each mapping node."""
     if not isinstance(node, Mapping):
         return
 
@@ -300,15 +288,9 @@ def _walk_json_schema(node: Any, visit: Callable[[Mapping[str, Any], str], None]
 
 def validate_strict_json_schema(schema: Mapping[str, Any], *, tool_name: str) -> None:
     """
-    Validate that ``schema`` satisfies OpenAI Structured Outputs strict-mode JSON Schema constraints.
-
-    CONTRACT: recursively inspects the root schema, ``properties``, ``items``, ``prefixItems``, ``anyOf`` / ``oneOf`` /
-    ``allOf``, and ``$defs``/``definitions``. Every object node must declare ``additionalProperties: false`` (use
-    ``ConfigDict(extra='forbid')`` and avoid free-form ``dict`` fields) and list all ``properties`` keys in ``required``
-    (remove default values or declare required nullable fields ``T | None`` without defaults).
-
-    Raises:
-        ValueError: If any object node violates OpenAI strict-mode schema requirements.
+    Validate that `schema` satisfies OpenAI Structured Outputs strict-mode JSON Schema constraints.
+    Every object node must declare `additionalProperties: false` (`ConfigDict(extra='forbid')`)
+    and list all `properties` keys in `required`; raises `ValueError` on violation.
     """
 
     def _check_node(node: Mapping[str, Any], path: str) -> None:
@@ -336,7 +318,7 @@ def validate_strict_json_schema(schema: Mapping[str, Any], *, tool_name: str) ->
 
 
 def normalize_strict_json_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a deep copy of ``schema`` with ``required: []`` added to empty strict object nodes."""
+    """Return a deep copy of `schema` with `required: []` added to empty strict object nodes."""
     normalized = copy.deepcopy(dict(schema))
 
     def _normalize_node(node: Mapping[str, Any], _path: str) -> None:
@@ -354,29 +336,21 @@ class Tool:
     """
     A single tool exposed to the agent.
 
-    CONTRACT: validates field invariants fail-fast at construction — ``name`` (non-empty ``str``), ``description``
-    (``str``; empty string allowed), ``args_model`` (``BaseModel`` subclass), ``truncate`` / ``concurrency_safe`` /
-    ``takes_context`` (``bool``), ``strict`` (``bool | None``), optional positive ``max_output_chars`` /
-    ``timeout_seconds``, and strict JSON Schema when ``strict=True`` (async-callability of ``fn`` is enforced lazily
-    by :class:`~det_spine.tools.registry.ToolRegistry` upon registration).
+    CONTRACT: validates field invariants fail-fast at construction — `name` (non-empty `str`), `description`
+    (`str`; empty string allowed), `args_model` (`BaseModel` subclass), `truncate` / `concurrency_safe` /
+    `takes_context` (`bool`), `strict` (`bool | None`), optional positive `max_output_chars` /
+    `timeout_seconds`, and strict JSON Schema when `strict=True` (async-callability of `fn` is enforced lazily
+    by `ToolRegistry` upon registration).
 
-    Practical integration risks:
+    Practical integration risks (see `docs/manual.md#tool-contracts`):
 
-    - If ``fn`` returns ``str`` (including manually serialized JSON), exceeding the output limit applies text truncation
-      via ``truncate_text`` with a ``…[truncated N chars]…`` marker, which breaks JSON validity; for structured JSON
-      truncation (``truncate_for_model``) in :meth:`~det_spine.tools.registry.ToolRegistry.invoke`, ``fn`` should
-      return a non-string structured object (``dict``, ``list``, Pydantic model, dataclass, etc., after unpacking
-      :class:`ToolOutput`). During history trimming to ``per_tool_msg_limit`` before each model request, both raw
-      ``dict`` / ``list`` payloads and serialized JSON object/array strings are truncated structurally via
-      ``truncate_for_model``.
-    - ``args_model`` should use ``ConfigDict(extra='forbid')``: with the default ``extra='ignore'``
-      extra fields are silently dropped, while ``extra='allow'`` forwards them into ``fn(**args)`` and
-      causes an unrecoverable ``EXECUTION_FAILED`` unless ``fn`` accepts ``**kwargs``.
-    - ``model_dump()`` is called without ``by_alias=True``, so ``fn(**args)`` receives Python field
-      names, not their aliases.
-    - Setting ``strict=True`` enables provider strict JSON Schema enforcement (e.g. OpenAI Structured Outputs),
-      which requires ``ConfigDict(extra='forbid')`` (``additionalProperties: false``) on every object schema and
-      forbids optional fields omitted from ``required`` (validated fail-fast at construction).
+    - A `str` return (incl. manually serialized JSON) breaks JSON validity when text-truncated — return
+      `dict`/`list`/Pydantic models for structured `truncate_for_model` truncation.
+    - `args_model` should use `ConfigDict(extra='forbid')`: `extra='ignore'` silently drops fields,
+      `extra='allow'` forwards them into `fn(**args)` and causes unrecoverable `EXECUTION_FAILED`.
+    - `model_dump()` is called without `by_alias=True`, so `fn(**args)` receives field names, not aliases.
+    - `strict=True` requires `extra='forbid'` and all `properties` keys in `required` (validated
+      fail-fast at construction).
     """
 
     name: str
@@ -449,9 +423,8 @@ def measure_tool_schema_chars(
     Return the compact JSON character weight of a single prepared tool definition.
 
     INTERNAL: cross-layer helper shared between pre-flight schema estimation and runtime
-    ``InstrumentedModel``; intentionally omitted from ``det_spine.tools.__all__`` and
-    ``det_spine.__all__``. Normalizes empty ``description=''`` to ``None`` so pre-flight
-    measurements stay byte-identical to PydanticAI ``ToolDefinition`` instances.
+    `InstrumentedModel`; omitted from public exports. Normalizes empty `description=''` to `None`
+    so measurements stay byte-identical to PydanticAI `ToolDefinition` instances.
     """
     payload = {
         'name': name,
@@ -467,15 +440,11 @@ def measure_tool_schema_chars(
 
 def estimate_tool_schema_chars(tool: Tool) -> int:
     """
-    Return the serialized character weight of ``tool`` using runtime schema normalization.
+    Return the serialized character weight of `tool` using runtime schema normalization.
 
-    INTERNAL: prepares ``tool.parameters`` via :func:`normalize_strict_json_schema` when
-    ``tool.strict is True`` (matching ``_make_tool_prepare()`` in ``det_spine.runtime.toolset``)
-    and delegates to :func:`measure_tool_schema_chars`; intentionally omitted from
-    ``det_spine.tools.__all__`` and ``det_spine.__all__``.
-
-    Raises:
-        TypeError: If ``tool`` is not a :class:`Tool` instance.
+    INTERNAL: prepares `tool.parameters` via `normalize_strict_json_schema` when
+    `tool.strict is True` (matching `_make_tool_prepare()` in `det_spine.runtime.toolset`)
+    and delegates to `measure_tool_schema_chars`; omitted from public exports.
     """
     if not isinstance(tool, Tool):
         raise TypeError(f'tool must be a Tool instance; got {type(tool).__name__}.')

@@ -71,7 +71,7 @@ def _build_dynamic_toolset_harness(
         on_resolve_error: Literal['fallback', 'fail'] = 'fallback',
         trace: Trace | None = None,
 ) -> tuple[AbstractToolset[PydanticRunDeps], RunContext[PydanticRunDeps], Trace]:
-    """Build a real ``_SpineDynamicToolset`` over ``FunctionToolset`` and a matching ``RunContext``."""
+    """Build a real `_SpineDynamicToolset` over `FunctionToolset` and a matching `RunContext`."""
     resolved_tools = (
         list(tools)
         if tools is not None

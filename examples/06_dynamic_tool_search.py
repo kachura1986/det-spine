@@ -1,27 +1,10 @@
 """
 Example 06: Hybrid dynamic tool search (Push + Pull) across 25 enterprise entity tools.
 
-Demonstrates:
-  1. Scaling to 25 read-only domain tools (crm_*, billing_*, inventory_*, logistics_*, hr_*)
-     with concurrency_safe=True, lexical aliases, and read-only ToolContext (takes_context=True)
-     for reading tenant_id from run metadata without exposing it in the LLM schema.
-  2. Hybrid Push + Pull search (create_tool_search_toolset with preselect_top_k=3):
-     - Scenario 1: Push preselects crm_get_customer and billing_list_invoices on step 1
-       (0 extra search steps, parallel batch execution); when the invoice references a
-       shipment_id, the model calls search_tools("shipment warehouse") (Pull) to activate
-       logistics_get_shipment and inventory_check_stock and finishes the task.
-  3. Resilience and PII-minimized trace auditing:
-     - Scenario 2: a slow/flaky ToolSearchBackend exceeds resolve_timeout_seconds on Push
-       (graceful fallback + toolset_resolve_error trace event) and exceeds timeout_seconds
-       inside search_tools (ToolErrorCode.TEMPORARY_FAILURE with retry hint); verifies that
-       raw search queries, customer PII, and metadata never appear in the JSONL trace.
+Demonstrates: 25 read-only domain tools with `ToolContext` metadata access, hybrid
+`create_tool_search_toolset` (Push preselect + Pull `search_tools`), and PII-minimized trace auditing.
 
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name
-  OPENAI_BASE_URL  - optional base URL for Responses API-compatible endpoints (for
-                     /v1/chat/completions-only gateways like vLLM, Ollama, TGI, or Mistral,
-                     swap create_openai_responses_model to create_openai_chat_model)
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL).
 
 Run:
   uv run python examples/06_dynamic_tool_search.py
@@ -112,8 +95,8 @@ def build_enterprise_entries() -> list[ToolSearchEntry]:
         return {
             "tenant_id": tenant_id,
             "customer_id": entity_id,
-            "full_name": "Ivan Petrov",
-            "email": "ivan.petrov@acme.example",
+            "full_name": "Alex Morgan",
+            "email": "alex.morgan@acme.example",
             "tier": "enterprise",
         }
 
@@ -223,7 +206,7 @@ def build_enterprise_entries() -> list[ToolSearchEntry]:
         await asyncio.sleep(0.02)
         return {
             "sku": entity_id,
-            "warehouse": "WH-MSK-02",
+            "warehouse": "WH-EU-02",
             "available_units": 14,
             "reserved_units": 3,
         }
@@ -245,7 +228,7 @@ def build_enterprise_entries() -> list[ToolSearchEntry]:
             description="List active fulfillment warehouses and regions.",
             tags=("inventory", "warehouse"),
             aliases=("warehouses", "depots", "fulfillment centers"),
-            payload={"warehouses": ["WH-MSK-02", "WH-SPB-01"]},
+            payload={"warehouses": ["WH-EU-02", "WH-US-01"]},
         ),
         _make_stub_entry(
             name="inventory_get_sku",
@@ -276,9 +259,9 @@ def build_enterprise_entries() -> list[ToolSearchEntry]:
         return {
             "shipment_id": entity_id,
             "status": "packed_at_warehouse",
-            "warehouse": "WH-MSK-02",
+            "warehouse": "WH-EU-02",
             "sku": "SKU-404",
-            "carrier": "CDEK-Express",
+            "carrier": "DHL-Express",
             "eta": "2026-12-06",
         }
 
@@ -306,7 +289,7 @@ def build_enterprise_entries() -> list[ToolSearchEntry]:
             description="List approved logistics carriers and service levels.",
             tags=("logistics", "carriers"),
             aliases=("carrier", "courier", "freight provider"),
-            payload={"carriers": ["CDEK-Express", "DHL"]},
+            payload={"carriers": ["DHL-Express", "FedEx"]},
         ),
         _make_stub_entry(
             name="logistics_get_delivery_eta",
@@ -320,7 +303,7 @@ def build_enterprise_entries() -> list[ToolSearchEntry]:
             description="List scheduled line-haul routes between hubs.",
             tags=("logistics", "routes"),
             aliases=("route", "linehaul", "lane"),
-            payload={"routes": ["MSK-SPB", "MSK-KZN"]},
+            payload={"routes": ["FRA-AMS", "FRA-MUC"]},
         ),
     ]
 
@@ -549,8 +532,8 @@ async def main() -> None:
             assert trace_path is not None
             raw = Path(trace_path).read_text(encoding="utf-8")
             for pii_secret in (
-                    "Ivan Petrov",
-                    "ivan.petrov@acme.example",
+                    "Alex Morgan",
+                    "alex.morgan@acme.example",
                     "TENANT-SECRET-42",
                     "TOK-999",
                     "shipment warehouse",

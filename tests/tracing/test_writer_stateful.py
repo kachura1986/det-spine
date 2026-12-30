@@ -18,7 +18,6 @@ from hypothesis.stateful import (
     RuleBasedStateMachine,
     initialize,
     invariant,
-    multiple,
     precondition,
     rule,
     run_state_machine_as_test,
@@ -85,7 +84,7 @@ class RunMarkerTrackerStateMachine(RuleBasedStateMachine):
 
     @rule(run_id=runs)
     def write_run(self, run_id: str) -> None:
-        """Attempt a write for ``run_id``, dropping when the data queue is saturated."""
+        """Attempt a write for `run_id`, dropping when the data queue is saturated."""
         oracle = self._oracle[run_id]
         can_accept = self._tracker.can_accept_write(run_id)
         assert can_accept is (oracle.active and not oracle.truncated_requested)
@@ -102,7 +101,7 @@ class RunMarkerTrackerStateMachine(RuleBasedStateMachine):
 
     @rule(run_id=runs)
     def truncate_run(self, run_id: str) -> None:
-        """Attempt truncation for ``run_id``, enqueueing directly or latching under saturation."""
+        """Attempt truncation for `run_id`, enqueueing directly or latching under saturation."""
         oracle = self._oracle[run_id]
         can_accept = self._tracker.can_accept_write(run_id)
         assert can_accept is (oracle.active and not oracle.truncated_requested)
@@ -121,7 +120,7 @@ class RunMarkerTrackerStateMachine(RuleBasedStateMachine):
 
     @rule(run_id=runs)
     def close_run(self, run_id: str) -> None:
-        """Close ``run_id`` directly or defer when the close queue is saturated."""
+        """Close `run_id` directly or defer when the close queue is saturated."""
         oracle = self._oracle[run_id]
         close_cmd = self._tracker.take_on_close(run_id)
         if not oracle.active:
@@ -315,6 +314,7 @@ class TraceWriterStateMachine(RuleBasedStateMachine):
         self._gate = _WriteGate(armed=False)
         self._writer: TraceWriter | None = None
         self._specs: dict[str, _LiveTraceSpec] = {}
+        self._noop_traces: dict[str, Trace] = {}
         self._tight_caps: dict[str | None, int] = {}
 
     @initialize(max_queue_size=st.integers(min_value=1, max_value=3))
@@ -377,7 +377,7 @@ class TraceWriterStateMachine(RuleBasedStateMachine):
         enter_context=st.booleans(),
     )
     @precondition(lambda self: self._writer is not None)
-    def open_trace(self, agent_name: str | None, tight_cap: bool, enter_context: bool) -> Any:
+    def open_trace(self, agent_name: str | None, tight_cap: bool, enter_context: bool) -> str:
         """Open a new Trace (which may degrade to no-op if the queue is saturated or writer is closed)."""
         assert self._writer is not None
         tight_cap_bytes = self._tight_caps[agent_name]
@@ -388,7 +388,9 @@ class TraceWriterStateMachine(RuleBasedStateMachine):
             assert trace._writer is None
             assert trace._finalizer is None
             trace.close()
-            return multiple()
+            # Always add to bundle so Hypothesis generation stays independent of worker timing
+            self._noop_traces[trace.run_id] = trace
+            return trace.run_id
 
         spec = _LiveTraceSpec(
             trace=trace,
@@ -404,14 +406,17 @@ class TraceWriterStateMachine(RuleBasedStateMachine):
                 spec.sent_events += 1
 
         self._specs[trace.run_id] = spec
-        return multiple(trace.run_id)
+        return trace.run_id
 
     @rule(run_id=traces, oversized=st.booleans())
     @precondition(lambda self: self._writer is not None)
     def write_event(self, run_id: str, oversized: bool) -> None:
-        """Write a normal or cap-exceeding event to ``run_id``."""
+        """Write a normal or cap-exceeding event to `run_id`."""
         assert self._writer is not None
-        spec = self._specs[run_id]
+        spec = self._specs.get(run_id)
+        if spec is None:
+            _emit_tool(self._noop_traces[run_id], 'evt', step=999_999)
+            return
         if spec.trace.closed or spec.trace._capped:
             _emit_tool(spec.trace, 'evt', step=999_999)
             return
@@ -429,8 +434,12 @@ class TraceWriterStateMachine(RuleBasedStateMachine):
 
     @rule(run_id=traces)
     def close_trace(self, run_id: str) -> None:
-        """Close ``run_id`` (safe to invoke repeatedly for idempotence)."""
-        self._specs[run_id].trace.close()
+        """Close `run_id` (safe to invoke repeatedly for idempotence)."""
+        spec = self._specs.get(run_id)
+        if spec is None:
+            self._noop_traces[run_id].close()
+            return
+        spec.trace.close()
 
     @rule()
     @precondition(lambda self: self._writer is not None and not self._writer.closed and not self._gate._armed)
@@ -548,6 +557,7 @@ class TraceWriterStateMachine(RuleBasedStateMachine):
             if self._writer is not None:
                 self._writer.close(timeout=5.0)
             self._specs.clear()
+            self._noop_traces.clear()
             self._writer = None
             self._runs_dir = None
             if self._stack is not None:

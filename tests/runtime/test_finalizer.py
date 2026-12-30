@@ -95,7 +95,7 @@ def test_deterministic_fallback_returns_none_when_no_tools():
 
 
 def test_deterministic_fallback_empty_string_last_tool_ok_takes_success_branch():
-    """Empty-string last_tool_ok is treated as set (``is not None``); tightening to ``if last_tool_ok:`` would flip this path."""
+    """Empty-string last_tool_ok is treated as set (`is not None`); tightening to `if last_tool_ok:` would flip this path."""
     history = [{"role": "tool", "content": "ERROR execution_failed. boom."}]
 
     result = deterministic_fallback(history, "")

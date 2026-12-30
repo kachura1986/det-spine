@@ -21,12 +21,9 @@ class _RunMarkerTracker:
     """
     Non-thread-safe state machine tracking active runs, in-flight commands, and deferred markers.
 
-    CONTRACT: owned exclusively under ``TraceWriter._lock`` (never accessed across disk I/O or thread join).
-    Splits latched truncation markers into ``pending_truncations`` (runs with ``inflight_counts > 0``) and
-    ``ready_truncations`` (runs with ``inflight_counts == 0``) so worker drain selection in :meth:`pop_ready_cmd`
-    is strictly O(1) while preserving ``ready_closes -> ready_truncations -> _queue`` priority and
-    ``records_dropped -> truncated_at_bytes`` FIFO ordering. Keeps ``run_id`` in ``truncated_runs`` after marker
-    extraction until :meth:`take_on_close` so subsequent direct writes and truncations stay rejected.
+    CONTRACT: owned exclusively under `TraceWriter._lock`; `pop_ready_cmd` selects in O(1) with
+    `ready_closes -> ready_truncations -> _queue` priority, keeping `run_id` in `truncated_runs`
+    until `take_on_close` so later writes stay rejected.
     """
 
     active_runs: set[str] = field(default_factory=set)
@@ -41,11 +38,11 @@ class _RunMarkerTracker:
     ready_closes: dict[str, _CloseCmd] = field(default_factory=dict)
 
     def can_accept_write(self, run_id: str) -> bool:
-        """Return True if ``run_id`` is active and has not been truncated."""
+        """Return True if `run_id` is active and has not been truncated."""
         return run_id in self.active_runs and run_id not in self.truncated_runs
 
     def on_open_enqueued(self, run_id: str) -> None:
-        """Register ``run_id`` as active and account for its queued open command."""
+        """Register `run_id` as active and account for its queued open command."""
         self.active_runs.add(run_id)
         self.inflight_counts[run_id] = self.inflight_counts.get(run_id, 0) + 1
 
@@ -56,11 +53,11 @@ class _RunMarkerTracker:
         return dropped
 
     def record_dropped(self, run_id: str) -> None:
-        """Increment the dropped-record counter for ``run_id`` on data-queue overflow."""
+        """Increment the dropped-record counter for `run_id` on data-queue overflow."""
         self.dropped_counts[run_id] = self.dropped_counts.get(run_id, 0) + 1
 
     def on_truncate_enqueued(self, run_id: str) -> int:
-        """Mark ``run_id`` truncated and account for its directly enqueued truncation marker."""
+        """Mark `run_id` truncated and account for its directly enqueued truncation marker."""
         self.truncated_runs.add(run_id)
         dropped = self.dropped_counts.pop(run_id, 0)
         self.inflight_counts[run_id] = self.inflight_counts.get(run_id, 0) + 1
@@ -77,7 +74,7 @@ class _RunMarkerTracker:
         return False
 
     def take_on_close(self, run_id: str) -> _CloseCmd | None:
-        """Deactivate ``run_id`` and atomically collect any pending drop/truncation markers into ``_CloseCmd``."""
+        """Deactivate `run_id` and atomically collect any pending drop/truncation markers into `_CloseCmd`."""
         if run_id not in self.active_runs:
             return None
 
@@ -93,7 +90,7 @@ class _RunMarkerTracker:
         )
 
     def defer_close(self, close_cmd: _CloseCmd) -> bool:
-        """Defer ``close_cmd`` into ``close_requested`` or ``ready_closes``; return True if ready immediately."""
+        """Defer `close_cmd` into `close_requested` or `ready_closes`; return True if ready immediately."""
         if self.inflight_counts.get(close_cmd.run_id, 0) > 0:
             self.close_requested[close_cmd.run_id] = close_cmd
             return False
@@ -120,12 +117,7 @@ class _RunMarkerTracker:
         return None
 
     def on_data_finished(self, run_id: str) -> tuple[_CloseCmd | None, int, str | None]:
-        """
-        Decrement in-flight count for ``run_id`` and return any deferred close or truncation ready to execute.
-
-        When ``inflight_counts`` reaches zero, a deferred close from ``close_requested`` takes precedence
-        over standalone truncation emission so markers are written strictly before closing the handle.
-        """
+        """Decrement in-flight count; return deferred close or pending truncation ready to execute."""
         remaining_inflight = self.inflight_counts.get(run_id, 1) - 1
         if remaining_inflight > 0:
             self.inflight_counts[run_id] = remaining_inflight

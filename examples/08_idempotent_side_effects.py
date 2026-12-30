@@ -1,34 +1,11 @@
 """
 Example 08: Cancellation-safe, idempotent tools with external side effects.
 
-Demonstrates:
-  1. Safe contract for mutating tools:
-     - concurrency_safe=False (exclusive execution in ToolConcurrencyGate; prevents sibling-batch aborts),
-     - takes_context=True (derives deterministic idempotency_key from host-owned ctx.metadata["tenant_id"]
-       and ctx.metadata["workflow_id"] plus business identity rather than raw LLM arguments or per-run
-       ctx.run_id alone),
-     - strict=True (OpenAI Structured Outputs schema enforcement),
-     - pre-mutation remaining_seconds headroom check and never swallowing asyncio.CancelledError.
-  2. Timeout after upstream commit + model retry (zero double-charging):
-     - Attempt 1 commits the refund on the simulated payment gateway, then stalls on the response until
-       Tool.timeout_seconds fires (ToolErrorCode.TEMPORARY_FAILURE -> ModelRetry).
-     - Attempt 2 replays the exact same idempotency_key and receives the original receipt (deduplicated=True)
-       without executing a second refund.
-  3. Business conflict via ToolDomainError (retryable=False):
-     - Reusing the same tenant_id, workflow_id, and order_id with a conflicting amount triggers ToolDomainError,
-       which caches in failed_actions, avoids ERROR tracebacks in logs, and hashes the message in JSONL.
-  4. Mid-flight client disconnect over AgentService.stream() + safe host retry:
-     - Closing the stream immediately after the gateway commits cancels the in-flight tool via
-       asyncio.CancelledError (releasing semaphores and recording CancelledError in Trace).
-     - A subsequent host retry with the same tenant_id and workflow_id replays the idempotency_key and
-       completes cleanly with exactly one applied mutation.
+Demonstrates: `concurrency_safe=False` + `takes_context=True` idempotency keys, timeout-after-commit
+replay (zero double-charging), `ToolDomainError` business conflicts, and mid-flight stream
+cancellation with safe host retry.
 
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name
-  OPENAI_BASE_URL  - optional base URL for Responses API-compatible endpoints (for
-                     /v1/chat/completions-only gateways like vLLM, Ollama, TGI, or Mistral,
-                     swap create_openai_responses_model to create_openai_chat_model)
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL).
 
 Run:
   uv run python examples/08_idempotent_side_effects.py
@@ -94,7 +71,7 @@ class IdempotentPaymentGateway:
         self._receipt_seq = 0
 
     def mutation_count(self, tenant_id: str, order_id: str) -> int:
-        """Return how many times a refund mutation was actually applied for ``(tenant_id, order_id)``."""
+        """Return how many times a refund mutation was actually applied for `(tenant_id, order_id)`."""
         return self._mutation_counts.get((tenant_id, order_id), 0)
 
     @staticmethod
@@ -114,7 +91,7 @@ class IdempotentPaymentGateway:
             amount_cents: int,
             reason: str,
     ) -> dict[str, Any]:
-        """Apply a refund at most once per ``idempotency_key`` and validate payload consistency."""
+        """Apply a refund at most once per `idempotency_key` and validate payload consistency."""
         await asyncio.sleep(0.02)
         digest = self._payload_digest(
             tenant_id=tenant_id,
@@ -199,7 +176,7 @@ def build_refund_tool(
         cancelled_keys: set[str],
         in_flight_keys: set[str],
 ) -> Tool:
-    """Build a cancellation-safe, idempotent mutating tool bound to ``gateway``."""
+    """Build a cancellation-safe, idempotent mutating tool bound to `gateway`."""
 
     async def issue_refund(
             ctx: ToolContext,

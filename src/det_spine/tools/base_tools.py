@@ -15,7 +15,7 @@ class GetDatetimeArgs(BaseModel):
     timezone: str | None = Field(
         default=None,
         description=(
-            "IANA timezone name, e.g. 'Europe/Moscow', 'America/New_York', 'Asia/Tokyo'. If omitted or null, "
+            "IANA timezone name, e.g. 'Europe/Berlin', 'America/New_York', 'Asia/Tokyo'. If omitted or null, "
             "UTC is used. Empty string is rejected: omit the field instead when UTC is intended."
         ),
     )
@@ -33,7 +33,7 @@ class GetDatetimeArgs(BaseModel):
 
         if any(ch.isspace() for ch in v):
             raise ValueError(
-                f"Unknown IANA timezone: {v!r}. Use a name like 'Europe/Moscow' or omit the field for UTC."
+                f"Unknown IANA timezone: {v!r}. Use a name like 'Europe/Berlin' or omit the field for UTC."
             )
 
         try:
@@ -50,14 +50,14 @@ class GetDatetimeArgs(BaseModel):
                 ) from exc
 
             raise ValueError(
-                f"Unknown IANA timezone: {v!r}. Use a name like 'Europe/Moscow' or omit the field for UTC."
+                f"Unknown IANA timezone: {v!r}. Use a name like 'Europe/Berlin' or omit the field for UTC."
             ) from exc
 
         except (ValueError, OSError) as exc:
             # Python 3.12 on Windows may raise PermissionError/OSError in zoneinfo.load_tzdata
             # for invalid filename characters or trailing dots/spaces
             raise ValueError(
-                f"Unknown IANA timezone: {v!r}. Use a name like 'Europe/Moscow' or omit the field for UTC."
+                f"Unknown IANA timezone: {v!r}. Use a name like 'Europe/Berlin' or omit the field for UTC."
             ) from exc
 
         return v
@@ -65,17 +65,12 @@ class GetDatetimeArgs(BaseModel):
 
 def create_base_tools() -> list[Tool]:
     """
-    Return the default base tools as a list.
+    Return the default base tools (`get_datetime`) as a list.
 
-    CONTRACT: used as the default catalog when ``tools`` is not supplied to ``build_agent_services`` (passing ``tools``
-    replaces this list without auto-merging, and ``AgentConfig.tools`` may exclude ``get_datetime``). Callers combining
-    these with domain tools pass the merged list to ``build_agent_services(..., tools=...)`` (or directly to
-    ``ToolRegistry`` for low-level use), which validates async-callable and unique names in one place. ``get_datetime``
-    declares its own ``max_output_chars``, inherits only ``default_timeout_seconds`` from ToolRegistry, and is marked
-    ``concurrency_safe=True`` (it has no side effects and may run in parallel with other safe tools).
-
-    Returns:
-        The base tools, ready to be merged with domain tools.
+    CONTRACT: used as the default catalog when `tools` is not supplied to `build_agent_services`;
+    passing `tools` replaces this list without auto-merging. `get_datetime` declares its own
+    `max_output_chars`, inherits only `default_timeout_seconds` from `ToolRegistry`, and is
+    `concurrency_safe=True`.
     """
 
     async def get_datetime_tool(timezone: str | None = None) -> str:
@@ -90,7 +85,7 @@ Get the current date and time in an IANA timezone (UTC if omitted).
 Call whenever the answer depends on the current moment ("what time is it?", "today's date", "what day is it in Tokyo?",
 scheduling relative to "now", etc.). The model's internal sense of the current time is unreliable.
 
-Returns JSON: datetime (ISO-8601, seconds), timezone, utc_offset ("+0300"), date ("YYYY-MM-DD"), time ("HH:MM:SS"),
+Returns JSON: datetime (ISO-8601, seconds), timezone, utc_offset ("+0100"), date ("YYYY-MM-DD"), time ("HH:MM:SS"),
 day_of_week (Monday..Sunday), iso_weekday (1..7), unix_timestamp (epoch seconds).
 """,
             fn=get_datetime_tool,

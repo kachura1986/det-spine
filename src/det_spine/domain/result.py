@@ -10,16 +10,10 @@ class AgentResult(BaseModel):
     Stable result of a completed agent run.
 
     CONTRACT: cross-field invariants enforced at construction (see ADR 0003,
-    ``docs/adr/0003-verify-before-delivery.md``):
-    - ``verified`` is ``True`` if and only if ``reason is TerminationReason.DONE``.
-    - ``finalization is Finalization.LLM`` requires ``answer`` to be a non-empty, non-whitespace string
-      (``Finalization.NONE`` and ``Finalization.FALLBACK`` do not constrain ``answer``).
-    - A non-empty ``answer`` with ``verified is False`` holds an unverified or rejected candidate: this occurs on
-      ``DONE_UNVERIFIED``, ``POSTCONDITION_FAILED``, ``POSTCONDITION_ERROR``, ``BUDGET_STEPS`` finalization/fallback,
-      or final-step ``BUDGET_*`` overruns (unless ``AgentPolicy.fail_closed_on_budget=True``, which forces
-      ``answer=None`` and ``Finalization.NONE`` on all ``BUDGET_*`` terminations).
-    - ``data`` is populated only when ``verified`` is ``True`` and ``answer`` is a non-empty string: it holds the
-      parsed, JSON-normalized structured output matching the task's ``output_schema``.
+    `docs/adr/0003-verify-before-delivery.md`): `verified` iff `reason is DONE`;
+    `Finalization.LLM` requires a non-empty `answer`; `data` is populated only when
+    `verified` with a non-empty `answer`. A non-empty `answer` with `verified=False`
+    holds an unverified or rejected candidate.
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')

@@ -1,7 +1,7 @@
-"""Per-run runtime dependency and mutable state containers for ``det_spine.runtime``.
+"""Per-run runtime dependency and mutable state containers for `det_spine.runtime`.
 
-INTERNAL: this module is not part of the public ``det_spine`` API and is excluded from
-backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+INTERNAL: this module is not part of the public `det_spine` API and is excluded from
+backward-compatibility guarantees (see `docs/deprecation-policy.md`).
 """
 
 import asyncio
@@ -27,12 +27,7 @@ from .gate import ToolConcurrencyGate
 
 @dataclass(frozen=True, slots=True)
 class LLMRunConfig:
-    """
-    Immutable LLM billing, provider, context, timeout, and retry settings.
-
-    CONTRACT: validates ``tariff`` type, ``strict_usage`` type, and ``request_timeout_seconds``
-    fail-fast at construction.
-    """
+    """Immutable LLM billing, provider, context, timeout, and retry settings; validates types fail-fast."""
 
     tariff: TariffRates | None = None
     strict_usage: bool = False
@@ -53,10 +48,7 @@ class LLMRunConfig:
 class StepProgressState:
     """
     Mutable per-run step, retry-observation, postcondition, and termination tracking state.
-
-    ``consecutive_no_progress_steps`` (bounded by ``AgentPolicy.empty_limit``) and ``truncation_steps_since_progress``
-    (bounded by ``AgentPolicy.truncation_limit``) are tracked independently and both reset to ``0`` only on a
-    valid progress step.
+    `consecutive_no_progress_steps` and `truncation_steps_since_progress` reset to `0` only on a valid progress step.
     """
 
     postcondition_attempts: int = 0
@@ -82,9 +74,8 @@ class FingerprintLock:
 class ToolRunState:
     """
     Mutable per-run tool execution, deduplication, activation, and concurrency gate state.
-
-    ``tool_call_order`` maps ``tool_call_id -> (step, call_index)`` in model declaration order, and
-    ``active_tool_calls`` maps ``seq -> (step, tool_call_id, tool_name, monotonic_t0)``.
+    `tool_call_order` maps `tool_call_id -> (step, call_index)`; `active_tool_calls` maps
+    `seq -> (step, tool_call_id, tool_name, monotonic_t0)`.
     """
 
     gate: ToolConcurrencyGate
@@ -110,10 +101,7 @@ class ToolRunState:
             activatable_tools: frozenset[str] = frozenset(),
             **overrides: Any,
     ) -> Self:
-        """
-        Construct a :class:`ToolRunState` with a :class:`~det_spine.runtime.gate.ToolConcurrencyGate`
-        sized from ``policy``.
-        """
+        """Construct a `ToolRunState` with a `ToolConcurrencyGate` sized from `policy`."""
         return cls(
             gate=ToolConcurrencyGate(policy.max_concurrent_tools),
             activatable_tools=activatable_tools,
@@ -124,12 +112,9 @@ class ToolRunState:
 @dataclass(slots=True)
 class PydanticRunDeps:
     """
-    Per-run state bundle injected via ``deps`` into a shared PydanticAI ``Agent``.
-
-    CONTRACT: created fresh inside ``PydanticAgentRunner.run`` / ``run_streaming`` so a single ``Agent``
-    instance built at composition time remains safe for concurrent runs. Keep ``binary_hash_cache`` and
-    ``tool_trim_cache`` strictly per-run (see :func:`~det_spine.runtime.history.messages_to_canonical_history`
-    and :func:`~det_spine.runtime.history.prepare_model_history` for strong-reference semantics).
+    Per-run state bundle injected via `deps` into a shared PydanticAI `Agent`.
+    `binary_hash_cache` and `tool_trim_cache` MUST stay strictly per-run (see
+    `docs/adr/0005-pydantic-ai-integration-contract.md` §2).
     """
 
     task: Task
@@ -159,7 +144,7 @@ class PydanticRunDeps:
             binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
             tool_trim_cache: dict[tuple[int, int], tuple[str, str]] | None = None,
     ) -> Self:
-        """Build a :class:`PydanticRunDeps` with default ``llm``, ``progress``, and policy-sized ``tools``."""
+        """Build a `PydanticRunDeps` with default `llm`, `progress`, and policy-sized `tools`."""
         resolved_tools = (
             tools
             if tools is not None

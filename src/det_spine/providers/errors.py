@@ -8,7 +8,7 @@ from typing import Any, Final
 import httpx2
 from openai import APITimeoutError
 
-from det_spine._utils import extract_http_status_code, get_header_ci
+from .._utils import extract_http_status_code, get_header_ci
 
 _httpx: ModuleType | None
 try:
@@ -118,13 +118,9 @@ _GLOBAL_VETO_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
 
 def is_timeout_error(exc: BaseException) -> bool:
     """
-    Return True if ``exc`` represents a non-connect request or transport timeout.
-
-    CONTRACT: walks the full ``__cause__`` and ``__context__`` graph in breadth-first order (cycle-safe via ``id``).
-    Recognizes ``TimeoutError``, ``openai.APITimeoutError``, ``httpx2.TimeoutException``, and optional
-    ``httpx.TimeoutException``. Excludes confirmed TCP/TLS connect-phase timeouts (``_CONNECT_TIMEOUT_TYPES``) and
-    their internal ``__cause__`` chain, which are classified as transient connect failures rather than
-    post-connect request timeouts.
+    Return True if `exc` represents a non-connect request or transport timeout.
+    Walks the `__cause__`/`__context__` graph (cycle-safe); excludes confirmed TCP/TLS connect-phase
+    timeouts (`_CONNECT_TIMEOUT_TYPES`), which are transient connect failures instead.
     """
     visited: set[int] = set()
     queue: deque[BaseException] = deque([exc])
@@ -161,14 +157,14 @@ def is_timeout_error(exc: BaseException) -> bool:
 
 def extract_http_status(exc: BaseException) -> int | None:
     """
-    Delegate to ``extract_http_status_code(exc)`` with ``include_status_attr=False`` (reads only
-    ``exc.status_code`` and ``exc.response.status_code``, excluding ``bool``).
+    Delegate to `extract_http_status_code(exc)` with `include_status_attr=False` (reads only
+    `exc.status_code` and `exc.response.status_code`, excluding `bool`).
     """
     return extract_http_status_code(exc)
 
 
 def _headers_forbid_retry(headers: Any) -> bool:
-    """Return True if ``headers`` explicitly sets ``x-should-retry`` to ``false``."""
+    """Return True if `headers` explicitly sets `x-should-retry` to `false`."""
     raw_val = get_header_ci(headers, 'x-should-retry')
     if raw_val is False:
         return True
@@ -177,7 +173,7 @@ def _headers_forbid_retry(headers: Any) -> bool:
 
 
 def _has_retry_disabled_header(exc: BaseException) -> bool:
-    """Return True if ``exc`` or its attached HTTP response carries ``x-should-retry: false``."""
+    """Return True if `exc` or its attached HTTP response carries `x-should-retry: false`."""
     if _headers_forbid_retry(getattr(exc, 'headers', None)):
         return True
 
@@ -237,7 +233,7 @@ def _read_buffered_response_content(response: Any) -> bytes | bytearray | None:
     if response is None:
         return None
 
-    # Require strict ``is True`` so truthy mocks or custom descriptors never trigger stream reads
+    # Require strict `is True` so truthy mocks or custom descriptors never trigger stream reads
     if getattr(response, 'is_stream_consumed', False) is True:
         try:
             content = response.content
@@ -252,11 +248,9 @@ def _read_buffered_response_content(response: Any) -> bytes | bytearray | None:
 
 def _has_quota_or_billing_error(exc: BaseException) -> bool:
     """
-    Return True if ``exc`` carries any permanent quota or billing exhaustion indicator.
-
-    CONTRACT: inspects ``code``, ``type``, ``error``, ``body``, ``provider_error_code``, ``provider_error_type``,
-    already-buffered ``response`` JSON payloads (never triggering unread stream I/O), and bounded exception text
-    so quota 429 errors are rejected even when not mapped to a dedicated SDK subclass.
+    Return True if `exc` carries any permanent quota or billing exhaustion indicator.
+    Inspects `code`/`type`/`error`/`body`/`provider_error_*`, already-buffered response JSON
+    (never triggering unread stream I/O), and bounded exception text.
     """
     for attr in ('code', 'type', 'error', 'body', 'provider_error_code', 'provider_error_type'):
         if _contains_quota_code(getattr(exc, attr, None)):
@@ -282,15 +276,9 @@ def _has_quota_or_billing_error(exc: BaseException) -> bool:
 
 def _openai_retry_rule(exc: BaseException, category: ErrorCategory | None = None) -> RetryDecision:
     """
-    Classify HTTP status and categorized rate-limit errors for the ``'openai'`` provider.
-
-    CONTRACT: applies to both ``OpenAIResponsesModel`` and ``OpenAIChatModel`` (via ``infer_provider``);
-    see ADR 0001 (``docs/adr/0001-financially-safe-retries.md``) for the financial-safety rationale:
-        - ``429`` or ``ErrorCategory.RATE_LIMIT`` (after global veto checks rule out quota/billing
-          exhaustion and ``x-should-retry: false``) returns ``RETRY``.
-        - ``502``, ``503``, and ``504`` return ``NO_RETRY`` (even when an ``Idempotency-Key`` request header
-          is present).
-        - Nodes without an HTTP status and without ``ErrorCategory.RATE_LIMIT`` return ``UNKNOWN``.
+    Classify HTTP status and categorized rate-limit errors for the `'openai'` provider (see
+    `docs/adr/0001-financially-safe-retries.md`): `429` or `ErrorCategory.RATE_LIMIT` → `RETRY`;
+    `502`/`503`/`504` → `NO_RETRY`; status-less nodes → `UNKNOWN`.
     """
     status = extract_http_status(exc)
     if status is None:
@@ -310,7 +298,7 @@ _PROVIDER_RULES: Final[Mapping[str, ProviderRetryRule]] = MappingProxyType({
 
 
 def has_provider_rule(provider: str | None, *, provider_rules: Mapping[str, ProviderRetryRule] | None = None) -> bool:
-    """Return True if ``provider`` has a registered retry rule."""
+    """Return True if `provider` has a registered retry rule."""
     if not isinstance(provider, str) or not provider:
         return False
 
@@ -326,31 +314,14 @@ def classify_retry(
         provider_rules: Mapping[str, ProviderRetryRule] | None = None,
 ) -> bool:
     """
-    Classify an exception graph as financially safe to retry (``True``) or non-retryable (``False``).
+    Classify an exception graph as financially safe to retry (`True`) or non-retryable (`False`).
 
-    CONTRACT:
-        - Walks the full ``__cause__`` and ``__context__`` graph in breadth-first order (cycle-safe via ``id``).
-        - Per-node veto precedence follows steps 1–6: global metadata vetoes (steps 1–4) are evaluated before
-          ``ConnectTimeout`` on the same node; ``ConnectTimeout`` (step 5, checked before ``_GLOBAL_VETO_EXCEPTIONS``
-          because it subclasses ``TimeoutException``) prunes only its own ``__cause__`` chain; and global
-          transport/timeout vetoes (step 6) override ``ConnectTimeout`` and every positive transport or provider signal
-          whenever present in any other unpruned branch (``__context__``, parent, or sibling nodes).
-        - Only confirmed connect-phase failures are retryable at the transport layer; post-connect errors
-          (non-connect timeouts, read/write/protocol errors, socket teardown) are never retried.
-        - Candidate HTTP statuses and adapter-reported error categories delegate to the explicitly supplied
-          ``provider`` rule; unknown providers and unclassified exceptions always default to ``False``.
-
-    Per-node evaluation order is documented in the numbered inline comments inside the function.
-
-    Args:
-        exc: Root exception raised by an LLM request.
-        provider: Explicit provider identifier (e.g. ``'openai'``), or ``None`` when unknown.
-        node_inspector: Optional adapter callback (used by ``runtime``) to classify framework-specific
-            wrapper exceptions or report their :class:`ErrorCategory` without importing them into the core package.
-        provider_rules: Optional rule registry override (defaults to internal ``_PROVIDER_RULES``).
-
-    Returns:
-        ``True`` iff retrying the failed call is permitted by both global safety invariants and provider rules.
+    CONTRACT: walks the `__cause__`/`__context__` graph breadth-first (cycle-safe); global
+    metadata vetoes are evaluated before `ConnectTimeout` handling (which prunes only its own
+    `__cause__` chain), and global transport/timeout vetoes override every positive signal.
+    Only confirmed connect-phase failures and provider-rule-approved statuses are retryable;
+    unknown providers and unclassified exceptions default to `False`
+    (see `docs/adr/0001-financially-safe-retries.md`).
     """
     if isinstance(exc, TimeoutError):
         return False

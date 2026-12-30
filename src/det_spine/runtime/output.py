@@ -1,7 +1,7 @@
-"""Usage extraction, response normalization, and postcondition output validation for ``det_spine.runtime``.
+"""Usage extraction, response normalization, and postcondition output validation for `det_spine.runtime`.
 
-INTERNAL: this module is not part of the public ``det_spine`` API and is excluded from
-backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+INTERNAL: this module is not part of the public `det_spine` API and is excluded from
+backward-compatibility guarantees (see `docs/deprecation-policy.md`).
 """
 
 import asyncio
@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class ExtractedUsage:
-    """Validated token counts and estimated cost extracted from a ``ModelResponse``."""
+    """Validated token counts and estimated cost extracted from a `ModelResponse`."""
 
     in_tokens: int
     out_tokens: int
@@ -51,17 +51,17 @@ class ExtractedUsage:
 
 
 def format_observation(text: str) -> str:
-    """Format a runtime observation with the ``[observation]`` semantic prefix."""
+    """Format a runtime observation with the `[observation]` semantic prefix."""
     return f'[observation] {text}'
 
 
 def elapsed_ms(t0: float) -> int:
-    """Return elapsed time in whole milliseconds since monotonic timestamp ``t0``."""
+    """Return elapsed time in whole milliseconds since monotonic timestamp `t0`."""
     return int((time.monotonic() - t0) * 1000)
 
 
 def log_internal_exception(message: str, exc: Exception, step: int | None = None) -> None:
-    """Log an internal exception with full ``exc_info`` to standard logging (never JSONL trace)."""
+    """Log an internal exception with full `exc_info` to standard logging (never JSONL trace)."""
     logger.error(
         '%s | step=%s',
         message,
@@ -72,7 +72,7 @@ def log_internal_exception(message: str, exc: Exception, step: int | None = None
 
 
 def _validate_token_count(value: Any, *, label: str) -> int:
-    """Validate that a raw token count is ``None`` (treated as 0) or a non-negative strict ``int``."""
+    """Validate that a raw token count is `None` (treated as 0) or a non-negative strict `int`."""
     if value is None:
         return 0
     validate_non_negative_int(value, label=label)
@@ -81,7 +81,7 @@ def _validate_token_count(value: Any, *, label: str) -> int:
 
 
 def _validate_cost(value: Any) -> float:
-    """Validate that a raw cost value is a non-negative finite number (excluding ``bool`` and strings)."""
+    """Validate that a raw cost value is a non-negative finite number (excluding `bool` and strings)."""
     if isinstance(value, bool) or isinstance(value, (str, bytes, bytearray)):
         raise ValueError('cost must be a non-negative finite number.')
     try:
@@ -101,11 +101,8 @@ def extract_response_usage(
         strict_usage: bool = False,
 ) -> ExtractedUsage:
     """
-    Extract and strictly validate token counts and cost from a ``ModelResponse``.
-
-    CONTRACT: when ``strict_usage=True``, fails closed with ``ValueError`` if ``response.usage`` is missing, either
-    input or output token count is ``None``, or both ``in_tokens`` and ``out_tokens`` are ``0`` (catching gateway
-    responses where PydanticAI defaults omitted usage to ``RequestUsage(0, 0)``).
+    Extract and strictly validate token counts and cost from a `ModelResponse`.
+    With `strict_usage=True`, fails closed on missing usage or all-zero token counts.
     """
     usage = response.usage
 
@@ -188,10 +185,8 @@ def normalize_model_response(
         response: ModelResponse,
 ) -> tuple[ModelResponse, str, list[ToolCall], IncompleteReason | None]:
     """
-    Strip ``<reasoning>``/``<think>`` blocks from ``ModelResponse`` text and extract normalized metadata.
-
-    Returns:
-        Tuple ``(cleaned_response, cleaned_text, tool_calls, incomplete_reason)``.
+    Strip `<reasoning>`/`<think>` blocks from `ModelResponse` text and extract normalized metadata.
+    Returns `(cleaned_response, cleaned_text, tool_calls, incomplete_reason)`.
     """
     raw_text_chunks: list[str] = []
     tool_calls: list[ToolCall] = []
@@ -260,7 +255,7 @@ async def _record_postcondition_error(
         t0: float,
         log_message: str = 'Postcondition verification failed.',
 ) -> _PostconditionAbort:
-    """Log, trace, emit event for a postcondition error, update attempt count, and build ``_PostconditionAbort``."""
+    """Log, trace, emit event for a postcondition error, update attempt count, and build `_PostconditionAbort`."""
     budget = deps.budget
     latency_ms = elapsed_ms(t0)
     log_internal_exception(log_message, exc, step=budget.steps)
@@ -302,12 +297,9 @@ def _handle_verification_failure(
         retries: int,
 ) -> NoReturn:
     """
-    Shared fail path for ``output_schema`` / ``postcondition`` rejections within one step attempt.
-
-    CONTRACT: preserves the single-attempt semantics of the former inline postcondition tail —
-    ``POSTCONDITION_FAILED`` when prior retries reach ``postcondition_limit``, a deferred
-    ``pending_postcondition_observation`` + ``BUDGET_STEPS`` abort when no step can start and
-    finalization is allowed, otherwise ``ModelRetry`` with the formatted observation.
+    Shared fail path for `output_schema`/`postcondition` rejections within one step attempt.
+    Raises `POSTCONDITION_FAILED` at the retry limit, `BUDGET_STEPS` when no step can start
+    (attaching `pending_postcondition_observation` when finalization is allowed), else `ModelRetry`.
     """
     if postcondition_limit is not None and retries >= postcondition_limit:
         raise _TerminationAbort(TerminationReason.POSTCONDITION_FAILED, answer=candidate_answer)
@@ -329,24 +321,14 @@ def _handle_verification_failure(
 
 async def validate_output(ctx: RunContext[PydanticRunDeps], answer: str) -> str:
     """
-    Validate candidate final answers against ``Task.output_schema`` and ``Task.postcondition``.
+    Validate candidate final answers against `Task.output_schema` and `Task.postcondition`.
 
-    CONTRACT: strips reasoning tags via ``strip_reasoning_tags(answer)`` before verification. When
-    ``task.output_schema`` is set, the cleaned answer is parsed fail-closed via
-    :func:`~det_spine.domain.postcondition.parse_structured_json` under rule
-    ``output_schema:<name>``; on success the canonical JSON (``sort_keys=True``) becomes the candidate
-    handed to the optional domain ``postcondition`` within the same step attempt, and the parsed dict is
-    stored in ``progress.last_parsed_data`` only after every configured rule passes. Supports synchronous
-    callables, async callables, and :class:`~det_spine.domain.PostconditionSpec`. Async verifiers run under nested
-    ``asyncio.timeout(budget.remaining_seconds())`` and optional ``asyncio.timeout(spec.timeout_seconds)`` scopes to
-    distinguish run wall-clock exhaustion (``_TerminationAbort(TerminationReason.BUDGET_TIME)`` with ``answer=None``),
-    individual rule timeout, and internal ``TimeoutError`` raised by the verifier itself. Preserves the cleaned
-    candidate answer via ``_PostconditionAbort`` on any verifier exception, invalid return shape, or rule timeout, and
-    via ``_TerminationAbort(TerminationReason.POSTCONDITION_FAILED, answer=...)`` when prior retries reach
-    ``policy.postcondition_limit`` (``retries >= policy.postcondition_limit``). When a failed check has no remaining
-    steps (``not budget.can_start_step()``), stores the formatted observation in ``pending_postcondition_observation``
-    for finalization (when ``not fail_closed_on_budget``, ``finalize_on_max_steps``, and ``has_tool_results`` hold)
-    and raises ``_TerminationAbort(TerminationReason.BUDGET_STEPS)`` instead of ``ModelRetry``.
+    CONTRACT: guards against `discarded_response_leak`, then runs the
+    `output_schema -> canonical_json -> postcondition` chain in one step attempt (see
+    `docs/adr/0003-verify-before-delivery.md` and
+    `docs/adr/0005-pydantic-ai-integration-contract.md` §3, §5). Async verifiers run under nested
+    `asyncio.timeout` scopes separating `BUDGET_TIME` from `POSTCONDITION_ERROR`; failures preserve the
+    cleaned candidate via `_PostconditionAbort`/`_TerminationAbort`.
     """
     deps = ctx.deps
     progress = deps.progress

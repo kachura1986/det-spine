@@ -39,7 +39,7 @@ def _with_attr(exc: Exception, attr: str, value: Any) -> Exception:
 
 
 def _raised_httpx2_connect_timeout() -> httpx2.ConnectTimeout:
-    """Build a realistic ``httpx2.ConnectTimeout`` chained via ``raise ... from TimeoutError``."""
+    """Build a realistic `httpx2.ConnectTimeout` chained via `raise ... from TimeoutError`."""
     try:
         raise TimeoutError('os connect timeout')
     except TimeoutError as sock_exc:
@@ -53,7 +53,7 @@ def _raised_httpx2_connect_timeout() -> httpx2.ConnectTimeout:
 
 
 def _raised_httpx_connect_timeout() -> 'httpx.ConnectTimeout':
-    """Build a realistic ``httpx.ConnectTimeout`` chained via ``raise ... from TimeoutError``."""
+    """Build a realistic `httpx.ConnectTimeout` chained via `raise ... from TimeoutError`."""
     assert httpx is not None
     try:
         raise TimeoutError('os connect timeout')
@@ -68,13 +68,13 @@ def _raised_httpx_connect_timeout() -> 'httpx.ConnectTimeout':
 
 
 def _api_timeout_error() -> openai.APITimeoutError:
-    """Build a real ``openai.APITimeoutError`` with no ``__cause__``."""
+    """Build a real `openai.APITimeoutError` with no `__cause__`."""
     request = httpx2.Request('POST', 'https://api.example.test/v1/responses')
     return openai.APITimeoutError(request=request)
 
 
 def _api_connection_error() -> openai.APIConnectionError:
-    """Build a real ``openai.APIConnectionError`` with no ``__cause__``."""
+    """Build a real `openai.APIConnectionError` with no `__cause__`."""
     request = httpx2.Request('POST', 'https://api.example.test/v1/responses')
     return openai.APIConnectionError(request=request)
 
@@ -86,7 +86,7 @@ def _api_status_error(
         response_headers: dict[str, str] | None = None,
         request_headers: dict[str, str] | None = None,
 ) -> openai.APIStatusError:
-    """Build a real ``openai.APIStatusError`` with optional body, response headers, and request headers."""
+    """Build a real `openai.APIStatusError` with optional body, response headers, and request headers."""
     request = httpx2.Request(
         'POST',
         'https://api.example.test/v1/responses',
@@ -584,7 +584,7 @@ def test_errors_module_imports_and_classifies_httpx2_without_httpx(
 ) -> None:
     """det_spine.providers.errors imports cleanly when httpx is absent and still classifies httpx2 exceptions."""
     spec = importlib.util.spec_from_file_location(
-        '_det_spine_providers_errors_no_httpx',
+        'det_spine.providers._errors_no_httpx',
         errors_mod.__file__,
     )
     assert spec is not None and spec.loader is not None

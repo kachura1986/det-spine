@@ -28,7 +28,7 @@ from .instructions import _preserve_system_prompt_parts
 
 
 def _has_turn_content(message: ModelMessage) -> bool:
-    """Return True if ``message`` carries conversational content beyond standalone system prompts."""
+    """Return True if `message` carries conversational content beyond standalone system prompts."""
     if isinstance(message, ModelResponse):
         return True
 
@@ -39,7 +39,7 @@ def _has_turn_content(message: ModelMessage) -> bool:
 
 
 def _is_user_turn_boundary(message: ModelMessage) -> bool:
-    """Return True if ``message`` opens a new user turn (excluding tool-return or retry continuations)."""
+    """Return True if `message` opens a new user turn (excluding tool-return or retry continuations)."""
     if not isinstance(message, ModelRequest):
         return False
 
@@ -55,16 +55,9 @@ def _is_user_turn_boundary(message: ModelMessage) -> bool:
 
 def _group_model_messages(messages: Sequence[ModelMessage]) -> list[tuple[int, int]]:
     """
-    Partition ``messages`` into indivisible contiguous index spans ``(start, end)``.
-
-    CONTRACT:
-    - Every ``ModelRequest`` containing a ``UserPromptPart`` (without tool returns or retry parts)
-      starts a new turn once the current group holds non-system content.
-    - All messages sharing a non-empty ``tool_call_id`` (``ToolCallPart``, ``ToolReturnPart``,
-      ``RetryPromptPart``, or ``RetryFeedbackPart``) are merged into a single contiguous span so
-      tool call/return pairs are never broken, even when non-adjacent.
-    - Output-validation ``RetryPromptPart`` / ``RetryFeedbackPart`` without ``tool_call_id`` and
-      active incomplete tool cycles stay attached to the trailing turn.
+    Partition `messages` into indivisible contiguous index spans `(start, end)`.
+    Each user-turn boundary starts a new group; all messages sharing a non-empty `tool_call_id`
+    merge into one span so tool call/return pairs are never split.
     """
     n = len(messages)
     if n == 0:
@@ -115,10 +108,8 @@ def _attach_tail_observation(
         tail_observation: str | None,
 ) -> list[list[ModelMessage]]:
     """
-    Attach a non-empty ``tail_observation`` as a trailing ``UserPromptPart`` on the active group.
-
-    CONTRACT: does not mutate input ``ModelMessage`` objects; idempotent when the active trailing
-    ``ModelRequest`` already ends with an identical ``UserPromptPart``.
+    Attach a non-empty `tail_observation` as a trailing `UserPromptPart` on the active group.
+    Does not mutate input messages; idempotent when the trailing part already matches.
     """
     if tail_observation is None or not tail_observation.strip():
         return groups
@@ -150,18 +141,10 @@ def _truncate_tool_return_parts(
         tool_trim_cache: dict[tuple[int, int], tuple[str, str]] | None = None,
 ) -> ModelMessage:
     """
-    Trim oversized ``ToolReturnPart`` payloads to ``limits.per_tool_msg_limit`` without mutating input.
-
-    CONTRACT: trims ``str`` payloads exceeding ``limits.per_tool_msg_limit`` structurally via
-    ``truncate_for_model`` when the stripped string parses as a JSON object or array (preserving valid JSON and
-    staying idempotent in O(1) on already-trimmed ``ModelMessage`` lists; when ``tool_trim_cache`` is supplied,
-    results for exact ``str`` payloads are memoized by ``(id(raw_str), limit)`` with a strong reference to
-    ``raw_str`` verified via ``is``, so subsequent steps inside ``Agent.run()`` reuse the trimmed string in O(1)
-    without re-running ``json.loads`` — keep ``tool_trim_cache`` strictly per-run so oversized tool outputs are not
-    pinned in memory after the run completes), falling back to ``truncate_text`` (2/3 head + 1/3 tail within
-    ``limits.per_tool_msg_limit``) for non-JSON or excessively nested strings, and serializes oversized ``dict`` /
-    ``list`` payloads via ``truncate_for_model`` (leaving small structured payloads untouched); all other message
-    and part types are returned unchanged.
+    Trim oversized `ToolReturnPart` payloads to `limits.per_tool_msg_limit` without mutating input.
+    `str` payloads trim via `truncate_for_model` for JSON or `truncate_text` otherwise (memoized in
+    `tool_trim_cache` by `(id(raw_str), limit)` with a strong reference — keep it strictly per-run);
+    `dict`/`list` payloads serialize-trim only when exceeding the limit.
     """
     if not isinstance(message, ModelRequest):
         return message
@@ -223,27 +206,10 @@ def _trim_model_messages_with_budget(
         tool_trim_cache: dict[tuple[int, int], tuple[str, str]] | None = None,
 ) -> tuple[list[ModelMessage], list[dict[str, Any]], int, int, int]:
     """
-    Trim ``ModelMessage`` groups under ``history_budget_chars`` and ``limits.max_messages``.
-
-    CONTRACT: drops or keeps only whole indivisible groups of original ``ModelMessage`` objects; never reconstructs
-    ``ModelMessage`` from canonical dicts and never splits a turn or tool pair. Oversized ``str``, ``dict``, and
-    ``list`` ``ToolReturnPart`` payloads are trimmed on copies to ``limits.per_tool_msg_limit`` before sizing, and an
-    optional ``tail_observation`` is attached to the trailing active group before sizing so its weight is budgeted
-    honestly. Hard-pins only the active (latest) turn. Soft-pins group 0: retains the initial turn ahead of middle
-    turns while budget permits, but drops it cleanly before raising ``ContextOverflow`` when the mandatory active turn
-    leaves insufficient room. Extends with a continuous recent tail (``break`` on first non-fitting group). Idempotent:
-    repeating on the returned list yields an equal list with ``dropped_msgs == 0``.
-
-    Returns:
-        Tuple ``(trimmed_messages, canonical_messages, dropped_msgs, window_chars, multimodal_parts)`` where
-        ``canonical_messages`` is the canonical projection of ``trimmed_messages`` assembled without a redundant pass,
-        ``dropped_msgs`` is the total number of canonical messages across omitted groups, ``window_chars`` is the
-        cumulative estimated character size of ``canonical_messages``, and ``multimodal_parts`` is the total count of
-        non-text multimodal content parts across ``canonical_messages``.
-
-    Raises:
-        ContextOverflow: If the hard-pinned active turn alone exceeds ``limits.max_messages`` or
-            ``history_budget_chars``.
+    Trim `ModelMessage` groups under `history_budget_chars` and `limits.max_messages`.
+    Drops or keeps only whole indivisible groups of original messages; hard-pins the active turn,
+    soft-pins group 0 while budget permits, extends with a continuous recent tail. Idempotent.
+    Returns `(trimmed_messages, canonical_messages, dropped_msgs, window_chars, multimodal_parts)`.
     """
     if not messages and (tail_observation is None or not tail_observation.strip()):
         return [], [], 0, 0, 0
@@ -303,20 +269,9 @@ def trim_model_messages(
         tool_schema_chars: int = 0,
 ) -> list[ModelMessage]:
     """
-    Safely trim PydanticAI ``ModelMessage`` history to fit ``det_spine`` context limits.
-
-    CONTRACT: pure and idempotent (``trim(trim(history)) == trim(history)``). Thin wrapper over
-    :func:`_trim_model_messages_with_budget` that filters out discarded placeholder responses first (see
-    :func:`_trim_model_messages_with_budget` for the trimming algorithm, :func:`prepare_model_history` for
-    parameters, and :meth:`~det_spine.runtime.instrumentation.InstrumentedModel._prepare_step_context` for the
-    ``system_hash`` invariance contract governing ``warning`` vs. ``tail_observation``).
-
-    Returns:
-        Trimmed list of original ``ModelMessage`` objects.
-
-    Raises:
-        ValueError: If ``tool_schema_chars`` is negative or not a strict ``int``.
-        ContextOverflow: If the system prompt, visible tool schemas, or hard-pinned turns exceed the context budget.
+    Safely trim PydanticAI `ModelMessage` history to fit `det_spine` context limits.
+    Pure and idempotent wrapper over `_trim_model_messages_with_budget` that first filters out
+    discarded placeholder responses; raises `ContextOverflow` when mandatory context cannot fit.
     """
     _, history_budget = prepare_context(
         system_prompt,
@@ -347,39 +302,10 @@ def prepare_model_history(
         tool_trim_cache: dict[tuple[int, int], tuple[str, str]] | None = None,
 ) -> tuple[list[ModelMessage], AgentContextWindow]:
     """
-    Trim ``ModelMessage`` history and build the matching ``AgentContextWindow`` in one pass.
-
-    CONTRACT: single source of truth for ``runtime``. ``AgentContextWindow.messages`` matches
-    ``messages_to_canonical_history(trimmed_messages)`` while reusing the canonical per-group projections built
-    during trimming; text answers rejected by ``output_validator`` remain in ``trimmed_messages`` (kept for the
-    PydanticAI retry context) but are excluded from the canonical projection, so ``len(context_window.messages)``
-    (``window_msgs``) can differ from ``len(trimmed_messages)`` in either direction — smaller when rejected answers
-    are excluded on a postcondition retry, or larger when a single ``ModelRequest`` carrying multiple
-    ``ToolReturnPart`` items expands into separate canonical ``role='tool'`` entries.
-
-    Args:
-        messages: Original PydanticAI message history.
-        system_prompt: Task-level system prompt.
-        warning: Optional suffix appended to system instructions (see
-            :meth:`~det_spine.runtime.instrumentation.InstrumentedModel._prepare_step_context` for why regular-step
-            budget warnings use ``tail_observation`` instead to keep ``system_hash`` invariant).
-        tail_observation: Optional trailing ``[observation]`` attached to the active turn as a ``UserPromptPart``
-            without mutating ``system_prompt`` or ``system_hash`` (see
-            :meth:`~det_spine.runtime.instrumentation.InstrumentedModel._prepare_step_context`).
-        limits: Context window and trimming limits.
-        tool_schema_chars: Non-negative character weight of visible tool JSON schemas sent on this call.
-        binary_hash_cache: Optional per-run memoization dict for immutable ``BinaryContent`` SHA-256 digests
-            (see :func:`messages_to_canonical_history` for strong-reference and per-run lifetime semantics).
-        tool_trim_cache: Optional per-run memoization dict for oversized ``str`` ``ToolReturnPart`` trim results
-            keyed by ``(id(raw_str), limit)`` (see :func:`_truncate_tool_return_parts` for strong-reference and
-            per-run lifetime semantics).
-
-    Returns:
-        Tuple ``(trimmed_messages, context_window)``.
-
-    Raises:
-        ValueError: If ``tool_schema_chars`` is negative or not a strict ``int``.
-        ContextOverflow: If the system prompt, visible tool schemas, or hard-pinned turns exceed the context budget.
+    Trim `ModelMessage` history and build the matching `AgentContextWindow` in one pass.
+    `context_window.messages` reuses the canonical per-group projections built during trimming;
+    output-validation-rejected answers stay in `trimmed_messages` but are excluded from the
+    canonical projection, so `len(context_window.messages)` may differ from `len(trimmed_messages)`.
     """
     effective_system, history_budget = prepare_context(
         system_prompt,

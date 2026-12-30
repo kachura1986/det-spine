@@ -1,23 +1,10 @@
 """
 Example 04: Read-only NL2SQL analyst with per-run postcondition and PII-minimized TraceWriter audit.
 
-Demonstrates:
-  1. Tool-layer & DB-layer SQL guardrails: SQLite PRAGMA query_only = ON enforces read-only execution
-     at the database engine level, while RunSelectArgs validates single SELECT / WITH ... SELECT (CTE)
-     queries with LIMIT fail-fast (ToolErrorCode.VALIDATION -> self-correction hint); SQLite runtime
-     errors are returned as text so the model can fix column/table names.
-  2. Dynamic per-run postcondition (service.run(..., postcondition=...)): verifies that every
-     monetary number cited in the final answer actually came from SQL tool results.
-  3. PII-minimized JSONL tracing (TraceWriter): writes a trace file to disk and verifies that raw
-     SQL queries, customer PII (names, emails), and final answers never appear in JSONL —
-     only window_hash, args_hash, redacted args_keys, diag_hash, and answer_chars.
+Demonstrates: read-only SQL guardrails (PRAGMA query_only + SELECT validation), a dynamic
+per-run `postcondition` verifying cited numbers, and Zero-PII JSONL trace auditing.
 
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name
-  OPENAI_BASE_URL  - optional base URL for Responses API-compatible endpoints (for
-                     /v1/chat/completions-only gateways like vLLM, Ollama, TGI, or Mistral,
-                     swap create_openai_responses_model to create_openai_chat_model)
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL).
 
 Run:
   uv run python examples/04_nl2sql_and_zero_pii_trace.py

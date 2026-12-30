@@ -317,7 +317,7 @@ _JSON_SCALARS = st.one_of(
 
 
 def _json_values(*, exclude_marker_keys: bool = False) -> st.SearchStrategy[Any]:
-    """Build bounded-depth JSON-compatible payloads within ``MAX_DEPTH``."""
+    """Build bounded-depth JSON-compatible payloads within `MAX_DEPTH`."""
     keys = st.text(max_size=30)
     if exclude_marker_keys:
         keys = keys.filter(lambda k: k not in {TRUNCATED_LIST_KEY, TRUNCATED_FIELDS_KEY})

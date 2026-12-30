@@ -8,9 +8,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .._utils import validate_non_negative_int, validate_positive_int
 
-# Sizes are in *characters*, not tokens: a heuristic character-based estimate, not a hard guarantee that the
-# request fits the model's context. estimate_message_size counts 'content' and 'tool_calls' names/arguments,
-# while prepare_context subtracts visible tool JSON schemas via tool_schema_chars.
 MAX_MESSAGES = 40
 MAX_ESTIMATED_CHARS = 60_000
 RESERVED_OUTPUT_CHARS = 8_000
@@ -66,8 +63,8 @@ class ContextLimits(BaseModel):
         default=DEFAULT_MAX_ATTACHMENT_BYTES,
         gt=0,
         description=(
-            "Cumulative byte ceiling across all binary attachments (BinaryContent buffers and decoded inline data: "
-            "URIs in image_url / ImageUrl) in initial_messages for a single run; None disables the byte cap."
+            "Cumulative byte ceiling across binary attachments (BinaryContent buffers and decoded inline "
+            "data: URIs) in initial_messages per run; None disables the cap."
         ),
     )
 
@@ -106,14 +103,9 @@ DEFAULT_CONTEXT_LIMITS: Final = ContextLimits()
 @dataclass(frozen=True)
 class AgentContextWindow:
     """
-    Canonical projection of the context prepared for a single LLM call.
-
-    CONTRACT: ``system`` holds the effective system instructions, ``messages`` holds the canonical dict
-    representation of the kept conversation window (used for character-based sizing, cost heuristics, and
-    trace window hashing), ``dropped_msgs`` counts how many canonical messages were omitted by trimming,
-    ``window_chars`` stores the cumulative estimated character weight of ``messages``,
-    ``tool_schema_chars`` stores the serialized character weight of visible tool definitions on this call,
-    and ``multimodal_parts`` counts non-text multimodal content parts present in ``messages``.
+    Canonical projection of the context prepared for a single LLM call: effective `system` instructions,
+    canonical `messages` dicts, `dropped_msgs`/`window_chars` trimming stats, `tool_schema_chars`
+    weight of visible tool definitions, and `multimodal_parts` count.
     """
 
     system: str
@@ -127,14 +119,8 @@ class AgentContextWindow:
 class ContextOverflow(Exception):
     """
     System prompt, visible tool schemas, pinned turn, or the current request alone exceed the budget.
-
-    CONTRACT: raised by context-window builders (such as :func:`prepare_context` and runtime history trimmers)
-    when mandatory context cannot fit within the configured :class:`ContextLimits`. Callers MUST catch it to
-    degrade or terminate the run cleanly. Use ``exc.code`` for traces (machine-readable, PII-free); ``str(exc)``
-    carries the human-readable detail for logs only.
-
-    Attributes:
-        code: Machine-readable, PII-free identifier of the overflow subtype.
+    Callers MUST catch it to degrade or terminate cleanly; use `exc.code` (machine-readable, PII-free)
+    for traces — `str(exc)` carries human-readable detail for logs only.
     """
 
     def __init__(self, code: str, message: str) -> None:
@@ -201,18 +187,9 @@ def count_message_multimodal_parts(message: dict[str, Any]) -> int:
 def estimate_message_size(message: dict[str, Any], *, limits: ContextLimits = DEFAULT_CONTEXT_LIMITS) -> int:
     """
     Approximate size of a message in characters.
-
-    CONTRACT: multimodal (list) content sums text parts and assigns ``limits.multimodal_part_weight`` to every
-    non-text part — otherwise images could bypass the budget by hiding inside ``content``. Tool call names and
-    serialized JSON arguments in ``message.get('tool_calls')`` are added to the content size so assistant tool-call
-    turns with ``content=None`` are accounted for without mutating canonical history.
-
-    Args:
-        message: The message to measure.
-        limits: Context window limits controlling ``multimodal_part_weight``.
-
-    Returns:
-        The size of the message in characters.
+    Multimodal (list) content sums text parts and assigns `limits.multimodal_part_weight` to every
+    non-text part; tool call names and serialized JSON arguments are added so assistant tool-call turns
+    with `content=None` are accounted for.
     """
     total = 0
     content = message.get('content')
@@ -239,27 +216,11 @@ def select_context_groups(
         history_budget_chars: int,
 ) -> set[int]:
     """
-    Select kept turn-group indices under ``max_messages`` and ``history_budget_chars``.
+    Select kept turn-group indices under `max_messages` and `history_budget_chars`.
 
-    INTERNAL: pure numeric selection core shared between pre-flight context estimation and runtime history
-    trimming (``det_spine.runtime.history.trimming``); intentionally omitted from ``det_spine.context.__all__``
-    and ``det_spine.__all__``. Hard-pins only the active (latest) group, soft-pins group 0 ahead of middle
-    groups while budget permits (dropping it cleanly before raising ``ContextOverflow``), and extends with a
-    contiguous recent tail (``break`` on the first non-fitting group).
-
-    Args:
-        group_stats: Per-group ``(canonical_message_count, estimated_chars)`` pairs in chronological order.
-        max_messages: Positive integer ceiling on total kept canonical messages.
-        history_budget_chars: Non-negative integer ceiling on total kept characters.
-
-    Returns:
-        Set of selected group indices.
-
-    Raises:
-        ValueError: If ``max_messages`` is not a positive ``int`` or ``history_budget_chars`` is not a
-            non-negative ``int``.
-        ContextOverflow: If the hard-pinned active group alone exceeds ``max_messages``
-            (``pinned_turns_too_many``) or ``history_budget_chars`` (``pinned_turns_too_large``).
+    INTERNAL: pure numeric selection core shared between pre-flight estimation and runtime history
+    trimming; omitted from public exports. Hard-pins the active group, soft-pins group 0 while budget
+    permits, extends with a contiguous recent tail.
     """
     validate_positive_int(max_messages, label='max_messages')
     validate_non_negative_int(history_budget_chars, label='history_budget_chars')
@@ -288,7 +249,7 @@ def select_context_groups(
             kept_msgs += g0_msgs
             kept_chars += g0_chars
 
-    # Extend with a continuous recent tail; ``break`` avoids gaps in recent reasoning
+    # Extend with a continuous recent tail; `break` avoids gaps in recent reasoning
     for idx in range(len(group_stats) - 2, 0, -1):
         if idx in keep:
             continue
@@ -312,25 +273,12 @@ def prepare_context(
         tool_schema_chars: int = 0,
 ) -> tuple[str, int]:
     """
-    Combine the task system prompt with an optional system suffix and compute the character budget available
-    for history messages.
+    Combine the task system prompt with an optional system suffix and compute the character budget
+    available for history messages.
 
-    The returned ``history_budget_chars`` is already net of ``limits.reserved_output_chars``, the system part,
-    and ``tool_schema_chars``.
-
-    Args:
-        system_prompt: Task-level system prompt.
-        warning: Optional system suffix appended to ``system_prompt`` after a blank line when non-empty.
-        limits: Context window limits controlling ``max_estimated_chars`` and ``reserved_output_chars``.
-        tool_schema_chars: Non-negative character weight of visible tool JSON schemas sent on this call.
-
-    Returns:
-        ``(effective_system, history_budget_chars)``.
-
-    Raises:
-        ValueError: If ``tool_schema_chars`` is negative or not a strict ``int``.
-        ContextOverflow: If the system part alone (``system_prompt_too_large``) or visible tool schemas
-            (``tool_schemas_too_large``) exhaust the context budget.
+    The returned `history_budget_chars` is already net of `limits.reserved_output_chars`, the system
+    part, and `tool_schema_chars`; raises `ContextOverflow` when the system part or tool schemas alone
+    exhaust the budget.
     """
     validate_non_negative_int(tool_schema_chars, label='tool_schema_chars')
 

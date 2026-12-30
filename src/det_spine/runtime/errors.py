@@ -1,12 +1,12 @@
-"""PydanticAI exception classification adapter for ``det_spine.runtime``.
+"""PydanticAI exception classification adapter for `det_spine.runtime`.
 
-INTERNAL: this module is not part of the public ``det_spine`` API and is excluded from
-backward-compatibility guarantees (see ``docs/deprecation-policy.md``).
+INTERNAL: this module is not part of the public `det_spine` API and is excluded from
+backward-compatibility guarantees (see `docs/deprecation-policy.md`).
 """
 
 from collections.abc import Mapping
 
-from det_spine.providers import ErrorCategory, ProviderRetryRule, RetryDecision, classify_retry
+from ..providers import ErrorCategory, ProviderRetryRule, RetryDecision, classify_retry
 
 try:
     from pydantic_ai.exceptions import ModelConnectionError, ModelQuotaExceededError, ModelRateLimitError
@@ -21,9 +21,7 @@ __all__ = ['classify_pydantic_llm_error']
 
 
 def _inspect_pydantic_exception(exc: BaseException) -> RetryDecision | ErrorCategory:
-    """
-    Map PydanticAI exception hierarchy metadata onto :class:`RetryDecision` or :class:`ErrorCategory`.
-    """
+    """Map PydanticAI exception hierarchy metadata onto `RetryDecision` or `ErrorCategory`."""
     if getattr(exc, 'provider_retry_hint', None) is False:
         return RetryDecision.NO_RETRY
 
@@ -58,14 +56,7 @@ def classify_pydantic_llm_error(
 ) -> bool:
     """
     Classify an exception raised during a PydanticAI model request as retryable or permanent.
-
-    Args:
-        exc: Exception raised by a PydanticAI ``Model.request`` call.
-        provider: Explicit provider identifier (e.g. ``'openai'``), or ``None`` when unknown.
-        provider_rules: Optional provider rule registry override for testing.
-
-    Returns:
-        ``True`` iff retrying the failed call is permitted by core safety invariants and ``provider``.
+    Returns `True` iff retrying is permitted by core safety invariants and `provider`.
     """
     return classify_retry(
         exc,

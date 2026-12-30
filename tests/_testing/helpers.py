@@ -94,7 +94,7 @@ BAD_TEMP_LOG_LEVELS: Final[tuple[Any, ...]] = ('error', 'WARNING', '', None, 10)
 
 
 def read_jsonl(path: Path | str) -> list[dict[str, Any]]:
-    """Read non-empty JSONL lines from ``path`` into a list of dicts."""
+    """Read non-empty JSONL lines from `path` into a list of dicts."""
     raw = Path(path).read_text(encoding='utf-8')
     return [json.loads(line) for line in raw.splitlines() if line.strip()]
 
@@ -106,7 +106,7 @@ def percentile(sorted_values: Sequence[float], pct: float) -> float:
 
 
 def build_clean_subprocess_env(source_root: Path) -> dict[str, str]:
-    """Build a minimal cross-platform subprocess environment with ``source_root`` prepended to ``PYTHONPATH``."""
+    """Build a minimal cross-platform subprocess environment with `source_root` prepended to `PYTHONPATH`."""
     clean_env = {
         k: v
         for k, v in os.environ.items()
@@ -123,7 +123,7 @@ def build_clean_subprocess_env(source_root: Path) -> dict[str, str]:
 
 
 def collect_tool_ids(messages: Sequence['ModelMessage']) -> tuple[set[str], set[str]]:
-    """Return ``(call_ids, response_ids)`` for non-empty ``tool_call_id`` entries across ``messages``."""
+    """Return `(call_ids, response_ids)` for non-empty `tool_call_id` entries across `messages`."""
     from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 
     call_ids: set[str] = set()
@@ -153,7 +153,7 @@ def spy_to_thread(
         *,
         on_call: Callable[[], None] | None = None,
 ) -> ToThreadSpy:
-    """Patch ``asyncio.to_thread`` on ``target_module`` and return a :class:`ToThreadSpy` counter."""
+    """Patch `asyncio.to_thread` on `target_module` and return a :class:`ToThreadSpy` counter."""
     target_asyncio = getattr(target_module, 'asyncio', target_module)
     real_to_thread = target_asyncio.to_thread
     spy = ToThreadSpy()
@@ -172,7 +172,7 @@ def spy_to_thread(
 async def mock_openai_client(
         handler: Callable[['httpx2.Request'], Awaitable['httpx2.Response']],
 ) -> AsyncIterator['openai.AsyncOpenAI']:
-    """Yield an ``AsyncOpenAI`` client backed by ``httpx2.MockTransport`` and close it on exit."""
+    """Yield an `AsyncOpenAI` client backed by `httpx2.MockTransport` and close it on exit."""
     import httpx2
     import openai
 
@@ -190,19 +190,19 @@ async def mock_openai_client(
 
 
 def with_cause(exc: Exception, cause: BaseException) -> Exception:
-    """Attach ``cause`` as ``exc.__cause__`` and return ``exc``."""
+    """Attach `cause` as `exc.__cause__` and return `exc`."""
     exc.__cause__ = cause
     return exc
 
 
 def with_context(exc: Exception, context: BaseException) -> Exception:
-    """Attach ``context`` as ``exc.__context__`` and return ``exc``."""
+    """Attach `context` as `exc.__context__` and return `exc`."""
     exc.__context__ = context
     return exc
 
 
 async def assert_free_slots(semaphore: asyncio.Semaphore, expected: int) -> None:
-    """Consume ``expected`` slots to prove they are free, then release them."""
+    """Consume `expected` slots to prove they are free, then release them."""
     acquired = 0
     try:
         for _ in range(expected):
@@ -215,7 +215,7 @@ async def assert_free_slots(semaphore: asyncio.Semaphore, expected: int) -> None
 
 
 def assert_tool_events_paired(events: Sequence[AgentEvent]) -> None:
-    """Assert 1-to-1 causal pairing of ``ToolStartedEvent`` and ``ToolFinishedEvent`` by ``tool_call_id``."""
+    """Assert 1-to-1 causal pairing of `ToolStartedEvent` and `ToolFinishedEvent` by `tool_call_id`."""
     started_ids: list[str] = []
     finished_ids: list[str] = []
     open_counts: Counter[str] = Counter()
@@ -237,7 +237,7 @@ def assert_tool_events_paired(events: Sequence[AgentEvent]) -> None:
 def assert_no_resource_warnings(
         categories: tuple[type[Warning], ...] = (ResourceWarning,),
 ) -> Iterator[None]:
-    """Assert that the wrapped block (and subsequent GC) emits no warnings matching ``categories``."""
+    """Assert that the wrapped block (and subsequent GC) emits no warnings matching `categories`."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         yield

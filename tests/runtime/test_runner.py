@@ -752,7 +752,7 @@ class _EscapedTagSchema(BaseModel):
 
 
 async def test_runner_output_schema_preserves_escaped_reasoning_tag_inside_json_string() -> None:
-    """A ``\\u003cthink\\u003e`` escape inside a JSON string decodes to a literal tag that must survive canonicalization."""
+    """A `\\u003cthink\\u003e` escape inside a JSON string decodes to a literal tag that must survive canonicalization."""
     raw_answer = '{"intent": "support", "reason": "ok \\u003cthink\\u003e tail"}'
     runner = make_pydantic_runner(make_text_model(raw_answer, repeat_last=True))
     task = make_task(

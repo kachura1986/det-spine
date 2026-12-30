@@ -41,10 +41,8 @@ _EMPTY_TF: Mapping[str, int] = MappingProxyType({})
 @dataclass(frozen=True)
 class ToolSearchEntry:
     """
-    Searchable wrapper around a :class:`Tool` with optional lexical metadata.
-
-    CONTRACT: ``tags`` and ``aliases`` enrich lexical indexing without modifying ``tool.description``
-    or ``tool.parameters`` sent to the LLM.
+    Searchable wrapper around a `Tool` with optional lexical `tags`/`aliases` metadata that enriches
+    indexing without modifying `tool.description` or `tool.parameters` sent to the LLM.
     """
 
     tool: Tool
@@ -69,7 +67,7 @@ class ToolSearchBackend(Protocol):
 
 
 def _strip_diacritics(text: str) -> str:
-    """Strip combining diacritics (Unicode category ``Mn``) while preserving Cyrillic ``й``."""
+    """Strip combining diacritics (Unicode category `Mn`) while preserving Cyrillic `й`."""
     return ''.join(
         ch
         if ch.isascii() or ch == 'й'
@@ -84,8 +82,8 @@ def _strip_diacritics(text: str) -> str:
 
 def _tokenize(text: str) -> tuple[list[str], list[str]]:
     """
-    Normalize ``text`` and return ``(exact_tokens, stem_tokens)``; see
-    :class:`InMemoryBM25SearchBackend` for the full tokenization specification.
+    Normalize `text` and return `(exact_tokens, stem_tokens)`; see
+    `InMemoryBM25SearchBackend` for the full tokenization specification.
     """
     if text.isascii():
         normalized = text.lower()
@@ -110,7 +108,7 @@ def _tokenize(text: str) -> tuple[list[str], list[str]]:
 
 
 def _build_tf(tokens: Sequence[str]) -> Mapping[str, int]:
-    """Build a compact term-frequency mapping, reusing ``_EMPTY_TF`` when ``tokens`` is empty."""
+    """Build a compact term-frequency mapping, reusing `_EMPTY_TF` when `tokens` is empty."""
     if not tokens:
         return _EMPTY_TF
 
@@ -121,7 +119,7 @@ def _build_tf(tokens: Sequence[str]) -> Mapping[str, int]:
 
 
 def _normalize_entries(entries: Sequence[Tool | ToolSearchEntry]) -> tuple[ToolSearchEntry, ...]:
-    """Convert raw ``Tool | ToolSearchEntry`` items into validated entries with unique tool names."""
+    """Convert raw `Tool | ToolSearchEntry` items into validated entries with unique tool names."""
     if not entries:
         raise ValueError('entries must contain at least one Tool or ToolSearchEntry.')
 
@@ -146,7 +144,7 @@ def _normalize_entries(entries: Sequence[Tool | ToolSearchEntry]) -> tuple[ToolS
 
 
 def _filter_and_dedupe(raw_names: Sequence[str], *, allowed: Mapping[str, Tool], limit: int) -> list[str]:
-    """Filter candidate tool names to ``allowed``, remove duplicates preserving order, and slice to ``limit``."""
+    """Filter candidate tool names to `allowed`, remove duplicates preserving order, and slice to `limit`."""
     if limit <= 0:
         return []
 
@@ -184,19 +182,10 @@ class _IndexedDoc:
 class InMemoryBM25SearchBackend:
     """
     Deterministic in-memory Unicode BM25 search backend with zero external dependencies.
-
-    CONTRACT: tokenizes whitespace/punctuation-delimited Unicode scripts (via ``NFKC`` normalization, ``casefold()``,
-    Cyrillic ``ё`` -> ``е`` folding, diacritics stripping preserving ``й``, and ``snake_case`` splitting), scores tools
-    across weighted fields (``name`` / ``aliases`` x3, ``tags`` x2, ``description`` x1) with exact tokens (x1.0)
-    weighted ahead of 4..6 char prefix stems (x0.25) and field lengths computed strictly from real word counts (without
-    stem inflation), drops zero-score candidates, breaks ties deterministically by ``(-score, catalog_index)``, and
-    returns at most ``limit`` tool names. Unsegmented scripts (e.g. CJK) and semantic retrieval require a custom
-    :class:`ToolSearchBackend`.
-
-    Raises:
-        ValueError: If ``k1`` is not a non-negative finite number, ``b`` is not a finite number in
-            ``[0.0, 1.0]``, or ``entries`` is empty or contains duplicate tool names.
-        TypeError: If ``entries`` contains items that are neither :class:`Tool` nor :class:`ToolSearchEntry`.
+    Tokenizes whitespace/punctuation-delimited Unicode (NFKC, casefold, ё→е, diacritics stripping
+    preserving й, snake_case splitting); scores weighted fields (name/aliases ×3, tags ×2,
+    description ×1) with exact tokens ahead of 4–6 char prefix stems and smoothed non-negative IDF.
+    Unsegmented scripts (e.g. CJK) and semantic retrieval require a custom `ToolSearchBackend`.
     """
 
     def __init__(
@@ -308,7 +297,7 @@ class InMemoryBM25SearchBackend:
         return score
 
     async def search(self, query: str, *, limit: int) -> list[str]:
-        """Rank indexed tools against ``query`` and return up to ``limit`` deterministic tool names."""
+        """Rank indexed tools against `query` and return up to `limit` deterministic tool names."""
         if limit <= 0 or not query or not query.strip():
             return []
 
@@ -356,10 +345,7 @@ class InMemoryBM25SearchBackend:
 
 
 class _PreselectResolver:
-    """
-    Bounded per-toolset LRU push resolver (256 entries keyed by ``(run_id, sha256(query))``) backing
-    ``create_tool_search_toolset``.
-    """
+    """Bounded per-toolset LRU push resolver (256 entries keyed by `(run_id, sha256(query))`)."""
 
     __slots__ = ('_backend', '_allowed', '_limit', '_cache')
 
@@ -408,39 +394,14 @@ def create_tool_search_toolset(
         on_resolve_error: Literal['fallback', 'fail'] = 'fallback',
 ) -> Toolset:
     """
-    Build a hybrid (Push + Pull) dynamic :class:`Toolset` backed by a tool search index.
+    Build a hybrid (Push + Pull) dynamic `Toolset` backed by a tool search index.
 
-    CONTRACT:
-        - Validates ``name``, ``search_tool_name``, ``max_results > 0``, ``preselect_top_k >= 0``,
-          entry uniqueness, absence of ``search_tool_name`` collision with entity tools, and async
-          ``backend.search`` fail-fast at construction.
-        - Exposes a concurrency-safe ``search_tools(query, limit)`` meta-tool in ``always_visible``
-          that clamps ``limit`` into ``[1, max_results]``, filters/deduplicates backend output strictly
-          to this toolset's entity tools, and returns ``ToolOutput(content=..., activate_tools=...)``.
-        - When ``preselect_top_k > 0``, attaches an async push resolver that preselects up to
-          ``min(preselect_top_k, max_results)`` tools from ``select_ctx.last_user_message`` (skipping
-          backend calls when the latest user message has no text) and memoizes successful results in a
-          bounded per-toolset LRU cache (256 entries owned by the :class:`Toolset` instance, keyed by
-          ``(select_ctx.run_id, sha256(query))``) so steps 2..N do not repeat backend queries for the
-          same run and user message while transient errors remain uncached.
-
-    Args:
-        name: Unique toolset name referenced from ``AgentConfig.toolsets``.
-        entries: Indexed domain tools or :class:`ToolSearchEntry` wrappers.
-        backend: Optional custom async :class:`ToolSearchBackend`; defaults to :class:`InMemoryBM25SearchBackend`.
-        search_tool_name: Name of the generated meta-tool. Defaults to ``'search_tools'``.
-        max_results: Maximum number of tools returned/activated per search call.
-        timeout_seconds: Optional per-tool timeout override for the generated search meta-tool.
-        preselect_top_k: Number of tools preselected before step 1 via push resolver (``0`` = pure Pull).
-        resolve_timeout_seconds: Timeout in seconds for the push resolver when ``preselect_top_k > 0``.
-        on_resolve_error: Failure policy for the push resolver (``'fallback'`` or ``'fail'``).
-
-    Returns:
-        Configured dynamic :class:`Toolset`.
-
-    Raises:
-        ValueError: On invalid numeric bounds, blank names, empty/duplicate entries, or name collisions.
-        TypeError: If ``entries`` contains invalid items or ``backend.search`` is not an async callable.
+    CONTRACT: validates all bounds and name collisions fail-fast; exposes a concurrency-safe
+    `search_tools` meta-tool in `always_visible` returning `ToolOutput` with `activate_tools`;
+    when `preselect_top_k > 0` attaches a push resolver preselecting tools from
+    `select_ctx.last_user_message` with a bounded per-toolset LRU cache (256 entries keyed by
+    `(run_id, sha256(query))`; transient errors uncached). See
+    `docs/manual.md#bm25-search-scope`.
     """
     if not is_non_empty_str(name):
         raise ValueError('name must be a non-empty string.')

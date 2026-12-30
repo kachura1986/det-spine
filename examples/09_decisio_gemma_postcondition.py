@@ -1,50 +1,16 @@
 """
 Example 09: Read-only NL2SQL analyst with a local async decision-model PostconditionSpec (decisio-gemma).
 
-Demonstrates:
-  1. Local semantic verification via Ollama /v1/systemone (aminroudaki/decisio-gemma) wrapped in an
-     async PostconditionSpec(name="decisio_gemma_check", timeout_seconds=15.0) — composed on top of
-     (or usable instead of) the fast synchronous deterministic check make_grounded_numbers_postcondition()
-     mirroring examples/04_nl2sql_and_zero_pii_trace.py.
-  2. Uses the core httpx2.AsyncClient dependency declared in pyproject.toml (no undeclared httpx).
-  3. Pre-warms the local model with keep_alive before the run and sizes PostconditionSpec.timeout_seconds
-     and BudgetLimits.max_seconds for local inference so cold weight loading (> 5.0s) does not abort
-     the run with TerminationReason.POSTCONDITION_ERROR.
-  4. Verifies Zero-PII JSONL tracing (rule="decisio_gemma_check", diag_hash, no raw SQL/PII/answers).
+Demonstrates: local Ollama `/v1/systemone` semantic verification via async `PostconditionSpec`,
+warmup via `keep_alive`, and Zero-PII JSONL trace auditing.
+See docs/manual.md#local-async-verifiers--decision-models.
 
-Zero-PII contour note:
-  Running decisio-gemma locally avoids sending database rows and candidate answers to an external judge API
-  (while det_spine JSONL traces remain Zero-PII with rule="decisio_gemma_check"). A fully local Zero-PII
-  contour is achieved only when the primary agent also runs against a local endpoint (for example, Ollama
-  /v1/chat/completions via create_openai_chat_model with AGENT_API_MODE=chat and
-  OPENAI_BASE_URL=http://localhost:11434/v1); otherwise a cloud provider for the primary agent still sees
-  SQL tool results in its prompt context.
-
-Model, Ollama, memory, and threshold notes:
-  - Setup: `ollama pull aminroudaki/decisio-gemma` (requires Ollama 0.40.4+).
-  - Tags & memory: current multimodal tags `latest` / `q4_k_m` (~7.8 GB on disk) and `q8_0` (~12.8 GB on
-    disk; ~11.1-15.9 GB RAM at 8k context) require Ollama 0.40.4+ and support base64 `"images"` (older
-    `*-ollama0.40.3` tags are text-only).
-  - Calibration: base `aminroudaki/decisio-gemma` is an undertrained Gemma 4 12B with fixed temperature
-    3.592, so `threshold=0.85` is a starting reference point that should be calibrated on target data.
-
-Environment variables:
-  MODEL_NAME               - required primary agent model name (e.g. 'gpt-4o-mini' or a local Ollama model)
-  OPENAI_API_KEY           - required API key for remote endpoints (optional when AGENT_API_MODE=chat with
-                             a local OPENAI_BASE_URL; defaults to 'ollama')
-  OPENAI_BASE_URL          - optional base URL (e.g. 'http://localhost:11434/v1' for local Ollama)
-  AGENT_API_MODE           - optional: 'responses' (default) or 'chat' (uses create_openai_chat_model)
-  OLLAMA_BASE_URL          - optional Ollama base URL (default: 'http://localhost:11434')
-  DECISIO_MODEL            - optional decision model tag (default: 'aminroudaki/decisio-gemma')
-  DECISIO_THRESHOLD        - optional noul probability threshold (default: '0.85'; calibrate on target data)
-  DECISIO_TIMEOUT_SECONDS  - optional PostconditionSpec timeout in seconds (default: '15.0')
-  DECISIO_KEEP_ALIVE       - optional Ollama keep_alive duration for warmup (default: '10m')
+Environment: see examples/README.md (MODEL_NAME, OPENAI_API_KEY, OPENAI_BASE_URL, AGENT_API_MODE);
+OLLAMA_BASE_URL, DECISIO_MODEL, DECISIO_THRESHOLD, DECISIO_TIMEOUT_SECONDS, DECISIO_KEEP_ALIVE.
 
 Run:
-  # Hybrid (cloud primary agent + local decisio-gemma judge):
   uv run python examples/09_decisio_gemma_postcondition.py
-
-  # Fully local Zero-PII contour (local Ollama primary agent + local decisio-gemma judge):
+  # Fully local Zero-PII contour:
   AGENT_API_MODE=chat OPENAI_BASE_URL=http://localhost:11434/v1 MODEL_NAME=qwen2.5:7b \
     uv run python examples/09_decisio_gemma_postcondition.py
 """
@@ -108,13 +74,13 @@ DECIMAL_AMOUNT_RE = re.compile(r"\b\d{1,3}(?:,\d{3})*\.\d+\b|\b\d+\.\d+\b")
 
 
 def _is_loopback_url(url: str) -> bool:
-    """Return True if ``url`` targets a local loopback host."""
+    """Return True if `url` targets a local loopback host."""
     hostname = urlsplit(url).hostname
     return hostname is not None and hostname.lower() in _LOOPBACK_HOSTS
 
 
 def _extract_noul_score(data: dict[str, Any], question_key: str) -> float:
-    """Extract and validate a finite ``noul`` probability score in ``[0.0, 1.0]``."""
+    """Extract and validate a finite `noul` probability score in `[0.0, 1.0]`."""
     raw = data["answers"][question_key]["noul"]
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise TypeError(f"Expected numeric noul score for {question_key!r}, got {type(raw).__name__}.")
@@ -265,7 +231,7 @@ async def warmup_decisio_gemma(
         keep_alive: str = DEFAULT_DECISIO_KEEP_ALIVE,
         timeout_seconds: float = 60.0,
 ) -> None:
-    """Preload ``decisio-gemma`` into Ollama memory so cold weight loading does not hit postcondition timeouts."""
+    """Preload `decisio-gemma` into Ollama memory so cold weight loading does not hit postcondition timeouts."""
     resp = await http_client.post(
         f"{ollama_base_url.rstrip('/')}/api/generate",
         json={"model": model, "keep_alive": keep_alive},
@@ -286,11 +252,12 @@ def make_decisio_gemma_postcondition(
         deterministic_check: Postcondition | None = None,
 ) -> PostconditionSpec:
     """
-    Build a local async semantic verifier backed by ``decisio-gemma`` (Gemma 4 12B in Ollama >= 0.40.4).
+    Build a local async semantic verifier backed by `decisio-gemma` (Gemma 4 12B in Ollama >= 0.40.4).
 
-    When ``deterministic_check`` is provided, it runs first at ~0 ms to reject obvious numeric mismatches
-    before invoking the local 12B decision model. Pass ``deterministic_check=None`` to run ``decisio-gemma``
-    standalone. See the module docstring for model requirements and ``threshold`` calibration notes.
+    When `deterministic_check` is provided, it runs first at ~0 ms to reject obvious numeric mismatches
+    before invoking the local 12B decision model. Pass `deterministic_check=None` to run `decisio-gemma`
+    standalone. See docs/manual.md#local-async-verifiers--decision-models for model requirements
+    and `threshold` calibration notes.
     """
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
         raise TypeError(f"threshold must be a finite number in [0.0, 1.0], got {type(threshold).__name__}.")

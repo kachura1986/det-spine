@@ -28,7 +28,7 @@ class _Named(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class _PreparedAgentSpec:
-    """Validated per-agent catalogs and ``ToolRegistry`` prepared before calling ``model_factory``."""
+    """Validated per-agent catalogs and `ToolRegistry` prepared before calling `model_factory`."""
 
     name: str
     config: AgentConfig
@@ -40,7 +40,7 @@ class _PreparedAgentSpec:
 
 
 def _index_catalog[T: _Named](items: Sequence[T], *, kind: str) -> dict[str, T]:
-    """Index named catalog items by ``name``, rejecting duplicates fail-fast."""
+    """Index named catalog items by `name`, rejecting duplicates fail-fast."""
     indexed: dict[str, T] = {}
     for item in items:
         if item.name in indexed:
@@ -73,24 +73,10 @@ def select_tools(
         available: dict[str, Tool],
         source: str | Path | None = None,
 ) -> list[Tool]:
-    """Resolve an agent's tool selection against the available catalog.
+    """Resolve an agent's tool selection against the catalog.
 
-    CONTRACT: ``None`` returns ``catalog`` by identity. A whitelist must reference only names in ``available``
-    (fail-fast; the error names the agent and optional config source). Order is preserved for a deterministic order of
-    tool schemas in the model request; an empty whitelist yields an empty list.
-
-    Args:
-        agent_name: Agent name, used in the error message.
-        requested_tools: Agent's tool whitelist, or ``None`` for the full catalog.
-        catalog: The full catalog, in creation order.
-        available: Name → Tool lookup over ``catalog``.
-        source: Optional source of the config for better error messages.
-
-    Returns:
-        The selected tools, in whitelist order (or catalog order for ``None``).
-
-    Raises:
-        ValueError: If ``requested_tools`` contains a name not present in ``available``.
+    `None` returns `catalog` by identity; a whitelist must reference only known names (fail-fast).
+    Order is preserved for deterministic tool schemas in the model request.
     """
     if requested_tools is None:
         return catalog
@@ -115,23 +101,10 @@ def select_toolsets(
         available: Mapping[str, Toolset],
         source: str | Path | None = None,
 ) -> list[Toolset]:
-    """Resolve an agent's toolset selection against the available catalog.
+    """Resolve an agent's toolset selection against the catalog.
 
-    CONTRACT: every requested name must exist in ``available`` (fail-fast; the error names the agent,
-    sorted unknown names, available names, and optional config source). Order is preserved for
-    deterministic tool registration; an empty tuple yields an empty list.
-
-    Args:
-        agent_name: Agent name, used in the error message.
-        requested_toolsets: Agent's requested toolset names.
-        available: Name → Toolset lookup catalog.
-        source: Optional source of the config for better error messages.
-
-    Returns:
-        The selected toolsets, in requested order.
-
-    Raises:
-        ValueError: If ``requested_toolsets`` contains a name not present in ``available``.
+    Every requested name must exist in `available` (fail-fast); order is preserved for deterministic
+    tool registration; an empty tuple yields an empty list.
     """
     if not requested_toolsets:
         return []
@@ -156,22 +129,10 @@ def select_postcondition(
         available: Mapping[str, PostconditionInput],
         source: str | Path | None = None,
 ) -> PostconditionInput | None:
-    """Resolve an agent's postcondition selection against the available catalog.
+    """Resolve an agent's postcondition selection against the catalog.
 
-    CONTRACT: ``None`` returns ``None`` (unverified runs). A configured name must reference an entry in
-    ``available`` (fail-fast; the error names the agent, requested rule, and optional config source).
-
-    Args:
-        agent_name: Agent name, used in the error message.
-        requested_postcondition: Agent's postcondition rule name, or ``None`` when unverified.
-        available: Name → PostconditionInput lookup catalog.
-        source: Optional source of the config for better error messages.
-
-    Returns:
-        The selected postcondition callable or :class:`~det_spine.domain.PostconditionSpec`, or ``None``.
-
-    Raises:
-        ValueError: If ``requested_postcondition`` is not present in ``available``.
+    `None` returns `None` (no domain postcondition verifier; the agent may still be verified via
+    `output_schema`). A configured name must reference an entry in `available` (fail-fast).
     """
     if requested_postcondition is None:
         return None
@@ -195,11 +156,10 @@ def _select_output_schema(
         available: Mapping[str, type[BaseModel]],
         source: str | Path | None = None,
 ) -> type[BaseModel] | None:
-    """Resolve an agent's output schema selection against the available catalog.
+    """Resolve an agent's output schema selection against the catalog.
 
-    CONTRACT: ``None`` returns ``None`` (no structured output verification). A configured name must
-    reference an entry in ``available`` (fail-fast; the error names the agent, requested schema,
-    and optional config source).
+    `None` returns `None` (no structured output verification). A configured name must reference an
+    entry in `available` (fail-fast).
     """
     if requested_output_schema is None:
         return None
@@ -517,60 +477,21 @@ def build_agent_services(
     """
     Build AgentService instances from configurations.
 
-    CONTRACT:
-    - Requires ``model_factory``, explicit ``trace_writer`` (a live :class:`TraceWriter` or explicit ``None``,
-      which logs a ``WARNING`` with ``error_code='tracing_disabled'``), and exactly one of ``semaphore`` or
-      ``max_concurrent_runs`` (validated fail-fast before constructing models or services). Optional per-agent
-      limits may be configured via ``AgentConfig.max_concurrent_runs`` or injected via ``agent_semaphores`` (XOR
-      per agent; distinct from the global ``semaphore``).
-    - Logs a one-shot startup ``WARNING`` per distinct unrecognized explicit ``provider`` (where HTTP 429 retries
-      are disabled; see :class:`~det_spine.config.ModelSettings` and :func:`~det_spine.runtime.models.infer_provider`).
-    - Indexes all supplied ``tools`` and ``toolsets`` by ``item.name`` up front (accessing ``.name`` on every
-      catalog entry, even if unselected, to enforce catalog-wide uniqueness; intra-toolset uniqueness is enforced by
-      :class:`Toolset`), while ``isinstance(..., Tool)`` and ``is_async_callable(tool.fn)`` are enforced in
-      :class:`ToolRegistry` only for tools and toolsets actually selected by at least one configured agent.
-
-    Args:
-        configs: Mapping of agent names to their configurations.
-        model_factory: Factory function to create PydanticAI ``Model`` instances for configured agents.
-        provider: Optional explicit provider identifier (e.g. ``'openai'``) for retry classification; when
-            ``None``, inferred via :func:`~det_spine.runtime.models.infer_provider`. Overridden per agent by
-            :class:`~det_spine.config.ModelSettings` (see its docstring for sensitivity and normalization rules).
-        trace_writer: Required explicit background writer for trace files. Pass ``None`` explicitly to disable
-            tracing (logs a startup ``WARNING``).
-        tools: Optional sequence of available native tools. Defaults to base tools.
-        toolsets: Optional catalog of named :class:`Toolset` instances selectable via ``AgentConfig.toolsets``.
-        postconditions: Optional catalog of named postcondition verifiers (sync/async callables or
-            :class:`~det_spine.domain.PostconditionSpec` instances).
-        output_schemas: Optional catalog of named ``BaseModel`` subclasses selectable via
-            ``AgentConfig.output_schema``; every entry is validated fail-fast per
-            :func:`~det_spine.domain.validate_output_schema` before ``model_factory`` is invoked.
-        max_concurrent_runs: Global limit on concurrent runs across all built services. Creates a shared
-            ``Semaphore`` if specified.
-        semaphore: Explicit global semaphore to limit concurrency across all built services.
-        agent_semaphores: Optional mapping of agent names to explicit per-agent (or shared agent-group)
-            ``asyncio.Semaphore`` instances; must not overlap with ``AgentConfig.max_concurrent_runs`` for the
-            same agent or reuse the global ``semaphore``.
-        queue_timeout_seconds: Maximum time a request waits for free concurrency slots.
-        config_source: Source of configs used for error messages.
-
-    Returns:
-        Built agent services, keyed by agent name.
+    CONTRACT: requires `model_factory`, explicit `trace_writer` (live `TraceWriter` or explicit
+    `None`, which logs a `WARNING` with `error_code='tracing_disabled'`), and exactly one of
+    `semaphore` or `max_concurrent_runs`. Per-agent concurrency comes from
+    `AgentConfig.max_concurrent_runs` or `agent_semaphores` (XOR per agent; each must be a distinct
+    `asyncio.Semaphore`, never the global `semaphore`). Logs a one-shot startup `WARNING` per
+    distinct unrecognized explicit `provider` (HTTP 429 retries disabled). Catalogs are indexed by
+    `item.name` up front for uniqueness; `Tool`/async-`fn` checks run in `ToolRegistry` only for
+    tools selected by at least one agent.
 
     Raises:
-        ValueError: If concurrency, timeout, ``trace_writer`` (closed), ``agent_semaphores`` (unknown agent, same
-            instance as global ``semaphore``, or conflicting with ``AgentConfig.max_concurrent_runs``), or factory
-            arguments are invalid, an agent name in ``configs`` is not a non-empty string, tool or toolset names are
-            duplicated, an agent's tool names collide between native tools and a toolset or across different toolsets
-            configured for the same agent, ``postconditions`` contains a blank key or
-            a :class:`~det_spine.domain.PostconditionSpec` whose ``name`` conflicts with its catalog key,
-            ``output_schemas`` contains a blank key or an invalid schema, or an agent
-            references an unknown tool, toolset, postcondition, or output schema.
-        TypeError: If ``trace_writer`` is not a :class:`TraceWriter` or ``None``, ``agent_semaphores`` is not a
-            mapping of ``asyncio.Semaphore`` values, ``output_schemas`` is not a mapping or contains a
-            non-``BaseModel`` entry, any selected tool is not a :class:`Tool` instance or its
-            ``fn`` is not an async callable, or any postcondition is neither callable nor a
-            :class:`~det_spine.domain.PostconditionSpec`.
+        ValueError: On invalid concurrency/timeout/`trace_writer`/`agent_semaphores`/`output_schemas`
+            arguments, blank or duplicate catalog names, tool-name collisions within one agent, or an
+            agent referencing an unknown tool, toolset, postcondition, or output schema.
+        TypeError: On wrong argument types (`trace_writer`, `agent_semaphores`, `output_schemas`,
+            tools, postconditions).
     """
     return _build_agent_services(
         configs,
@@ -643,24 +564,13 @@ def build_agent_services_from_yaml(
     """
     Load agent configurations from a YAML file and build AgentService instances.
 
-    Convenience wrapper over :func:`load_agent_configs` and :func:`build_agent_services` (passes
-    ``config_source=config_path`` automatically). All keyword arguments (``model_factory``, ``provider``,
-    ``trace_writer``, ``tools``, ``toolsets``, ``postconditions``, ``output_schemas``,
-    ``max_concurrent_runs``, ``semaphore``, ``agent_semaphores``, ``queue_timeout_seconds``) are forwarded
-    verbatim to :func:`build_agent_services`; see its docstring for parameter semantics and contracts.
-
-    Args:
-        config_path: Path to the agents YAML file.
-
-    Returns:
-        Built agent services, keyed by agent name.
+    Delegates to `load_agent_configs` and `build_agent_services` (passing `config_source=config_path`);
+    all keyword arguments are forwarded verbatim — see `build_agent_services` for parameter semantics.
 
     Raises:
-        FileNotFoundError: If ``config_path`` does not exist.
-        pydantic.ValidationError: If the YAML contents do not match :class:`AgentConfig`.
-        ValueError: On invalid YAML structure or any validation error from :func:`build_agent_services`.
-        TypeError: On invalid ``trace_writer``, ``agent_semaphores``, ``output_schemas``, tool, or
-            postcondition arguments (see :func:`build_agent_services`).
+        FileNotFoundError: If `config_path` does not exist.
+        pydantic.ValidationError: If the YAML contents do not match `AgentConfig`.
+        ValueError: On invalid YAML structure or any validation error from `build_agent_services`.
     """
     configs = load_agent_configs(config_path)
     return _build_agent_services(

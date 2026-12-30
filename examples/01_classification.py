@@ -1,20 +1,10 @@
 """
 Example 01: Strict JSON classification without tools, batch concurrency, and structured output self-correction.
 
-Demonstrates:
-  1. Tool-less agent configuration (tools=(), tool_defaults omitted).
-  2. Structured output via output_schema="classification": the model answer is validated against the
-     Classification Pydantic model and canonicalized; validation errors are fed back as [observation]
-     so the model self-corrects, and the parsed dict is exposed as result.data.
-  3. Bounded concurrent batch execution via max_concurrent_runs and queue_timeout_seconds,
-     including resilience against a prompt-injection input.
+Demonstrates: tool-less agent config, `output_schema` structured output with self-correction,
+and bounded concurrent batch execution via `max_concurrent_runs`.
 
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name
-  OPENAI_BASE_URL  - optional base URL for Responses API-compatible endpoints (for
-                     /v1/chat/completions-only gateways like vLLM, Ollama, TGI, or Mistral,
-                     swap create_openai_responses_model to create_openai_chat_model)
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL).
 
 Run:
   uv run python examples/01_classification.py

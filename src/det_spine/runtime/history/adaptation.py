@@ -24,7 +24,7 @@ from .._internal import _DISCARDED_RESPONSE_FLAG
 
 
 def is_discarded_model_response(message: ModelMessage) -> bool:
-    """Return True if ``message`` is a placeholder response discarded before ``output_validator``."""
+    """Return True if `message` is a placeholder response discarded before `output_validator`."""
     if not isinstance(message, ModelResponse):
         return False
     details = getattr(message, 'provider_details', None)
@@ -33,7 +33,7 @@ def is_discarded_model_response(message: ModelMessage) -> bool:
 
 
 def _is_retry_part(part: Any) -> bool:
-    """Return True if ``part`` represents a PydanticAI retry or retry feedback part."""
+    """Return True if `part` represents a PydanticAI retry or retry feedback part."""
     return isinstance(part, (RetryPromptPart, RetryFeedbackPart))
 
 
@@ -48,12 +48,7 @@ def _retry_part_content(part: Any) -> str:
 
 
 def _has_output_validation_retry(message: ModelMessage) -> bool:
-    """
-    Return True if ``message`` is a ``ModelRequest`` carrying an output-validation retry part.
-
-    Filtering by ``not getattr(part, 'tool_name', None)`` excludes tool-argument retries (which set
-    ``tool_name``), leaving only final-answer retries emitted by ``output_validator``.
-    """
+    """Return True if `message` carries an output-validation retry part (excludes tool-argument retries)."""
     if not isinstance(message, ModelRequest):
         return False
 
@@ -61,7 +56,7 @@ def _has_output_validation_retry(message: ModelMessage) -> bool:
 
 
 def _is_rejected_text_response(messages: Sequence[ModelMessage], index: int) -> bool:
-    """Return True if ``messages[index]`` is a text-only response rejected by output validation."""
+    """Return True if `messages[index]` is a text-only response rejected by output validation."""
     msg = messages[index]
     if not isinstance(msg, ModelResponse):
         return False
@@ -74,7 +69,7 @@ def _is_rejected_text_response(messages: Sequence[ModelMessage], index: int) -> 
 
 
 def _adapt_user_content_item(item: Any) -> UserContent:
-    """Convert a single user message content item into a PydanticAI ``UserContent`` value."""
+    """Convert a single user message content item into a PydanticAI `UserContent` value."""
     if isinstance(item, (str, ImageUrl, BinaryContent)):
         return item
 
@@ -92,7 +87,7 @@ def _adapt_user_content_item(item: Any) -> UserContent:
 
 
 def _adapt_user_content(raw_content: Any) -> str | Sequence[UserContent]:
-    """Convert canonical user ``content`` (str or OpenAI-style multimodal list) to ``UserPromptPart`` content."""
+    """Convert canonical user `content` (str or OpenAI-style multimodal list) to `UserPromptPart` content."""
     if raw_content is None:
         return ''
 
@@ -114,32 +109,10 @@ def adapt_initial_messages(
         validate: bool = True,
 ) -> tuple[str | Sequence[UserContent] | None, list[ModelMessage]]:
     """
-    Convert ``Task.initial_messages`` into ``(user_prompt, message_history)`` for PydanticAI.
-
-    CONTRACT: when ``validate=True`` (default), validates message structure fail-fast via
-    :func:`~det_spine.domain.validate_initial_messages` with ``snapshot=False`` (non-empty history,
-    ``'user'`` / ``'assistant'`` roles, valid multimodal user content) without deep-snapshotting, because this
-    function allocates new PydanticAI message objects and never mutates input containers. Passing ``validate=False``
-    is an internal optimization whose precondition is an already-validated non-empty history; violating that
-    precondition can still raise ``IndexError`` on an empty sequence or ``ValueError`` while adapting malformed user
-    ``content``. Multimodal list payloads in user messages are converted into valid PydanticAI ``UserContent`` items.
-    When the final message has ``role == 'user'``, it is detached as ``user_prompt`` so ``Agent.run`` appends it once
-    without duplicating the trailing turn; when the history ends with ``'assistant'``, ``user_prompt`` is ``None``
-    and the entire sequence is passed via ``message_history``.
-
-    Args:
-        initial_messages: Starting conversation history from ``Task.initial_messages``.
-        validate: When True (default), validate ``initial_messages`` via
-            :func:`~det_spine.domain.validate_initial_messages` before adapting.
-
-    Returns:
-        Pair ``(user_prompt, message_history)`` ready for ``Agent.run``.
-
-    Raises:
-        ValueError: If ``validate=True`` and ``initial_messages`` fails structural validation per
-            ``validate_initial_messages``, or (even when ``validate=False``) if user ``content`` contains an
-            invalid/unsupported value or multimodal item.
-        IndexError: If ``validate=False`` is called with an empty ``initial_messages`` sequence.
+    Convert `Task.initial_messages` into `(user_prompt, message_history)` for PydanticAI.
+    With `validate=True` (default) validates structure via `validate_initial_messages(snapshot=False)`;
+    `validate=False` requires an already-validated non-empty history. A trailing `'user'` message is
+    detached as `user_prompt`; an `'assistant'` tail yields `user_prompt=None`.
     """
     if validate:
         validate_initial_messages(initial_messages, snapshot=False)
@@ -186,11 +159,9 @@ def _extract_tool_call_args(part: ToolCallPart) -> Any:
 
 def tool_call_from_part(part: ToolCallPart) -> ToolCall:
     """
-    Convert a PydanticAI ``ToolCallPart`` into a canonical ``ToolCall`` dict.
-
-    Coerces non-string ``tool_call_id`` / ``tool_name`` values to ``''`` so ``Reply`` construction does not
-    fail with ``ValidationError`` and ``_audit_unmanaged_tool_calls()`` can cleanly terminate the run with
-    ``TerminationReason.LLM_ERROR`` (``malformed_tool_call``).
+    Convert a PydanticAI `ToolCallPart` into a canonical `ToolCall` dict.
+    Coerces non-string `tool_call_id`/`tool_name` to `''` so `Reply` construction cannot fail and
+    `_audit_unmanaged_tool_calls()` terminates cleanly with `malformed_tool_call`.
     """
     return {
         'id': part.tool_call_id if isinstance(part.tool_call_id, str) else '',
@@ -204,7 +175,7 @@ def _normalize_user_content(
         *,
         binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
 ) -> str | list[dict[str, Any]]:
-    """Normalize ``UserPromptPart.content`` while preserving multimodal identity and size estimation."""
+    """Normalize `UserPromptPart.content` while preserving multimodal identity and size estimation."""
     if isinstance(content, str):
         return content
 
@@ -261,17 +232,10 @@ def messages_to_canonical_history(
         binary_hash_cache: dict[int, tuple[bytes, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Convert PydanticAI ``ModelMessage`` records into canonical ``det_spine`` message dicts.
-
-    CONTRACT: used for context-budget size estimation, PII-minimized ``Trace.step`` / ``Trace.finalize`` window hashing,
-    and ``deterministic_fallback`` inspection. System prompts, discarded placeholder responses, and text responses
-    rejected by output validation are excluded from the canonical history. When ``binary_hash_cache`` is supplied,
-    SHA-256 digests of exact immutable ``bytes`` payloads (``type(raw_bytes) is bytes``, excluding ``bytearray``,
-    ``memoryview``, and subclasses) inside ``BinaryContent`` are memoized by ``id()`` to avoid re-hashing large
-    attachments on every step. Each cache entry retains a strong reference to the original ``bytes`` object for the
-    lifetime of the run/cache (verified via ``is``), preventing garbage collection and ``id()`` reuse collisions;
-    callers must keep ``binary_hash_cache`` strictly per-run (never shared across runs) so binary attachments are not
-    pinned in memory after the run completes.
+    Convert PydanticAI `ModelMessage` records into canonical `det_spine` message dicts.
+    Excludes system prompts, discarded placeholders, and output-validation-rejected text responses.
+    With `binary_hash_cache`, SHA-256 digests of immutable `bytes` `BinaryContent` payloads are memoized
+    by `id()` with a strong reference — keep the cache strictly per-run.
     """
     canonical: list[dict[str, Any]] = []
 

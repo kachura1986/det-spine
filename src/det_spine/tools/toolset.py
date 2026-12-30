@@ -14,7 +14,7 @@ class ToolsetMode(StrEnum):
 
 @dataclass(frozen=True)
 class ToolSelectContext:
-    """Read-only per-step context passed to a dynamic :class:`Toolset` resolver."""
+    """Read-only per-step context passed to a dynamic `Toolset` resolver."""
 
     run_id: str
     agent_name: str | None
@@ -30,35 +30,18 @@ type ToolResolver = Callable[[ToolSelectContext], Awaitable[Sequence[str]]]
 @dataclass(frozen=True)
 class Toolset:
     """
-    Named static or dynamic group of :class:`Tool` instances.
+    Named static or dynamic group of `Tool` instances.
 
-    CONTRACT: ``mode`` is explicit (``STATIC`` vs ``DYNAMIC``) and validated fail-fast in ``__post_init__``. Static
-    toolsets expose all their tools on every step and forbid dynamic options. Dynamic toolsets must enable at least one
-    dynamic mechanism: ``deferred=True`` (pull activation via ``ToolOutput.activate_tools``) and/or an async
-    ``resolver`` with a positive finite ``resolve_timeout_seconds`` (push selection before each LLM step). Item
-    validation for ``tools`` (``isinstance(..., Tool)`` and async-callability of ``tool.fn``) is enforced by
-    :class:`~det_spine.tools.registry.ToolRegistry` upon registration.
-
-    Raises:
-        ValueError: If ``name`` is blank, ``on_resolve_error`` is neither ``'fallback'`` nor ``'fail'``, ``tools`` is
-            empty or has duplicate tool names, ``always_visible`` or ``fallback_tools`` references unknown tools,
-            ``mode=STATIC`` sets any dynamic option (``deferred``, ``resolver``, ``resolve_timeout_seconds``,
-            ``always_visible``, or ``fallback_tools``), ``mode=DYNAMIC`` enables neither ``deferred`` nor
-            ``resolver``, ``resolver`` is set without ``resolve_timeout_seconds``, or ``resolve_timeout_seconds``
-            is not a positive finite number.
-        TypeError: If ``mode`` is not a :class:`ToolsetMode`, ``deferred`` is not a ``bool``, or ``resolver`` is
-            provided and is not an async callable.
+    CONTRACT: `mode` is explicit and validated fail-fast in `__post_init__`. `STATIC` exposes all
+    tools every step and forbids dynamic options; `DYNAMIC` must enable at least one mechanism —
+    `deferred=True` (pull activation via `ToolOutput.activate_tools`) and/or an async `resolver`
+    with positive finite `resolve_timeout_seconds` (push selection before each LLM step). Item
+    validation is enforced by `ToolRegistry` upon registration.
     """
 
     name: str
     mode: ToolsetMode
     tools: tuple[Tool, ...]
-    # Only for mode=DYNAMIC (except on_resolve_error, which is accepted but ignored for mode=STATIC):
-    # - deferred=True: hides tools except always_visible; remaining tools open via ToolOutput.activate_tools (Pull).
-    # - resolver != None: selects tool names before each LLM step (Push).
-    # - deferred=True + resolver != None: Hybrid (Push resolver before each LLM step + Pull activation).
-    # - resolve_timeout_seconds (validated if provided), fallback_tools, and on_resolve_error are ignored at
-    #   runtime when resolver is None.
     deferred: bool = False
     always_visible: tuple[str, ...] = ()
     resolver: ToolResolver | None = None

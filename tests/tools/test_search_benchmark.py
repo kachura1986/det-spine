@@ -123,7 +123,7 @@ def _anchor_entries() -> list[ToolSearchEntry]:
 
 
 def _build_synthetic_catalog(size: int) -> list[ToolSearchEntry]:
-    """Generate a deterministic catalog of ``size`` tools with anchor tools placed near the tail."""
+    """Generate a deterministic catalog of `size` tools with anchor tools placed near the tail."""
     anchors = _anchor_entries()
     noise_count = size - len(anchors)
     assert noise_count > 0

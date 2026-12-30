@@ -368,7 +368,7 @@ def _iter_layer_files(targets: tuple[str, ...]) -> list[Path]:
 
 
 def _iter_imported_modules(py_file: Path) -> list[tuple[int, str]]:
-    """Extract (line_number, resolved_dotted_module_path) for every import in ``py_file``."""
+    """Extract (line_number, resolved_dotted_module_path) for every import in `py_file`."""
     source = py_file.read_text(encoding='utf-8')
     tree = ast.parse(source, filename=str(py_file))
     rel_parts = py_file.relative_to(SOURCE_ROOT).parts
@@ -406,7 +406,7 @@ def _iter_imported_modules(py_file: Path) -> list[tuple[int, str]]:
 
 
 def _iter_os_env_accesses(py_file: Path) -> list[tuple[int, str]]:
-    """Extract (line_number, description) for any ``os.environ`` / ``os.getenv`` usage in ``py_file``."""
+    """Extract (line_number, description) for any `os.environ` / `os.getenv` usage in `py_file`."""
     source = py_file.read_text(encoding='utf-8')
     tree = ast.parse(source, filename=str(py_file))
 
@@ -444,7 +444,7 @@ def _is_private_symbol(name: str) -> bool:
 
 
 def _resolve_import_from_target(py_file: Path, node: ast.ImportFrom) -> str | None:
-    """Resolve the dotted module path targeted by an ``ast.ImportFrom`` node."""
+    """Resolve the dotted module path targeted by an `ast.ImportFrom` node."""
     if node.level == 0:
         return node.module
 
@@ -460,7 +460,7 @@ def _resolve_import_from_target(py_file: Path, node: ast.ImportFrom) -> str | No
 
 
 def _collect_top_level_defined_symbols(py_file: Path) -> set[str]:
-    """Return top-level symbol names defined by assignments, functions, or classes in ``py_file``."""
+    """Return top-level symbol names defined by assignments, functions, or classes in `py_file`."""
     tree = ast.parse(py_file.read_text(encoding='utf-8'), filename=str(py_file))
     defined: set[str] = set()
     for stmt in tree.body:
@@ -476,7 +476,7 @@ def _collect_top_level_defined_symbols(py_file: Path) -> set[str]:
 
 
 def _package_layer_scope(mod_path: str) -> str | None:
-    """Return the top-level subpackage or root module scope for a ``det_spine`` dotted path."""
+    """Return the top-level subpackage or root module scope for a `det_spine` dotted path."""
     if mod_path == 'det_spine':
         return 'det_spine'
     if not mod_path.startswith('det_spine.'):
@@ -486,7 +486,7 @@ def _package_layer_scope(mod_path: str) -> str | None:
 
 
 def _file_layer_scope(py_file: Path) -> str:
-    """Return the top-level subpackage or root module scope for a ``det_spine`` source file."""
+    """Return the top-level subpackage or root module scope for a `det_spine` source file."""
     parts = py_file.relative_to(SOURCE_ROOT).with_suffix('').parts
     if len(parts) >= 2 and parts[1] == '__init__':
         return parts[0]

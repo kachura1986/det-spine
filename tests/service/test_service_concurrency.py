@@ -15,7 +15,7 @@ from det_spine.service import AgentQueueTimeoutError, AgentService
 
 
 class _TrackingSemaphore(asyncio.Semaphore):
-    """Semaphore signaling an ``asyncio.Event`` whenever a caller finishes ``acquire()``."""
+    """Semaphore signaling an `asyncio.Event` whenever a caller finishes `acquire()`."""
 
     def __init__(self, value: int = 1) -> None:
         super().__init__(value)
@@ -28,7 +28,7 @@ class _TrackingSemaphore(asyncio.Semaphore):
 
 
 async def _wait_until(predicate: Callable[[], bool], *, timeout: float = 2.0) -> None:
-    """Wait until ``predicate()`` becomes True within ``timeout`` seconds."""
+    """Wait until `predicate()` becomes True within `timeout` seconds."""
     async with asyncio.timeout(timeout):
         while not predicate():
             await asyncio.sleep(0.001)

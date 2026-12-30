@@ -342,7 +342,7 @@ async def test_run_context_messages_latest_response_in_output_validator_canary(
 
 
 async def test_direct_pydantic_runner_leaves_trace_open_on_unhandled_exception(tmp_path: Path) -> None:
-    """PydanticAgentRunner.run() leaves Trace open on unhandled errors so caller's ``with trace:`` records unexpected_error."""
+    """PydanticAgentRunner.run() leaves Trace open on unhandled errors so caller's `with trace:` records unexpected_error."""
     expected_msg = 'PydanticAgentRunner requires an Agent configured with a model.'
     external_agent: Agent[Any, str] = Agent(model=None, output_type=str)
     runner = PydanticAgentRunner(external_agent, policy=AgentPolicy(empty_limit=1, repeat_limit=1))

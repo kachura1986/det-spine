@@ -1,24 +1,10 @@
 """
 Example 02: Tool validation hints, output truncation, transient retry hints, and failed_actions.
 
-Demonstrates:
-  1. Schema validation & self-correction: invalid order ID format triggers ToolErrorCode.VALIDATION
-     with an actionable hint so the model fixes its arguments automatically.
-  2. Output truncation: a 15,000-char knowledge-base article is capped by max_output_chars
-     without overflowing the context window.
-  3. Resilience & anti-loop protection:
-     - Transient HTTP 429 with Retry-After becomes a retryable ToolErrorCode.TEMPORARY_FAILURE
-       hint (ModelRetry), so the model retries on the next step and succeeds.
-     - Permanent tool failure (retryable=False) is cached in failed_actions; repeated calls
-       return synthetic already_failed without hitting the backend and stop at repeat_limit
-       with TerminationReason.REPEATED_ACTION.
+Demonstrates: `ToolErrorCode.VALIDATION` self-correction hints, `max_output_chars` truncation,
+and transient/permanent failure handling (`failed_actions`, `TerminationReason.REPEATED_ACTION`).
 
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name
-  OPENAI_BASE_URL  - optional base URL for Responses API-compatible endpoints (for
-                     /v1/chat/completions-only gateways like vLLM, Ollama, TGI, or Mistral,
-                     swap create_openai_responses_model to create_openai_chat_model)
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL).
 
 Run:
   uv run python examples/02_tools_resilience.py

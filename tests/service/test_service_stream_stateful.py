@@ -58,7 +58,7 @@ type _RunnerKind = Literal[
 
 
 def _build_single_step_model(gate: asyncio.Event) -> FunctionModel:
-    """Return a single text response once ``gate`` is released."""
+    """Return a single text response once `gate` is released."""
 
     async def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         del messages, info
@@ -72,7 +72,7 @@ def _build_single_step_model(gate: asyncio.Event) -> FunctionModel:
 
 
 def _build_parallel_tools_model(gate: asyncio.Event) -> FunctionModel:
-    """Emit two parallel concurrency_safe tool calls on step 1 (after ``gate``) and a final answer on step 2."""
+    """Emit two parallel concurrency_safe tool calls on step 1 (after `gate`) and a final answer on step 2."""
     step = 0
 
     async def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -97,7 +97,7 @@ def _build_parallel_tools_model(gate: asyncio.Event) -> FunctionModel:
 
 
 def _build_raising_streaming_model(gate: asyncio.Event, *, steps_before_crash: int) -> FunctionModel:
-    """Emit ``steps_before_crash`` steps (filling a ``max_queue_size`` queue with ``StepStartedEvent``) before crashing."""
+    """Emit `steps_before_crash` steps (filling a `max_queue_size` queue with `StepStartedEvent`) before crashing."""
     step = 0
 
     async def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

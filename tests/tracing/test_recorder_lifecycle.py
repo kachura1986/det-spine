@@ -135,7 +135,7 @@ def test_close_detaches_finalizer_and_swallows_writer_close_error(trace_writer, 
 
 
 def test_context_manager_closes_on_normal_exit(trace_writer):
-    """Entering ``with Trace(...)`` emits a single ``t='start'`` record, whereas an unentered Trace stays empty."""
+    """Entering `with Trace(...)` emits a single `t='start'` record, whereas an unentered Trace stays empty."""
     unentered = Trace(trace_writer)
     try:
         assert unentered.records() == []
@@ -157,7 +157,7 @@ def test_context_manager_closes_on_normal_exit(trace_writer):
 
 
 def test_trace_enter_flushes_start_record_to_disk_immediately_and_only_once(tmp_path, monkeypatch):
-    """Entering ``with Trace(...)`` writes and flushes ``t='start'`` with metadata to disk before writer.flush()/close()."""
+    """Entering `with Trace(...)` writes and flushes `t='start'` with metadata to disk before writer.flush()/close()."""
     flushed = threading.Event()
 
     class _FlushTrackingHandle:
@@ -434,7 +434,7 @@ def test_size_cap_emits_single_marker(trace_writer):
 
 
 def test_write_exactly_at_max_bytes_is_allowed(trace_writer):
-    """A write landing exactly on max_file_bytes passes (strict ``>`` boundary, no truncation marker)."""
+    """A write landing exactly on max_file_bytes passes (strict `>` boundary, no truncation marker)."""
     one_record_size = measure_trace_record_bytes(_emit_tool)
 
     t = Trace(trace_writer, max_file_bytes=one_record_size * 2)
@@ -517,7 +517,7 @@ def test_exit_with_exception_writes_hashed_unexpected_error_without_raw_text(
 def test_exit_with_exception_after_finish_does_not_append_unexpected_error(
         trace_writer, exc_factory,
 ):
-    """Exiting ``with trace:`` with an exception or CancelledError after finish() leaves t='finish' as the last record."""
+    """Exiting `with trace:` with an exception or CancelledError after finish() leaves t='finish' as the last record."""
     budget = Budget(limits=make_budget_limits(max_seconds=60.0, max_tokens=1000, max_cost=1.0))
     exc = exc_factory()
 

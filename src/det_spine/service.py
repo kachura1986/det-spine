@@ -60,12 +60,12 @@ class AgentQueueTimeoutError(TimeoutError):
 
 class Message(Protocol):
     """
-    Structural contract for client chat messages (only ``user`` and ``assistant`` roles allowed).
+    Structural contract for client chat messages (only `user` and `assistant` roles allowed).
 
-    System prompts come from ``Task.system_prompt`` and tool messages are produced exclusively by the internal loop.
-    Read-only properties keep the protocol covariant in ``role`` and ``content``, so models declaring
-    ``content: str`` or narrower role literals remain valid subtypes alongside multimodal sequences
-    (validated via :func:`~det_spine.domain.validate_initial_messages`).
+    System prompts come from `Task.system_prompt` and tool messages are produced exclusively by the internal loop.
+    Read-only properties keep the protocol covariant in `role` and `content`, so models declaring
+    `content: str` or narrower role literals remain valid subtypes alongside multimodal sequences
+    (validated via `validate_initial_messages`).
     """
 
     @property
@@ -100,7 +100,7 @@ _STREAM_END: Final[_StreamEnd] = _StreamEnd()
 
 @dataclass(slots=True)
 class _StreamState:
-    """Shared outcome holder letting the background producer avoid strong references to ``AgentEventStream``."""
+    """Shared outcome holder letting the background producer avoid strong references to `AgentEventStream`."""
 
     run_id: str | None = None
     result: AgentResult | None = None
@@ -108,7 +108,7 @@ class _StreamState:
 
 
 class _QueueEventSink:
-    """Internal :class:`EventSink` pushing lifecycle events onto a bounded queue until closed."""
+    """Internal `EventSink` pushing lifecycle events onto a bounded queue until closed."""
 
     __slots__ = ('_queue', '_state', '_put_timeout_seconds', '_closed', '_consumer_timed_out')
 
@@ -127,28 +127,21 @@ class _QueueEventSink:
 
     @property
     def closed(self) -> bool:
-        """Return True once :meth:`close` has been called."""
+        """Return True once `close` has been called."""
         return self._closed
 
     @property
     def consumer_timed_out(self) -> bool:
-        """Return True once :meth:`on_event` aborted due to ``put_timeout_seconds``."""
+        """Return True once `on_event` aborted due to `put_timeout_seconds`."""
         return self._consumer_timed_out
 
     @property
     def _det_spine_consumer_timed_out(self) -> bool:
-        """
-        Return True once :meth:`on_event` aborted due to ``put_timeout_seconds`` (internal marker).
-
-        Matches :data:`~det_spine._utils.CONSUMER_TIMED_OUT_ATTR`, checked via
-        ``getattr(..., CONSUMER_TIMED_OUT_ATTR, False) is True`` in ``_GuardedEventSink``,
-        :class:`AgentService`, and :class:`~det_spine.runtime.PydanticAgentRunner` so it cannot
-        collide with a user-defined ``consumer_timed_out`` attribute on custom :class:`EventSink`s.
-        """
+        """Internal marker matching `CONSUMER_TIMED_OUT_ATTR`; private-prefixed to avoid collisions."""
         return self._consumer_timed_out
 
     def bind_run_id(self, run_id: str) -> None:
-        """Record ``run_id`` on the shared stream state when attached."""
+        """Record `run_id` on the shared stream state when attached."""
         if self._state is not None:
             self._state.run_id = run_id
 
@@ -200,7 +193,7 @@ async def _run_stream_producer(
         state: _StreamState,
         queue_put_timeout_seconds: float | None = None,
 ) -> None:
-    """Run the prepared agent task in isolation and signal stream completion without retaining ``AgentEventStream``."""
+    """Run the prepared agent task in isolation and signal stream completion without retaining `AgentEventStream`."""
     try:
         state.result = await service._execute_prepared_run(
             prepared,
@@ -245,27 +238,10 @@ class AgentEventStream(AsyncIterator[AgentEvent]):
     """
     Bounded async lifecycle event stream for a single agent run.
 
-    CONTRACT:
-    - Starts the background producer ``asyncio.Task`` lazily on the first :meth:`__anext__` call, so
-      closing before iteration never acquires concurrency slots or creates a ``Trace``.
-    - Uses ``asyncio.Queue(maxsize=max_queue_size)`` to apply backpressure to the producer without
-      dropping the terminal :class:`~det_spine.domain.FinishedEvent` on normal completion.
-    - When ``queue_put_timeout_seconds`` is not ``None``, bounds both ``queue.put(event)`` in the internal
-      queue sink and the terminal ``queue.put(_STREAM_END)`` sentinel wait: if a stalled consumer fails to
-      drain a full queue within the timeout, the producer closes the sink, records ``TimeoutError`` in stream
-      state, and aborts via ``asyncio.CancelledError`` (deterministically releasing both semaphores, ``Trace``,
-      and ``ContextVar``); the consumer immediately closes the stream and receives that ``TimeoutError`` on its
-      next :meth:`__anext__` call.
-    - Calling :meth:`aclose` or exiting ``async with`` immediately cancels the producer task and awaits
-      full cleanup (releasing both semaphores, ``Trace``, and ``ContextVar`` without attempting to deliver
-      ``FinishedEvent`` to an already-closed consumer).
-    - If an iterated stream is garbage-collected without calling :meth:`aclose`, a ``weakref.finalize``
-      safety net closes the internal sink, cancels the in-flight producer task (releasing semaphores and
-      ``Trace``), and emits a diagnostic ``ResourceWarning``.
-    - Iteration propagates :class:`AgentQueueTimeoutError`, stalled-consumer ``TimeoutError``,
-      ``asyncio.CancelledError``, and unhandled runtime exceptions raised by the producer (see :meth:`__anext__`).
-    - Supports both ``async with service.stream(...) as stream:`` and
-      ``async with contextlib.aclosing(service.stream(...)) as stream:``.
+    CONTRACT: the background producer task starts lazily on the first `__anext__`; `async with`
+    or `aclosing()` cancels it and releases all resources immediately. `queue_put_timeout_seconds`
+    bounds producer `queue.put` waits — a stalled consumer aborts the run with `TimeoutError`.
+    See `docs/manual.md#lifecycle-event-streaming`.
     """
 
     def __init__(
@@ -301,7 +277,7 @@ class AgentEventStream(AsyncIterator[AgentEvent]):
             sink: _QueueEventSink,
             task: asyncio.Task[None],
     ) -> None:
-        """Close the sink, cancel any in-flight producer task, and emit a diagnostic ``ResourceWarning``."""
+        """Close the sink, cancel any in-flight producer task, and emit a diagnostic `ResourceWarning`."""
         try:
             sink.close()
             if task.done():
@@ -331,17 +307,17 @@ class AgentEventStream(AsyncIterator[AgentEvent]):
     @property
     def result(self) -> AgentResult | None:
         """
-        Return the final :class:`AgentResult` once the run completes, or ``None`` otherwise.
+        Return the final `AgentResult` once the run completes, or `None` otherwise.
 
-        Preserves the completed result even if ``TimeoutError`` occurred while enqueuing the terminal
-        end-of-stream sentinel after :class:`~det_spine.domain.FinishedEvent` was already placed on the
-        queue; if a timeout aborted delivery of ``FinishedEvent`` itself, remains ``None``.
+        Preserves the completed result even if `TimeoutError` occurred while enqueuing the terminal
+        end-of-stream sentinel after `FinishedEvent` was already placed on the queue; if a timeout
+        aborted delivery of `FinishedEvent` itself, remains `None`.
         """
         return self._state.result
 
     @property
     def closed(self) -> bool:
-        """Return True once the stream has completed or been closed via :meth:`aclose`."""
+        """Return True once the stream has completed or been closed via `aclose`."""
         return self._closed
 
     def __aiter__(self) -> Self:
@@ -349,15 +325,14 @@ class AgentEventStream(AsyncIterator[AgentEvent]):
 
     async def __anext__(self) -> AgentEvent:
         """
-        Return the next lifecycle :data:`~det_spine.domain.AgentEvent` from the background run.
+        Return the next lifecycle `AgentEvent` from the background run.
 
         Raises:
             StopAsyncIteration: Once the stream completes normally or has been closed.
-            AgentQueueTimeoutError: If acquiring concurrency slots in the producer exceeded ``queue_timeout_seconds``.
-            TimeoutError: If the consumer stalled on a full queue past ``queue_put_timeout_seconds``.
-            asyncio.CancelledError: If the consumer task is cancelled while waiting for the next event.
-            BaseException: Any unhandled exception raised by the background producer (after emitting
-                ``FinishedEvent(status='failed')`` for ``Exception`` subclasses and closing the stream).
+            AgentQueueTimeoutError: If acquiring concurrency slots exceeded `queue_timeout_seconds`.
+            TimeoutError: If the consumer stalled on a full queue past `queue_put_timeout_seconds`.
+            asyncio.CancelledError: If the consumer task is cancelled while waiting.
+            BaseException: Any unhandled exception raised by the background producer.
         """
         if self._closed:
             raise StopAsyncIteration
@@ -463,57 +438,11 @@ class AgentService:
         """
         Initialize the service.
 
-        CONTRACT: ``runner``, ``semaphore``, optional ``agent_semaphore``, and ``trace_writer`` are injected by the
-        composition root so execution runtime wiring, two-level concurrency limits, and background trace I/O are
-        configured in one place and shared across services. ``agent_semaphore`` must be a distinct instance from
-        ``semaphore`` (passing the same instance fails fast to prevent double permit consumption or self-deadlock).
-        ``AgentService`` owns the per-run ``Trace`` lifecycle. Direct construction defaults ``max_attachment_bytes`` to
-        ``None`` for custom runners without a cap; if ``runner`` exposes a non-``None`` ``max_attachment_bytes``
-        attribute (such as :class:`~det_spine.runtime.PydanticAgentRunner`), the effective pre-slot ceiling is the
-        stricter (minimum) of the service and runner caps so oversized attachments are always rejected before
-        semaphore acquisition and trace creation. Omitting ``sink_timeout_seconds`` (``UNSET``) inherits
-        ``runner.sink_timeout_seconds`` when present or falls back to :data:`DEFAULT_EVENT_SINK_TIMEOUT_SECONDS`.
-
-        Args:
-            runner: Execution backend implementing :class:`AgentRunner` for a single task run.
-            system_prompt: System instructions used to build the context window.
-            trace_writer: Shared background writer for trace JSONL files. None disables tracing.
-            budget_limits: Per-run resource limits.
-            semaphore: Shared global concurrency guard for ``run()`` and ``stream()``.
-            agent_name: Agent identifier written to every trace record and copied into
-                :class:`AgentResult` (``None`` for ad-hoc runs).
-            queue_timeout_seconds: Max seconds to wait for free concurrency slots before raising
-                :class:`AgentQueueTimeoutError` (``None`` = infinite).
-            postcondition: Default final-answer verifier validated per
-                :func:`~det_spine.domain.validate_postcondition_input`, applied when ``run()`` / ``stream()``
-                does not specify an override (``None`` = unverified).
-            postcondition_name: Optional rule identifier for the default ``postcondition``; requires
-                ``postcondition`` and must satisfy :func:`~det_spine.domain.validate_postcondition_input`.
-            agent_semaphore: Optional per-agent (or agent-group) concurrency guard acquired before
-                ``semaphore`` so queued runs for one agent do not starve the global pool.
-            max_attachment_bytes: Optional cumulative byte ceiling across binary attachments and
-                decoded inline ``data:`` URIs in ``messages`` for a single run (combined via ``min``
-                with ``runner.max_attachment_bytes`` when present; ``None`` inherits the runner cap).
-            sink_timeout_seconds: Optional per-event timeout in seconds enforced on user ``event_sink``
-                deliveries in :meth:`run` (``UNSET`` inherits ``runner.sink_timeout_seconds`` when present
-                or :data:`DEFAULT_EVENT_SINK_TIMEOUT_SECONDS`; ``None`` disables the per-event timeout).
-            output_schema: Optional default ``BaseModel`` subclass validated per
-                :func:`~det_spine.domain.validate_output_schema`, applied when ``run()`` / ``stream()``
-                does not specify an override (``None`` = no structured output verification).
-            output_schema_name: Optional rule identifier for the default ``output_schema``; requires
-                ``output_schema``.
-
-        Raises:
-            ValueError: If ``agent_name`` is provided and is not a non-empty string, ``agent_semaphore is semaphore``,
-                ``queue_timeout_seconds`` or ``sink_timeout_seconds`` (or ``runner.sink_timeout_seconds``) is not a
-                positive finite number, ``max_attachment_bytes`` (or ``runner.max_attachment_bytes``) is not a
-                positive ``int``, ``postcondition_name`` is set without ``postcondition`` or fails
-                :func:`~det_spine.domain.validate_postcondition_input`, ``output_schema_name`` is set without
-                ``output_schema``, or ``output_schema`` fails
-                :func:`~det_spine.domain.validate_output_schema`.
-            TypeError: If ``system_prompt`` is not a ``str``, ``postcondition`` fails
-                :func:`~det_spine.domain.validate_postcondition_input`, or ``output_schema`` is not a
-                ``BaseModel`` subclass.
+        CONTRACT: `runner`, `semaphore`, optional `agent_semaphore`, and `trace_writer` are injected by
+        the composition root. `agent_semaphore` must be a distinct instance from `semaphore` (same instance
+        fails fast). Effective `max_attachment_bytes` is `min(service, runner.max_attachment_bytes)` when
+        the runner exposes one; `sink_timeout_seconds` `UNSET` inherits
+        `runner.sink_timeout_seconds` or falls back to `DEFAULT_EVENT_SINK_TIMEOUT_SECONDS`.
         """
         if not isinstance(system_prompt, str):
             raise TypeError(f'system_prompt must be a str; got {type(system_prompt).__name__}.')
@@ -616,7 +545,7 @@ class AgentService:
             validate_output_schema(output_schema, name=output_schema_name)
 
     def _resolve_budget_limits(self, budget_limits: BudgetLimits | Unset) -> BudgetLimits:
-        """Resolve an optional per-run ``budget_limits`` override fail-fast."""
+        """Resolve an optional per-run `budget_limits` override fail-fast."""
         if budget_limits is UNSET:
             return self._budget_limits
 
@@ -796,7 +725,7 @@ class AgentService:
             budget_limits: BudgetLimits | Unset,
             metadata: Mapping[str, Any] | None,
     ) -> _PreparedRunInputs:
-        """Validate arguments and synchronously stage non-binary structures for :meth:`stream`."""
+        """Validate arguments and synchronously stage non-binary structures for `stream`."""
         (
             raw_messages,
             effective_postcondition,
@@ -837,7 +766,7 @@ class AgentService:
 
     @asynccontextmanager
     async def _acquire_slot(self) -> AsyncIterator[None]:
-        """Acquire optional per-agent and global semaphore slots in fixed order within ``queue_timeout_seconds``."""
+        """Acquire optional per-agent and global semaphore slots in fixed order within `queue_timeout_seconds`."""
         # Fixed order (agent_semaphore -> semaphore) prevents one agent's queue from starving the global pool
         # and avoids lock-order deadlocks; release any partially acquired permit on timeout or cancellation
         agent_acquired = False
@@ -880,7 +809,7 @@ class AgentService:
             trace: Trace,
             event_sink: EventSink,
     ) -> AgentResult:
-        """Execute a plain :class:`AgentRunner` with service-level ``RunStartedEvent`` / ``FinishedEvent`` emission."""
+        """Execute a plain `AgentRunner` with service-level `RunStartedEvent` / `FinishedEvent` emission."""
         await emit_agent_event(
             event_sink,
             RunStartedEvent(
@@ -958,17 +887,7 @@ class AgentService:
             *,
             event_sink: EventSink | None = None,
     ) -> AgentResult:
-        """
-        Shared resource-management execution core for :meth:`run` and :class:`AgentEventStream`.
-
-        CONTRACT: completes any deferred buffer freezing from :func:`~det_spine.domain.stage_initial_messages`
-        before slot acquisition, acquires concurrency slots, creates ``Trace``, binds ``run_id`` strictly inside
-        the executing task's ``ContextVar`` scope, opens ``with trace:``, guards ``event_sink`` via
-        :func:`~det_spine.domain.guard_event_sink` (using ``timeout_seconds=None`` for the internal stream queue
-        sink and ``self._sink_timeout_seconds`` for user sinks), and delegates to ``run_streaming()`` for
-        :class:`StreamingAgentRunner` implementations (or ``run()`` with service-level lifecycle events for plain
-        :class:`AgentRunner` implementations).
-        """
+        """Shared execution core for `run` and `AgentEventStream`: acquire slots, own `Trace`, dispatch to runner."""
         if prepared.history is not None:
             history = prepared.history
         else:
@@ -1109,76 +1028,14 @@ class AgentService:
         """
         Execute the configured runner for the conversation history.
 
-        CONTRACT:
-        - Validates ``event_sink``, ``messages``, ``postcondition`` / ``postcondition_name`` (per
-          :func:`~det_spine.domain.validate_postcondition_input`), ``output_schema`` / ``output_schema_name`` (per
-          :func:`~det_spine.domain.validate_output_schema`), ``budget_limits`` (when not ``UNSET``, must be a
-          :class:`BudgetLimits` with ``max_tokens >= MIN_EXPECTED_TOKENS``), and ``metadata`` (shallow-copied per
-          :attr:`~det_spine.domain.Task.metadata`), and deep-snapshots ``messages`` via
-          :func:`~det_spine.domain.snapshot_initial_messages_async` using the effective ``max_attachment_bytes`` cap
-          before acquiring concurrency slots, so invalid inputs never consume a slot and caller mutation while queued
-          cannot affect the run.
-        - Acquires optional ``agent_semaphore`` then global ``semaphore`` in fixed order under
-          ``queue_timeout_seconds``; ``BudgetLimits.max_seconds`` starts inside the acquired slot(s) so queue wait is
-          excluded, and a queue timeout raises :class:`AgentQueueTimeoutError` without leaking any permit.
-        - When ``event_sink`` is provided, guards it via :func:`~det_spine.domain.guard_event_sink` with
-          ``sink_timeout_seconds`` and pushes lifecycle :data:`~det_spine.domain.AgentEvent` notifications via
-          ``runner.run_streaming()`` if ``runner`` implements :class:`~det_spine.runner.StreamingAgentRunner`, or
-          emits service-level ``RunStartedEvent`` / ``FinishedEvent`` around ``runner.run()`` otherwise.
-        - Omitting ``postcondition`` (``UNSET``) inherits the service default; passing ``postcondition=None``
-          explicitly disables verification for this run (producing ``TerminationReason.DONE_UNVERIFIED`` on normal
-          completion, and emitting a one-shot ``WARNING`` per service instance with
-          ``error_code='postcondition_disabled_for_run'`` when a service default ``postcondition`` is configured).
-          A per-run ``postcondition`` override without ``postcondition_name`` resets the rule identifier to ``None``
-          rather than inheriting the service default.
-        - ``output_schema`` follows the same ``UNSET`` / ``None`` / override semantics: ``UNSET`` inherits the
-          service default, ``None`` disables structured output verification for this run (one-shot ``WARNING``
-          with ``error_code='output_schema_disabled_for_run'`` when a service default is configured), and a
-          ``BaseModel`` subclass overrides it (validated pre-slot per
-          :func:`~det_spine.domain.validate_output_schema`; ``output_schema_name`` resets to ``None`` unless
-          explicitly provided).
-        - Omitting ``budget_limits`` (``UNSET``) inherits the service default; passing a :class:`BudgetLimits`
-          instance overrides the limits for this run (forwarded to :class:`Task`, ``Trace(..., budget_limits=...)``
-          for the ``t='start'`` header, and non-streaming event fallback accounting).
-        - Falls back to a no-op ``Trace(None)`` if ``trace_writer`` is already closed. Owns the ``Trace`` lifecycle via
-          ``with trace:`` inside a stdlib ``contextvars.ContextVar`` scope (``run_id`` readable via
-          :func:`~det_spine.get_current_run_id`, restored on exit); unhandled runner exceptions are recorded as
-          ``unexpected_error`` (hashed, PII-minimized) and propagate to the caller.
-
-        Args:
-            messages: Non-empty sequence of :class:`Message` objects exposing ``.role`` and ``.content`` attributes
-                (not raw ``dict`` mappings).
-            postcondition: Optional per-run verifier: ``UNSET`` (default) inherits the service default, ``None``
-                disables verification for this run, and any input accepted by
-                :func:`~det_spine.domain.validate_postcondition_input` overrides the service default.
-            postcondition_name: Optional rule identifier for an explicit per-run ``postcondition`` override
-                (validated per :func:`~det_spine.domain.validate_postcondition_input`).
-            output_schema: Optional per-run structured output schema: ``UNSET`` (default) inherits the service
-                default, ``None`` disables it for this run, and a ``BaseModel`` subclass overrides it.
-            output_schema_name: Optional rule identifier for an explicit per-run ``output_schema`` override.
-            budget_limits: Optional per-run :class:`BudgetLimits` override: ``UNSET`` (default) inherits the
-                service default; explicit overrides require ``max_tokens >= MIN_EXPECTED_TOKENS``.
-            metadata: Optional host-supplied run metadata mapping (see :attr:`~det_spine.domain.Task.metadata`).
-            event_sink: Optional non-blocking async :class:`~det_spine.domain.EventSink` receiving
-                lifecycle events during the run.
-
-        Returns:
-            Stable result of the agent run.
-
-        Raises:
-            ValueError: If ``messages`` fails :func:`~det_spine.domain.snapshot_initial_messages_async` (including
-                effective ``max_attachment_bytes``), ``budget_limits`` (not ``UNSET``) has
-                ``max_tokens < MIN_EXPECTED_TOKENS``, or ``postcondition_name`` is passed when ``postcondition``
-                is ``UNSET`` or ``None`` or fails :func:`~det_spine.domain.validate_postcondition_input`, or
-                ``output_schema_name`` is passed when ``output_schema`` is ``UNSET`` or ``None``, or
-                ``output_schema`` (not ``UNSET``/``None``) fails
-                :func:`~det_spine.domain.validate_output_schema`.
-            TypeError: If ``postcondition`` (not ``UNSET``/``None``) fails
-                :func:`~det_spine.domain.validate_postcondition_input`, ``output_schema`` (not
-                ``UNSET``/``None``) is not a ``BaseModel`` subclass, ``budget_limits`` (not ``UNSET``) is not a
-                :class:`BudgetLimits` instance, ``metadata`` is not a ``Mapping`` or ``None``, or ``event_sink``
-                fails :func:`~det_spine.domain.validate_event_sink`.
-            AgentQueueTimeoutError: If waiting for free semaphore slots exceeds ``queue_timeout_seconds``.
+        CONTRACT: this is the single place describing override semantics — for `postcondition`,
+        `output_schema`, and `budget_limits`: `UNSET` (default) inherits the service default;
+        `None` explicitly disables the verifier/schema for this run (one-shot `WARNING` with
+        `error_code='*_disabled_for_run'` when a service default is configured); any other value
+        overrides it (validated pre-slot). `*_name` arguments require an explicit override and reset
+        to `None` when the override omits them. Messages are deep-snapshotted before slot acquisition
+        so invalid inputs never consume a slot; queue wait is excluded from `BudgetLimits.max_seconds`.
+        See `docs/manual.md#lifecycle-event-streaming`.
         """
         validated_sink = validate_event_sink(event_sink, allow_none=True)
 
@@ -1209,52 +1066,10 @@ class AgentService:
         """
         Create a bounded async lifecycle event stream for a single agent run.
 
-        CONTRACT:
-        - Synchronously validates ``max_queue_size``, ``queue_put_timeout_seconds``, ``messages``, ``postcondition`` /
-          ``postcondition_name`` and ``output_schema`` / ``output_schema_name`` (same ``UNSET`` vs. ``None``
-          override semantics as :meth:`run`), ``budget_limits`` (same ``UNSET`` vs. :class:`BudgetLimits` override
-          and ``MIN_EXPECTED_TOKENS`` floor as :meth:`run`), and ``metadata``
-          (shallow-copied per :attr:`~det_spine.domain.Task.metadata`), and stages ``messages`` via
-          :func:`~det_spine.domain.stage_initial_messages` using the effective ``max_attachment_bytes`` cap
-          (completing any deferred buffer freezing when iteration starts, before slot acquisition).
-        - Shares :meth:`_execute_prepared_run` with :meth:`run` (same semaphore order, ``Trace`` ownership, and
-          one-shot ``postcondition_disabled_for_run`` / ``output_schema_disabled_for_run`` warnings) inside a
-          dedicated background ``asyncio.Task``,
-          binding ``run_id`` strictly in that task's ``ContextVar`` scope. Always consume with
-          ``async with service.stream(...) as stream:`` or ``contextlib.aclosing(...)`` so early exit cancels
-          the producer and releases concurrency slots, ``Trace``, and ``ContextVar`` immediately.
-
-        Args:
-            messages: Non-empty sequence of :class:`Message` objects exposing ``.role`` and ``.content`` attributes
-                (not raw ``dict`` mappings).
-            postcondition: Optional per-run verifier (same override semantics as :meth:`run`).
-            postcondition_name: Optional rule identifier for an explicit per-run ``postcondition`` override
-                (validated per :func:`~det_spine.domain.validate_postcondition_input`).
-            output_schema: Optional per-run structured output schema (same override semantics as :meth:`run`).
-            output_schema_name: Optional rule identifier for an explicit per-run ``output_schema`` override.
-            budget_limits: Optional per-run :class:`BudgetLimits` override (same override semantics as :meth:`run`).
-            metadata: Optional host-supplied run metadata mapping (see :attr:`~det_spine.domain.Task.metadata`).
-            max_queue_size: Maximum buffered events in the internal ``asyncio.Queue`` before applying
-                backpressure to the producer. Defaults to :data:`DEFAULT_EVENT_QUEUE_SIZE`.
-            queue_put_timeout_seconds: Maximum seconds the producer waits when putting an event (or the
-                terminal stream sentinel) onto a full queue before aborting and releasing run resources
-                (``None`` waits indefinitely). Defaults to :data:`DEFAULT_EVENT_QUEUE_PUT_TIMEOUT_SECONDS`.
-
-        Returns:
-            Lazy bounded :class:`AgentEventStream` yielding lifecycle :data:`~det_spine.domain.AgentEvent` items.
-
-        Raises:
-            ValueError: If ``max_queue_size`` is not a positive ``int``, ``queue_put_timeout_seconds`` is
-                provided and is not a positive finite number, ``messages`` fails
-                :func:`~det_spine.domain.stage_initial_messages`, ``budget_limits`` (not ``UNSET``) has
-                ``max_tokens < MIN_EXPECTED_TOKENS``, or ``postcondition_name`` /
-                ``output_schema_name`` is passed when the corresponding override is ``UNSET`` or ``None`` or
-                fails :func:`~det_spine.domain.validate_postcondition_input` /
-                :func:`~det_spine.domain.validate_output_schema`.
-            TypeError: If ``postcondition`` (not ``UNSET``/``None``) fails
-                :func:`~det_spine.domain.validate_postcondition_input`, ``output_schema`` (not
-                ``UNSET``/``None``) is not a ``BaseModel`` subclass, ``budget_limits`` (not ``UNSET``) is not a
-                :class:`BudgetLimits` instance, or ``metadata`` is not a ``Mapping`` or ``None``.
+        Shares the `UNSET` / `None` / override semantics of `postcondition`, `output_schema`,
+        `budget_limits`, and `metadata` with `run` (see its docstring); additionally validates
+        `max_queue_size` and `queue_put_timeout_seconds`. Always consume with
+        `async with` or `aclosing()`. See `docs/manual.md#lifecycle-event-streaming`.
         """
         validate_positive_int(max_queue_size, label='max_queue_size')
         if queue_put_timeout_seconds is not None:
@@ -1287,28 +1102,9 @@ class AgentService:
         """
         Synchronously estimate context fit, trimming impact, and heuristic token/cost bounds with zero I/O.
 
-        CONTRACT: advisory zero-I/O wrapper over :func:`~det_spine.context.estimate_preflight_cost`.
-        Validates ``messages`` and optional ``budget_limits`` using the same rules as :meth:`run` and
-        :meth:`stream`, enforces ``self._max_attachment_bytes`` without copying binary buffers or hashing
-        payloads, and reads runner metadata via read-only attributes without acquiring concurrency slots,
-        opening a ``Trace``, modifying ``ContextVar`` state, or invoking async dynamic toolset resolvers.
-        For external runners that do not expose tool schema sizes, ``assumptions`` includes
-        ``'tool_schema_chars_unavailable_for_external_runner'``.
-
-        Args:
-            messages: Non-empty sequence of :class:`Message` objects exposing ``.role`` and ``.content`` attributes
-                (not raw ``dict`` mappings).
-            budget_limits: Optional per-run :class:`BudgetLimits` override: ``UNSET`` (default) inherits the
-                service default; explicit overrides require ``max_tokens >= MIN_EXPECTED_TOKENS``.
-
-        Returns:
-            Frozen :class:`~det_spine.context.PreflightEstimate`.
-
-        Raises:
-            ValueError: If ``messages`` is empty, contains an unsupported role, fails attachment or structural
-                validation per :func:`~det_spine.domain.project_initial_messages_for_sizing`, or
-                ``budget_limits`` (not ``UNSET``) has ``max_tokens < MIN_EXPECTED_TOKENS``.
-            TypeError: If ``budget_limits`` (not ``UNSET``) is not a :class:`BudgetLimits` instance.
+        Advisory wrapper over `estimate_preflight_cost`: same `messages` / `budget_limits` validation as
+        `run`, no slot acquisition, `Trace`, or async resolvers. See
+        `docs/manual.md#pre-flight-estimation-agentserviceestimate--estimate_preflight_cost`.
         """
         if not messages:
             raise ValueError('Messages cannot be empty.')

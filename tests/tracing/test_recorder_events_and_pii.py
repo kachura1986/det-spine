@@ -31,7 +31,7 @@ def _emit_probe_tool(trace: Trace, name: str = 'probe') -> None:
 # ---------------------------------------------------------------------------
 
 def test_trace_tool_writes_args_keys_and_never_records_raw_values_or_extra_keys(trace):
-    """Trace.tool records ``res.args_keys`` verbatim (as a JSON list) and never persists raw argument values or excluded keys."""
+    """Trace.tool records `res.args_keys` verbatim (as a JSON list) and never persists raw argument values or excluded keys."""
     trace.tool(
         1,
         {'name': 'echo', 'arguments': {'q': 'RAW-VALUE-MARKER-12345', 'extra_secret': 'leak'}},
@@ -242,7 +242,7 @@ def test_trace_tool_hashes_post_truncation_user_error_message(trace_writer):
 
 
 def test_trace_tool_redacts_unknown_tool_name_and_message(trace_writer):
-    """Trace.tool redacts hallucinated tool names from both ``tool`` and ``message`` on UNKNOWN_TOOL."""
+    """Trace.tool redacts hallucinated tool names from both `tool` and `message` on UNKNOWN_TOOL."""
     hallucinated_name = 'SECRET-USER-PII-TOOL-NAME'
     err_result = ToolResult(
         status=ToolStatus.ERROR,

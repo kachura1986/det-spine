@@ -16,26 +16,11 @@ MAX_DEPTH = 50
 
 def truncate_for_model(data: Any, max_chars: int | None) -> tuple[str, bool]:
     """
-    Serialize `data` to a string of at most `max_chars`, preserving structure where possible.
+    Serialize `data` to a JSON string of at most `max_chars`, preserving structure where possible.
 
-    CONTRACT:
-        - Content is valid JSON when max_chars >= 1 (empty string otherwise).
-        - A truncated list ends with `{"_truncated": true, "returned": K, "total": N}` — downstream
-          code must treat the last item as a marker, not data.
-        - A dict with dropped fields has a `_truncated_fields` key (on collision, `_truncated_fields_1`,
-          `_2`, ... are used).
-        - Limitations: Decimal/numpy numbers coerce to int/float (precision may be lost); bytes decode as UTF-8 with
-          errors="replace"; set/frozenset become a sorted list; NaN/±Inf become "nan"/"inf"/"-inf".
-
-    Reduction order: whole list items → nested containers → long strings → dict fields → markers themselves;
-    the fallback is used only when the budget is smaller than the minimum marker.
-
-    Args:
-        data: Arbitrary Python value to serialize.
-        max_chars: Maximum length of the returned string, or `None` to serialize without truncation.
-
-    Returns:
-        The serialized content and a flag indicating whether truncation occurred.
+    INTERNAL: shared between `det_spine.tools.registry` and `det_spine.runtime.history.trimming`;
+    omitted from public exports. Guarantees valid JSON for `max_chars >= 1` and preserves outer
+    container type for `max_chars >= 2` (see `docs/manual.md#output-truncation-contract`).
     """
     if max_chars is not None and max_chars <= 0:
         return "", True
@@ -50,33 +35,12 @@ def truncate_for_model(data: Any, max_chars: int | None) -> tuple[str, bool]:
 
 # Stage 1: normalization of arbitrary Python values
 def _prepare(data: Any) -> Any:
-    """
-    Normalize arbitrary Python values into JSON-serializable primitives.
-
-    Args:
-        data: Arbitrary Python value to normalize.
-
-    Returns:
-        A JSON-serializable normalized representation.
-    """
+    """Normalize arbitrary Python values into JSON-serializable primitives."""
     return _prepare_impl(data, seen=set(), depth=0)
 
 
 def _prepare_impl(data: Any, seen: set[int], depth: int) -> Any:
-    """
-    Recursively normalize `data`, tracking seen container ids and depth.
-
-    CONTRACT: ``seen`` is used for cycle detection; containers are added on entry and discarded on exit (via
-    ``finally``), so only *true* cycles return ``CYCLE_MARKER`` - shared siblings are still normalized independently.
-
-    Args:
-        data: Value to normalize.
-        seen: Ids of containers currently being processed, used to detect cycles.
-        depth: Current recursion depth.
-
-    Returns:
-        A JSON-serializable normalized representation.
-    """
+    """Recursively normalize `data` into JSON-safe primitives, tracking active container ids and depth."""
     if depth > MAX_DEPTH:
         return DEPTH_MARKER
 
@@ -109,6 +73,7 @@ def _prepare_impl(data: Any, seen: set[int], depth: int) -> Any:
     if obj_id in seen:
         return CYCLE_MARKER
 
+    # Track active ancestors only (discarded in finally) so shared siblings normalize independently
     seen.add(obj_id)
     try:
         if isinstance(data, dict):
@@ -146,17 +111,7 @@ def _prepare_impl(data: Any, seen: set[int], depth: int) -> Any:
 
 # Stage 2: reduction to the character budget
 def _reduce(data: Any, max_chars: int, depth: int = 0) -> tuple[str, bool]:
-    """
-    Reduce normalized data so its JSON representation fits `max_chars`.
-
-    Args:
-        data: Normalized data (output of `_prepare`).
-        max_chars: Maximum length of the resulting JSON string.
-        depth: Current recursion depth.
-
-    Returns:
-        The reduced JSON string and a truncation flag.
-    """
+    """Reduce normalized data so its JSON representation fits `max_chars`."""
     if depth > MAX_DEPTH:
         preferred = "[]" if isinstance(data, list) else "{}" if isinstance(data, dict) else None
         return _valid_fallback(max_chars, preferred=preferred)
@@ -175,22 +130,11 @@ def _reduce(data: Any, max_chars: int, depth: int = 0) -> tuple[str, bool]:
 
 
 def _reduce_list(items: list, max_chars: int) -> tuple[str, bool]:
-    """
-    Binary-search the largest leading prefix that fits with the truncation marker.
-
-    CONTRACT: if ``items`` is already truncated (last item is a ``{_truncated: true, ...}`` marker),
-    the original ``total`` is preserved — re-reducing must not overwrite it with the current size.
-
-    Args:
-        items: The list to reduce.
-        max_chars: Maximum length of the resulting JSON string.
-
-    Returns:
-        The reduced JSON string and a truncation flag.
-    """
+    """Binary-search the largest leading prefix that fits `max_chars` with the list truncation marker."""
     real_items = items
     original_total = len(items)
 
+    # Preserve original `total` when re-reducing an already-truncated list
     if items and isinstance(items[-1], dict) and items[-1].get(TRUNCATED_LIST_KEY) is True:
         original_total = items[-1].get("total", len(items) - 1)
         real_items = items[:-1]
@@ -221,21 +165,7 @@ def _reduce_list(items: list, max_chars: int) -> tuple[str, bool]:
 
 
 def _reduce_dict(d: dict, max_chars: int, depth: int = 0) -> tuple[str, bool]:
-    """
-    Iteratively reduce a dictionary until its JSON fits `max_chars`.
-
-    Reduction order, per iteration: (A) recurse into the fattest nested container, (B) truncate the fattest
-    long string, (C) drop the fattest field and record it in ``_truncated_fields``, (D) compress or remove
-    the marker if it becomes the problem. The loop is bounded so a pathological structure cannot spin forever.
-
-    Args:
-        d: The dictionary to reduce.
-        max_chars: Maximum length of the resulting JSON string.
-        depth: Current recursion depth.
-
-    Returns:
-        The reduced JSON string and a truncation flag.
-    """
+    """Iteratively reduce a dict in priority order until its JSON representation fits `max_chars`."""
     working = dict(d)
     truncated = False
 
@@ -342,16 +272,7 @@ def _reduce_dict(d: dict, max_chars: int, depth: int = 0) -> tuple[str, bool]:
 
 
 def _reduce_str(s: str, max_chars: int) -> tuple[str, bool]:
-    """
-    Truncate a string value to fit `max_chars`.
-
-    Args:
-        s: The string to reduce.
-        max_chars: Maximum length of the resulting JSON string.
-
-    Returns:
-        The reduced JSON string and a truncation flag.
-    """
+    """Truncate a string value to fit `max_chars`."""
     serialized = _dumps(s)
     if len(serialized) <= max_chars:
         return serialized, False
@@ -375,16 +296,7 @@ def _reduce_str(s: str, max_chars: int) -> tuple[str, bool]:
 
 
 def _valid_fallback(max_chars: int, *, preferred: str | None = None) -> tuple[str, bool]:
-    """
-    Return a guaranteed-valid JSON fragment that fits within `max_chars`, preserving `preferred` container type when possible.
-
-    Args:
-        max_chars: Maximum length of the returned string.
-        preferred: Optional empty-container literal (`"[]"` or `"{}"`) tried first to preserve the outer type.
-
-    Returns:
-        A valid JSON fragment and `True` (always truncated).
-    """
+    """Return a valid JSON fragment fitting `max_chars`, preserving `preferred` container when possible."""
     if preferred is not None and len(preferred) <= max_chars:
         return preferred, True
 
@@ -396,15 +308,7 @@ def _valid_fallback(max_chars: int, *, preferred: str | None = None) -> tuple[st
 
 
 def _dumps(obj: Any) -> str:
-    """
-    Serialize to JSON with non-ASCII preserved and a string fallback.
-
-    Args:
-        obj: The object to serialize.
-
-    Returns:
-        The JSON representation of `obj`.
-    """
+    """Serialize to JSON with non-ASCII preserved and a string fallback."""
     try:
         return json.dumps(obj, ensure_ascii=False, default=str)
     except (TypeError, ValueError):

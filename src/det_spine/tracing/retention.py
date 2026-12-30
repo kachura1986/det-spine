@@ -18,12 +18,7 @@ _SECONDS_PER_DAY: Final[int] = 86_400
 
 
 def validate_retention_limits(*, max_files: int | None, ttl_days: float | None) -> None:
-    """
-    Validate optional file-count and age retention bounds.
-
-    Raises:
-        ValueError: If ``max_files`` is not a non-negative ``int`` or ``ttl_days`` is not a non-negative finite number.
-    """
+    """Validate optional file-count and age retention bounds."""
     if max_files is not None:
         validate_non_negative_int(max_files, label='max_files')
     if ttl_days is not None:
@@ -32,13 +27,9 @@ def validate_retention_limits(*, max_files: int | None, ttl_days: float | None) 
 
 class RetentionIndex:
     """
-    Worker-owned ``st_mtime``-ordered index of ``*.jsonl`` trace files in ``runs_dir``.
-
-    CONTRACT: owned exclusively by the single ``TraceWriter`` worker thread (not thread-safe).
-    Seeds lazily via ``os.scandir`` on the first opened run (retrying on subsequent opens/closes if a
-    transient ``OSError`` prevented seeding), maintains oldest-first insertion order on run open/close,
-    retains entries whose ``unlink()`` fails with a non-``FileNotFoundError`` ``OSError`` for retry on
-    subsequent evictions, and never unlinks files whose ``run_id`` is currently open in ``open_runs``.
+    Worker-owned `st_mtime`-ordered index of `*.jsonl` trace files in `runs_dir`.
+    Owned exclusively by the single `TraceWriter` worker thread (not thread-safe); seeds lazily via
+    `os.scandir` and never unlinks files whose `run_id` is currently open.
     """
 
     def __init__(
@@ -73,12 +64,12 @@ class RetentionIndex:
         return self._max_files is not None or self._ttl_days is not None
 
     def reset(self) -> None:
-        """Clear cached entries and mark the index unseeded (e.g. after recreating ``runs_dir``)."""
+        """Clear cached entries and mark the index unseeded (e.g. after recreating `runs_dir`)."""
         self._known_files.clear()
         self._seeded = False
 
     def _seed(self) -> bool:
-        """Scan ``runs_dir`` for existing ``*.jsonl`` files and merge them into ``_known_files`` oldest-first."""
+        """Scan `runs_dir` for existing `*.jsonl` files and merge them into `_known_files` oldest-first."""
         entries: list[tuple[str, Path, float]] = []
         try:
             with os.scandir(self._runs_dir) as it:
@@ -111,7 +102,7 @@ class RetentionIndex:
         return True
 
     def evict_stale(self, open_runs: Container[str]) -> None:
-        """Evict closed trace files exceeding ``max_files`` or older than ``ttl_days``."""
+        """Evict closed trace files exceeding `max_files` or older than `ttl_days`."""
         if not self.enabled:
             return
 
@@ -153,7 +144,7 @@ class RetentionIndex:
         self.evict_stale(open_runs)
 
     def record_close(self, run_id: str, open_runs: Container[str]) -> None:
-        """Seed the index if needed, refresh ``run_id`` timestamp on close, and evict stale closed files."""
+        """Seed the index if needed, refresh `run_id` timestamp on close, and evict stale closed files."""
         if not self.enabled:
             return
 
@@ -168,21 +159,13 @@ class RetentionIndex:
 
 def prune_old_runs(runs_dir: Path | None, *, max_files: int | None = None, ttl_days: float | None = None) -> None:
     """
-    Keep only the most recent ``max_files`` trace files and drop files older than ``ttl_days``.
+    Keep only the most recent `max_files` trace files and drop files older than `ttl_days`.
 
-    CONTRACT: standalone maintenance utility for offline cleanup and multi-process deployments; best-effort (swallows
-    ``OSError`` on directory scan, concurrent file removal, or Windows ``PermissionError`` on open files); TTL uses
-    ``st_mtime`` rather than ``run_id`` and is unsynchronized across processes. On POSIX, ``unlink()`` can remove
-    directory entries for files still open in :class:`~det_spine.tracing.writer.TraceWriter`, so keep ``max_files``
-    well above peak concurrency when running out-of-band.
-
-    Args:
-        runs_dir: Directory containing ``*.jsonl`` trace files. ``None`` is a no-op.
-        max_files: Maximum number of most recent files to retain; defaults to ``MAX_TRACE_FILES``.
-        ttl_days: Retention window in days; defaults to ``TRACE_TTL_DAYS``.
-
-    Raises:
-        ValueError: If ``max_files`` is not a non-negative ``int`` or ``ttl_days`` is not a non-negative finite number.
+    CONTRACT: standalone maintenance utility for offline cleanup and multi-process deployments; best-effort
+    (swallows `OSError` on scan, concurrent removal, or Windows `PermissionError` on open files); TTL
+    uses `st_mtime` and is unsynchronized across processes. On POSIX, `unlink()` can remove directory
+    entries for files still open in `TraceWriter`, so keep `max_files` well above peak concurrency when
+    running out-of-band.
     """
     effective_max_files = MAX_TRACE_FILES if max_files is None else max_files
     effective_ttl_days = TRACE_TTL_DAYS if ttl_days is None else ttl_days

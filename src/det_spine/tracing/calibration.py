@@ -12,11 +12,8 @@ from ..domain.types import UNSET, Unset
 @dataclass(frozen=True, slots=True)
 class AgentTokenCalibration:
     """
-    Aggregated empirical character-per-token density metrics for a single agent (or ``None`` for ad-hoc traces).
-
-    CONTRACT: computed strictly from clean ``t='step'`` JSONL records matching ``TRACE_SCHEMA_VERSION`` with
-    ``decision in ('answer', 'tool_call')``, ``in_tokens > 0``, and ``step_chars > 0`` (see
-    :func:`calibrate_chars_per_token` for filtering rules and unfilterable bias caveats).
+    Aggregated empirical character-per-token density metrics for a single agent (`None` = ad-hoc traces).
+    Computed from clean `t='step'` records matching `TRACE_SCHEMA_VERSION` (see `calibrate_chars_per_token`).
     """
 
     agent_name: str | None
@@ -57,7 +54,7 @@ def _linear_percentile(sorted_values: Sequence[float], quantile: float) -> float
 
 
 def _iter_trace_records(source: Path | Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str, Any]]:
-    """Yield validated JSONL record mappings from a file, directory of ``*.jsonl`` files, or record iterable."""
+    """Yield validated JSONL record mappings from a file, directory of `*.jsonl` files, or record iterable."""
     if isinstance(source, Path):
         if source.is_dir():
             files = sorted(source.glob('*.jsonl'))
@@ -99,51 +96,16 @@ def calibrate_chars_per_token(
         exclude_legacy_without_multimodal_field: bool = False,
 ) -> dict[str | None, AgentTokenCalibration]:
     """
-    Calibrate ``ContextLimits.chars_per_token`` per agent from Zero-PII JSONL trace records.
+    Calibrate `ContextLimits.chars_per_token` per agent from Zero-PII JSONL trace records.
 
-    CONTRACT:
-    - Computes ``(system_chars + window_chars + tool_schema_chars) / in_tokens`` on ``t='step'`` records
-      with ``schema_version == TRACE_SCHEMA_VERSION``, ``decision in ('answer', 'tool_call')``,
-      ``in_tokens > 0``, and ``step_chars > 0`` (using ``in_tokens`` as billed — do not subtract
-      ``cached_tokens`` or ``cache_write_tokens``).
-    - Percentiles use linear interpolation matching ``examples/12_durable_batch_and_token_calculator.py``,
-      and ``recommended_chars_per_token = max(1.0, round(p20_chars_per_token, 2))``. Tool schema character
-      percentiles (``p50_tool_schema_chars``, ``p95_tool_schema_chars``) are rounded to ``int``.
-    - Bias handling across the four documented density bias sources:
-      1. Multimodal attachments (bias #1): steps with ``multimodal_parts > 0`` (or non-integer values) are
-         excluded when the ``'multimodal_parts'`` field is present.
-      2. Provider framing overhead (bias #2): not filtered; most visible on short prompts and cushioned
-         by selecting the lower ``p20`` percentile for ``recommended_chars_per_token``.
-      3. Rejected postcondition drafts (bias #3): once a ``t='postcondition'`` record with
-         ``status='failed'`` is seen for a ``run_id``, all subsequent steps of that ``run_id`` are skipped
-         (while earlier steps of the same run remain eligible).
-      4. Historical ``SystemPromptPart`` items (bias #4): **cannot be filtered from Zero-PII JSONL traces**.
-         Historical ``SystemPromptPart`` entries stay in the outgoing provider request and are billed in
-         ``in_tokens``, whereas canonical ``window_chars`` excludes them and ``system_chars`` counts only
-         the effective system prompt length.
-    - Legacy ``0.11.x`` traces lacking ``'multimodal_parts'`` cannot distinguish pure-text steps from
-      multimodal ones: when ``exclude_legacy_without_multimodal_field=False`` (default), they are included
-      and counted in ``legacy_steps_without_multimodal_field``; when ``True``, they are skipped.
-    - Agents with zero qualifying steps are omitted from the returned mapping (returns ``{}`` when empty).
-
-    Args:
-        source: Path to a single ``*.jsonl`` trace file, a directory containing ``*.jsonl`` files, or an
-            iterable of already-parsed record mappings.
-        agent_name: Optional filter — ``UNSET`` (default) includes all agents (including ``None``),
-            ``None`` keeps only ad-hoc traces with ``agent=None``, and a non-empty string selects that agent.
-        exclude_legacy_without_multimodal_field: When ``True``, skip ``t='step'`` records that omit the
-            ``'multimodal_parts'`` field (legacy ``0.11.x`` traces).
-
-    Returns:
-        Mapping from ``agent_name`` (``str | None``) to its :class:`AgentTokenCalibration` summary.
-
-    Raises:
-        TypeError: If ``exclude_legacy_without_multimodal_field`` is not a ``bool``, ``agent_name`` is
-            neither ``UNSET``, ``None``, nor a ``str``, ``source`` is not a ``Path`` or valid iterable of
-            mappings, or a record is not a mapping.
-        ValueError: If ``agent_name`` is an empty or whitespace-only string.
-        FileNotFoundError: If ``source`` is a ``Path`` that does not exist.
-        json.JSONDecodeError: If a JSONL file contains a malformed line.
+    CONTRACT: uses `(system_chars + window_chars + tool_schema_chars) / in_tokens` on clean
+    `t='step'` records (`decision in ('answer', 'tool_call')`, `in_tokens > 0`,
+    `step_chars > 0`), with full billed `in_tokens` (never subtracting `cached_tokens` /
+    `cache_write_tokens`); steps after a failed `t='postcondition'` in the same `run_id` are
+    skipped. `recommended_chars_per_token = max(1.0, round(p20_chars_per_token, 2))` cushions
+    provider framing overhead; `agent_name` semantics: `UNSET` = all agents, `None` = ad-hoc
+    only, string = that agent. See `docs/manual.md#calibrating-chars_per_token-from-jsonl-traces`
+    for bias sources and legacy trace handling.
     """
     if not isinstance(exclude_legacy_without_multimodal_field, bool):
         raise TypeError(

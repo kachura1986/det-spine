@@ -27,9 +27,9 @@ class PostconditionSpec:
     """
     Configuration wrapper around a synchronous or asynchronous postcondition verifier.
 
-    CONTRACT: validates ``fn`` callability, optional non-empty ``name``, and optional positive finite
-    ``timeout_seconds`` fail-fast at construction. Setting ``timeout_seconds`` on a synchronous callable
-    is rejected immediately with ``ValueError`` because sync code cannot be cancelled by ``asyncio.timeout()``.
+    CONTRACT: validates `fn` callability, optional non-empty `name`, and optional positive finite
+    `timeout_seconds` fail-fast; `timeout_seconds` on a synchronous callable is rejected (sync code
+    cannot be cancelled by `asyncio.timeout()`).
     """
 
     fn: PostconditionFn
@@ -52,7 +52,7 @@ class PostconditionSpec:
 
     @property
     def is_async(self) -> bool:
-        """Return True if ``fn`` is an async callable per :func:`~det_spine._utils.is_async_callable`."""
+        """Return True if `fn` is async per `is_async_callable`."""
         return is_async_callable(self.fn)
 
 
@@ -60,12 +60,7 @@ type PostconditionInput = Postcondition | AsyncPostcondition | PostconditionSpec
 
 
 def unpack_postcondition(postcondition: PostconditionInput) -> tuple[PostconditionFn, float | None, bool]:
-    """
-    Extract ``(fn, timeout_seconds, is_async)`` from a bare callable or :class:`PostconditionSpec`.
-
-    CONTRACT: single source of truth shared between :func:`evaluate_postcondition_async` and runtime output
-    validation so sync/async classification and optional per-rule timeout extraction stay consistent.
-    """
+    """Extract `(fn, timeout_seconds, is_async)` from a callable or `PostconditionSpec`."""
     if isinstance(postcondition, PostconditionSpec):
         return postcondition.fn, postcondition.timeout_seconds, postcondition.is_async
 
@@ -74,21 +69,8 @@ def unpack_postcondition(postcondition: PostconditionInput) -> tuple[Postconditi
 
 def validate_postcondition(fn: Any, *, name: str | None = None) -> Postcondition:
     """
-    Validate that ``fn`` is a synchronous callable suitable for synchronous postcondition evaluation.
-
-    CONTRACT: strict sync-only validator for callers that disallow ``async def`` callables and
-    :class:`PostconditionSpec` (use :func:`validate_postcondition_input` for the general case). Rejects non-callables
-    and async callables fail-fast so an unawaited coroutine never slips through to a synchronous verification step.
-
-    Args:
-        fn: Candidate synchronous postcondition verifier.
-        name: Optional rule name from the postcondition catalog for error messages.
-
-    Returns:
-        The validated synchronous callable, unchanged.
-
-    Raises:
-        TypeError: If ``fn`` is not callable or is an async callable.
+    Validate that `fn` is a synchronous callable for synchronous postcondition evaluation.
+    Rejects non-callables and async callables fail-fast (use `validate_postcondition_input` for the general case).
     """
     label = f"postcondition '{name}'" if name is not None else 'postcondition'
 
@@ -103,22 +85,9 @@ def validate_postcondition(fn: Any, *, name: str | None = None) -> Postcondition
 
 def validate_postcondition_input(verifier: Any, *, name: str | None = None) -> PostconditionInput:
     """
-    Validate a synchronous callable, async callable, or :class:`PostconditionSpec` fail-fast.
-
-    CONTRACT: returns valid inputs by identity (never wrapping bare callables in ``PostconditionSpec``).
-    When ``verifier`` is a :class:`PostconditionSpec` with a non-``None`` ``spec.name`` and an explicit
-    external ``name`` is also provided, both names must match or ``ValueError`` is raised fail-fast.
-
-    Args:
-        verifier: Candidate postcondition callable or :class:`PostconditionSpec`.
-        name: Optional external rule name (e.g. catalog key or ``postcondition_name``).
-
-    Returns:
-        The validated input object, unchanged (by identity).
-
-    Raises:
-        ValueError: If ``name`` is blank/non-string or conflicts with ``verifier.name``.
-        TypeError: If ``verifier`` is neither callable nor a :class:`PostconditionSpec`.
+    Validate a sync callable, async callable, or `PostconditionSpec` fail-fast.
+    Returns valid inputs by identity; a `PostconditionSpec.name` conflicting with an explicit
+    external `name` raises `ValueError`.
     """
     if name is not None and not is_non_empty_str(name):
         raise ValueError('postcondition_name must be a non-empty string when provided.')
@@ -138,21 +107,9 @@ def validate_postcondition_input(verifier: Any, *, name: str | None = None) -> P
 
 def resolve_postcondition_name(postcondition: PostconditionInput, name: str | None = None) -> str:
     """
-    Resolve a non-empty rule identifier for ``postcondition`` suitable for trace records.
-
-    CONTRACT: an explicit external ``name`` (e.g. catalog key from ``agents.yaml``) must not conflict with
-    ``PostconditionSpec.name`` when both are provided; when ``name`` is ``None``, ``PostconditionSpec.name`` is used
-    first, falling back to ``fn.__name__`` if it is a non-empty string or ``type(fn).__name__`` for callable instances.
-
-    Args:
-        postcondition: Synchronous/async callable or :class:`PostconditionSpec`.
-        name: Explicit external rule identifier, or ``None``.
-
-    Returns:
-        Non-empty rule identifier.
-
-    Raises:
-        ValueError: If ``name`` is provided and is not a non-empty string, or conflicts with ``PostconditionSpec.name``.
+    Resolve a non-empty rule identifier for `postcondition` suitable for trace records.
+    Explicit `name` wins; falls back to `PostconditionSpec.name`, `fn.__name__`, or
+    `type(fn).__name__`. A conflicting `PostconditionSpec.name` raises `ValueError`.
     """
     if name is not None and not is_non_empty_str(name):
         raise ValueError('postcondition_name must be a non-empty string when provided.')
@@ -180,7 +137,7 @@ def resolve_postcondition_name(postcondition: PostconditionInput, name: str | No
 
 
 def _validate_postcondition_result(res: Any) -> tuple[bool, str]:
-    """Validate that a postcondition returned a ``(bool, str)`` 2-tuple, closing stray coroutines."""
+    """Validate that a postcondition returned a `(bool, str)` 2-tuple, closing stray coroutines."""
     if not (
             isinstance(res, tuple)
             and len(res) == 2
@@ -198,14 +155,7 @@ _JSON_FENCE_OPEN_RE = re.compile(r'^```(?:json)?(?:[ \t]*\r?\n|[ \t]+)', re.IGNO
 
 
 def _unwrap_single_json_fence(text: str) -> str:
-    """
-    Strip exactly one outer ```json / ``` fence when it wraps the whole text.
-
-    CONTRACT: fail-closed — returns the stripped text unchanged unless it starts with a bare ``` or
-    ```json opening fence (case-insensitive) followed by a newline or inline whitespace and ends with a
-    closing ``` fence with no other ``` sequence inside the body. Never extracts ``{...}`` from
-    surrounding prose.
-    """
+    """Strip exactly one outer ```json / ``` fence when it wraps the whole text (fail-closed)."""
     stripped = text.strip()
     if not (stripped.startswith('```') and stripped.endswith('```')):
         return stripped
@@ -229,15 +179,7 @@ def _unwrap_single_json_fence(text: str) -> str:
 
 
 def _reject_unordered_set_schemas(core_schema: Any, *, label: str) -> None:
-    """
-    Recursively reject ``set`` / ``frozenset`` fields in a Pydantic core schema.
-
-    CONTRACT: set iteration order depends on ``PYTHONHASHSEED``, which would make canonical JSON
-    output and ``window_hash`` non-deterministic; fails fast with ``ValueError``. Skips ``metadata``,
-    ``config``, ``cls``, and ``function`` mapping keys (user-supplied ``json_schema_extra`` metadata
-    must not trigger false rejections) and guards against reference cycles via visited sets.
-    ``default`` is also skipped so user-supplied default values are not inspected.
-    """
+    """Recursively reject `set` / `frozenset` fields (non-deterministic JSON ordering)."""
     visited_nodes: set[int] = set()
     visited_models: set[type[BaseModel]] = set()
 
@@ -283,12 +225,7 @@ def _reject_unordered_set_schemas(core_schema: Any, *, label: str) -> None:
 
 
 def _resolve_json_schema_root(json_schema: Any) -> Any:
-    """
-    Follow top-level ``#/$defs/...`` ``$ref`` chains and return the resolved root node.
-
-    CONTRACT: ``$defs`` is read once from the document root so multi-step references
-    (e.g. ``RootModel[RecursiveNode]``) keep resolving after the first hop.
-    """
+    """Follow top-level `#/$defs/...` `$ref` chains and return the resolved root node."""
     root_node = json_schema
     defs = json_schema.get('$defs') if isinstance(json_schema, dict) else None
     seen_refs: set[str] = set()
@@ -306,29 +243,10 @@ def _resolve_json_schema_root(json_schema: Any) -> Any:
 
 def validate_output_schema(schema: Any, *, name: str | None = None) -> type[BaseModel]:
     """
-    Validate a Pydantic ``BaseModel`` subclass as a structured-output schema fail-fast.
-
-    CONTRACT:
-    - ``schema`` must be a ``type`` subclassing :class:`pydantic.BaseModel` (``TypeError`` otherwise);
-      the bare :class:`BaseModel` class itself is rejected with ``ValueError``.
-    - The JSON Schema root must resolve to an object (``type == 'object'``) in both validation and serialization modes
-      (the latter rejects custom ``@model_serializer`` returning non-objects); a top-level ``$ref`` into ``$defs``
-      (produced by recursive models) is resolved first. ``RootModel[list[...]]``, scalar, and union roots are rejected
-      with ``ValueError`` so :attr:`AgentResult.data` is always a dict.
-    - The Pydantic core schema is traversed recursively and any ``set`` / ``frozenset`` field is rejected
-      with ``ValueError`` (non-deterministic JSON ordering would break canonicalization and ``window_hash``).
-
-    Args:
-        schema: Candidate output schema class.
-        name: Optional catalog/rule name used in error messages.
-
-    Returns:
-        ``schema`` unchanged when valid.
-
-    Raises:
-        TypeError: If ``schema`` is not a ``BaseModel`` subclass.
-        ValueError: If ``name`` is blank, JSON Schema generation fails, the root is not an object,
-            or the schema contains ``set`` / ``frozenset`` fields.
+    Validate a Pydantic `BaseModel` subclass as a structured-output schema fail-fast.
+    Requires an object JSON Schema root (validation and serialization modes) and rejects
+    `set` / `frozenset` fields. See ADR 0003 and
+    `docs/manual.md#structured-output-output_schema--agentresultdata`.
     """
     if name is not None and not is_non_empty_str(name):
         raise ValueError('output_schema_name must be a non-empty string when provided.')
@@ -376,13 +294,7 @@ def validate_output_schema(schema: Any, *, name: str | None = None) -> type[Base
 
 
 def _contains_non_finite_number(value: Any, *, _visited: set[int] | None = None) -> bool:
-    """
-    Recursively detect non-finite ``float`` / ``Decimal`` values in parsed model data.
-
-    CONTRACT: walks ``BaseModel`` instances (``model_fields``, ``model_computed_fields``, and
-    ``model_extra``), dataclass instances, ``Mapping`` (both keys and values), ``list``, and
-    ``tuple``; reference cycles are guarded by an ``id()`` visited set.
-    """
+    """Recursively detect non-finite `float` / `Decimal` values in parsed model data."""
     if isinstance(value, float):
         return not math.isfinite(value)
     if isinstance(value, Decimal):
@@ -444,13 +356,9 @@ def parse_structured_json(
         schema: type[BaseModel],
 ) -> tuple[Literal[True], dict[str, Any], str] | tuple[Literal[False], str]:
     """
-    Fail-closed parse of a model answer into a canonical JSON object for ``schema``.
-
-    CONTRACT: accepts text already stripped of reasoning tags; removes at most one outer
-    ```` ```json ```` / ```` ``` ```` fence only when it wraps the entire text (no prose extraction). On success returns
-    ``(True, canonical_data, canonical_json)`` where ``canonical_data`` is ``model_dump(mode='json')`` and
-    ``canonical_json`` is ``json.dumps(..., sort_keys=True, ensure_ascii=False)``. On failure returns ``(False, hint)``
-    with an actionable hint built via :func:`~det_spine._utils.validation_hint`.
+    Fail-closed parse of a model answer into a canonical JSON object for `schema`.
+    On success returns `(True, canonical_data, canonical_json)`; on failure `(False, hint)`.
+    See ADR 0003 and `docs/manual.md#structured-output-output_schema--agentresultdata`.
     """
     candidate = _unwrap_single_json_fence(cleaned_text)
 
@@ -489,21 +397,8 @@ def parse_structured_json(
 
 def evaluate_postcondition(postcondition: Postcondition, answer: str) -> tuple[bool, str]:
     """
-    Invoke ``postcondition`` synchronously and validate its ``(bool, str)`` return contract.
-
-    CONTRACT: if ``postcondition`` unexpectedly returns an awaitable, closes it when it is a coroutine
-    (preventing ``RuntimeWarning``) and raises ``TypeError``. Raises ``TypeError`` if the return value is
-    not a 2-tuple of ``(bool, str)``; any exception raised by ``postcondition`` itself propagates unchanged.
-
-    Args:
-        postcondition: Synchronous final-answer verifier.
-        answer: Candidate final answer produced by the model.
-
-    Returns:
-        Validated ``(ok, note)`` pair.
-
-    Raises:
-        TypeError: If ``postcondition`` returns an awaitable or anything other than a ``(bool, str)`` tuple.
+    Invoke `postcondition` synchronously and validate its `(bool, str)` return contract.
+    Raises `TypeError` on an awaitable or malformed return; verifier exceptions propagate unchanged.
     """
     res: Any = postcondition(answer)
     if inspect.isawaitable(res):
@@ -519,24 +414,9 @@ def evaluate_postcondition(postcondition: Postcondition, answer: str) -> tuple[b
 
 async def evaluate_postcondition_async(postcondition: PostconditionInput, answer: str) -> tuple[bool, str]:
     """
-    Invoke a sync callable, async callable, or :class:`PostconditionSpec` and validate ``(bool, str)``.
-
-    CONTRACT: delegates synchronous callables to :func:`evaluate_postcondition` (closing any unexpected
-    coroutine and raising ``TypeError`` without ``RuntimeWarning``). Awaits async callables, enforcing
-    ``PostconditionSpec.timeout_seconds`` via ``asyncio.timeout()`` when configured, and validates the
-    ``(bool, str)`` return tuple.
-
-    Args:
-        postcondition: Synchronous/async callable or :class:`PostconditionSpec`.
-        answer: Candidate final answer produced by the model.
-
-    Returns:
-        Validated ``(ok, note)`` pair.
-
-    Raises:
-        TypeError: If a sync verifier returns an awaitable, an async verifier returns a non-awaitable,
-            or the resolved value is not a ``(bool, str)`` tuple.
-        TimeoutError: If ``PostconditionSpec.timeout_seconds`` expires while awaiting an async verifier.
+    Invoke a sync callable, async callable, or `PostconditionSpec` and validate `(bool, str)`.
+    Sync callables delegate to `evaluate_postcondition`; async callables are awaited with optional
+    `PostconditionSpec.timeout_seconds` via `asyncio.timeout()`.
     """
     fn, timeout_seconds, is_async = unpack_postcondition(postcondition)
 

@@ -1,44 +1,16 @@
 """
 Example 07: FastAPI integration with lifespan management, SSE streaming, run_id correlation, and queue backpressure.
 
-Demonstrates:
-  1. Lifespan resource management: initializes AsyncOpenAI(timeout=None, max_retries=0),
-     TraceWriter, and build_agent_services() once at startup and closes them cleanly on shutdown.
-  2. End-to-end run_id correlation: attaches RunIdLogFilter to a logging.Handler so internal
-     det_spine and tool logs automatically include [run_id=...], reads get_current_run_id() inside
-     a tool, and returns run_id in both the JSON response and the X-Run-ID header.
-  3. Per-request metadata isolation: forwards X-Tenant-ID via agent_service.run(..., metadata=...)
-     into a takes_context=True tool without exposing it in the LLM schema or JSONL trace.
-  4. Outcome handling & backpressure: exposes result.verified alongside termination_reason and
-     maps AgentQueueTimeoutError to HTTP 503 Service Unavailable with Retry-After.
-  5. Lifecycle SSE streaming (/chat/stream): streams structured AgentEvent frames over
-     `async with agent_service.stream(...) as events:` and cancels the in-flight run cleanly
-     (releasing concurrency semaphores and Trace) when the client disconnects.
+Demonstrates: lifespan-managed services, `run_id` correlation via `get_current_run_id()`,
+per-request `metadata` isolation, HTTP 503 on `AgentQueueTimeoutError`, and `/chat/stream`
+SSE lifecycle events with client-disconnect cleanup.
 
-Additional dependencies (not bundled with det_spine):
-  fastapi, uvicorn (loaded on demand via `uv run --with fastapi --with uvicorn ...` or installed in your environment)
-
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name
-  OPENAI_BASE_URL  - optional base URL for Responses API-compatible endpoints (for
-                     /v1/chat/completions-only gateways like vLLM, Ollama, TGI, or Mistral,
-                     swap create_openai_responses_model to create_openai_chat_model)
-  TRACES_DIR       - optional directory for JSONL traces (default: .runs/fastapi_example)
+Additional dependencies: fastapi, uvicorn (`uv run --with fastapi --with uvicorn ...`).
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL);
+TRACES_DIR - optional JSONL trace directory (default: .runs/fastapi_example).
 
 Run:
   uv run --with fastapi --with uvicorn python examples/07_fastapi_integration.py
-
-Example requests:
-  curl -X POST http://127.0.0.1:8000/chat \
-    -H "Content-Type: application/json" \
-    -H "X-Tenant-ID: acme-corp" \
-    -d '{"messages": [{"role": "user", "content": "Check my API quota and current UTC time."}]}'
-
-  curl -N -X POST http://127.0.0.1:8000/chat/stream \
-    -H "Content-Type: application/json" \
-    -H "X-Tenant-ID: acme-corp" \
-    -d '{"messages": [{"role": "user", "content": "Check my API quota and current UTC time."}]}'
 """
 
 import dataclasses
@@ -223,7 +195,7 @@ async def stream_chat_sse(
         tenant_id: str = "demo-tenant",
         request: Request | None = None,
 ) -> AsyncGenerator[str, None]:
-    """Stream lifecycle SSE frames over ``async with agent_service.stream(...) as events:``."""
+    """Stream lifecycle SSE frames over `async with agent_service.stream(...) as events:`."""
     saw_finished = False
     try:
         async with agent_service.stream(

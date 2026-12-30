@@ -1,33 +1,12 @@
 """
 Example 15: Embedding `AgentService.run()` inside a Temporal Activity on a local WorkflowEnvironment (ADR 0004).
 
-Demonstrates:
-  1. Worker-scoped initialization of `AsyncOpenAI(max_retries=0, timeout=None)`, `TraceWriter`, and
-     `AgentService`, injected into a Temporal Activity class cleanly without adding `temporalio` to
-     core `det_spine` dependencies.
-  2. Propagating `tenant_id` and `workflow_id` from Temporal into `service.run(..., metadata=...)`
-     so a `takes_context=True`, `concurrency_safe=False` mutating tool derives a deterministic
-     tenant-scoped `idempotency_key` (never leaking `metadata` into Zero-PII JSONL traces).
-  3. Clean separation between inner model retries (`RetrySettings`: connect + non-quota HTTP 429 only)
-     and outer Temporal Activity retries (`RetryPolicy`):
-     - `AgentQueueTimeoutError`, `LLM_TIMEOUT`, and `LLM_ERROR` -> retryable `ApplicationError`,
-     - `POSTCONDITION_ERROR` and `ValueError`/`TypeError` -> `non_retryable=True` `ApplicationError`,
-     - `DONE` -> verified business outcome; `POSTCONDITION_FAILED` / `BUDGET_*` / loop / overflow ->
-       structured unverified outcome returned to the Workflow without wasted Activity retries.
-  4. Three end-to-end Temporal workflows on `WorkflowEnvironment.start_time_skipping()`:
-     - Workflow 1: injected `LLM_TIMEOUT` after an idempotent tool commit on attempt 1 -> Temporal
-       retries attempt 2 -> tool replays receipt (`deduplicated=True`, exactly 1 applied mutation).
-     - Workflow 2: injected `AgentQueueTimeoutError` on attempt 1 -> Temporal retries attempt 2 -> succeeds.
-     - Workflow 3: `POSTCONDITION_ERROR` -> `non_retryable=True` -> stops immediately after 1 attempt.
+Demonstrates: worker-scoped service injection into a Temporal Activity, `metadata`-propagated
+idempotency keys, inner `RetrySettings` vs outer Temporal `RetryPolicy` separation, and three
+end-to-end workflows (LLM_TIMEOUT, AgentQueueTimeoutError, POSTCONDITION_ERROR).
 
-Additional dependencies (not bundled with det_spine):
-  temporalio (loaded on demand via `uv run --with temporalio ...`)
-
-Environment variables:
-  OPENAI_API_KEY   - required API key
-  MODEL_NAME       - required model name
-  OPENAI_BASE_URL  - optional base URL
-  AGENT_API_MODE   - optional: 'responses' (default) or 'chat' (uses create_openai_chat_model)
+Additional dependency: temporalio (`uv run --with temporalio ...`).
+Environment: see examples/README.md (OPENAI_API_KEY, MODEL_NAME, OPENAI_BASE_URL, AGENT_API_MODE).
 
 Run:
   uv run --with temporalio python examples/15_temporal_activity_worker.py
